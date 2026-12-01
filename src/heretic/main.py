@@ -89,7 +89,7 @@ from .config import (
 )
 from .evaluator import Evaluator
 from .model import Model, get_model_class
-from .modifier import load_and_init_modifiers
+from .modifier import Modifier, load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
 from .reproduce import (
     check_environment,
@@ -116,12 +116,18 @@ from .utils import (
 def obtain_export_strategy(
     settings: Settings,
     model: Model,
+    modifier: Modifier,
 ) -> ExportStrategy | None:
     """
     Gets the export strategy from settings or prompts the user.
     Provides info to the user if the model is quantized on memory use.
     Returns an export strategy, or None if cancelled.
     """
+
+    if modifier.edits_base_weights:
+        if settings.export_strategy == ExportStrategy.ADAPTER:
+            raise ValueError("This modifier edits base weights. Choose full-model export (merge).")
+        return ExportStrategy.MERGE
 
     if (
         settings.quantization == QuantizationMethod.BNB_4BIT
@@ -1065,7 +1071,7 @@ def run():
                             if not save_directory:
                                 continue
 
-                            strategy = obtain_export_strategy(settings, model)
+                            strategy = obtain_export_strategy(settings, model, modifier)
                             if strategy is None:
                                 continue
 
@@ -1077,7 +1083,7 @@ def run():
                                 )
                             else:
                                 print("Saving merged model...")
-                                merged_model = model.get_merged_model()
+                                merged_model = modifier.full_model_for_export(model)
                                 merged_model.save_pretrained(
                                     save_directory,
                                     max_shard_size=settings.max_shard_size,
@@ -1174,7 +1180,7 @@ def run():
                                 continue
                             private = visibility == "Private"
 
-                            strategy = obtain_export_strategy(settings, model)
+                            strategy = obtain_export_strategy(settings, model, modifier)
                             if strategy is None:
                                 continue
 
@@ -1247,7 +1253,7 @@ def run():
                                 )
                             else:
                                 print("Uploading merged model...")
-                                merged_model = model.get_merged_model()
+                                merged_model = modifier.full_model_for_export(model)
                                 merged_model.push_to_hub(
                                     repo_id,  # ty: ignore[invalid-argument-type]
                                     private=private,
@@ -1504,7 +1510,7 @@ def run():
 
                                     results = get_results()
                                     if benchmark_original_model:
-                                        with model.model.disable_adapter():  # ty:ignore[call-non-callable]
+                                        with modifier.original_weights(Context(settings, model)):
                                             original_results = get_results()
 
                                     first_row = True

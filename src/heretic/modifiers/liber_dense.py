@@ -51,6 +51,7 @@ def optimize_sliced_matching(
     lora_rank: int,
     n_steps: int,
     seed: int = 42,
+    bias: Tensor | None = None,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -85,6 +86,7 @@ def optimize_sliced_matching(
         X_bad_S = X_bad[:, S_idx].contiguous()
         Y_good_dev = Y_good.to(device)
         Y_bad_dev = Y_bad.to(device)
+        writer_bias = bias.detach().to(W_base) if bias is not None else None
     n_out = max(neighbor_count, 1)
 
     opt = LBFGS([A, B], lr=1.0, max_iter=20, history_size=10,
@@ -105,6 +107,9 @@ def optimize_sliced_matching(
         scale = (row_norms.squeeze(1) / eff_norms).unsqueeze(0)
         new_good = (base_product_g + (X_good_S @ A.T) @ B.T) * scale
         new_bad = (base_product_b + (X_bad_S @ A.T) @ B.T) * scale
+        if bias is not None:
+            new_good = new_good + writer_bias
+            new_bad = new_bad + writer_bias
         loss_p = (new_good - Y_good_dev).pow(2).mean()
         loss_s = (_knn_mean_distances(new_bad, Y_good_dev, n_out).mean()
                   - overcorrect_weight

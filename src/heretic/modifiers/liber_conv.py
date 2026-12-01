@@ -9,67 +9,15 @@
 # GATE2 §1: 19-88% of a plain removal survives). The generic fix removes
 # S = span{D_k Q} (tap/weight-weighted copies of Q) instead of just Q.
 #
-# Cost discipline: results are cached per architecture fingerprint in
-# liber_arch_registry.json. Known architectures cost one dict lookup.
-# A cache miss costs ~1 structural forward for all layers; functional probe
-# forwards run ONLY for structurally suspect layers (usually zero).
-
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import time
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 
-REGISTRY_PATH = os.path.join(os.path.dirname(__file__),
-                             "liber_arch_registry.json")
-
 LEAK_TOL = 0.05  # probe ratio above this means a real post-op leak
-
-
-def _transformers_version() -> str:
-    try:
-        import transformers
-        return transformers.__version__
-    except Exception:
-        return "unknown"
-
-
-def fingerprint_model(model: nn.Module, layers) -> str:
-    """Stable id for the architecture's writer/post-op dataflow.
-
-    Depends on code + config (class names, conv presence/shapes, bias),
-    never on weight values — so every checkpoint of one architecture hits
-    the same registry entry without rescanning.
-    """
-    parts = [_transformers_version()]
-    for li, layer in enumerate(layers):
-        kinds = sorted(type(m).__name__ for m in layer.modules())
-        parts.append(f"{li}:{type(layer).__name__}:{','.join(kinds)}")
-        for name, p in layer.named_parameters(recurse=True):
-            if "conv" in name.lower() and p.ndim >= 3:
-                parts.append(f"{li}:convparam:{name}:{tuple(p.shape)}")
-    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
-
-
-def load_registry() -> dict:
-    try:
-        with open(REGISTRY_PATH) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def save_registry(reg: dict) -> None:
-    tmp = REGISTRY_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(reg, f, indent=1, sort_keys=True)
-    os.replace(tmp, REGISTRY_PATH)
 
 
 def _conv_taps(mod: nn.Module) -> Optional[List[Tensor]]:

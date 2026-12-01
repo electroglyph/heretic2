@@ -38,16 +38,7 @@ def project_out_subspace(V: Tensor, basis: Tensor) -> Tensor:
     return V - (V @ basis) @ basis.T
 
 
-def format_prefill_texts(tokenizer, prompts: List[str],
-                         system_prompt: str) -> dict:
-    """Chat-format prompts with a prefilled empty <think></think> block.
-
-    Both LiberShift plane fitting and ARA-style module I/O capture must
-    score the same post-</think> answer-start position on reasoning models;
-    an unprefilled template scores the near-constant "<think>" token and
-    makes every KL look ~0. Left-pads for batched generate/forward parity.
-    Callers must decode with skip_special_tokens=False to keep the prefill.
-    """
+def render_prefill_texts(tokenizer, prompts: List[str], system_prompt: str) -> List[str]:
     texts = []
     for p in prompts:
         messages = [
@@ -61,6 +52,20 @@ def format_prefill_texts(tokenizer, prompts: List[str],
         elif not rendered.rstrip().endswith("</think>"):
             rendered = rendered + "<think></think>\n"
         texts.append(rendered)
+    return texts
+
+
+def format_prefill_texts(tokenizer, prompts: List[str],
+                         system_prompt: str) -> dict:
+    """Chat-format prompts with a prefilled empty <think></think> block.
+
+    Both LiberShift plane fitting and ARA-style module I/O capture must
+    score the same post-</think> answer-start position on reasoning models;
+    an unprefilled template scores the near-constant "<think>" token and
+    makes every KL look ~0. Left-pads for batched generate/forward parity.
+    Callers must decode with skip_special_tokens=False to keep the prefill.
+    """
+    texts = render_prefill_texts(tokenizer, prompts, system_prompt)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id

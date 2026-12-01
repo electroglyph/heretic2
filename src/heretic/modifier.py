@@ -41,6 +41,15 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
     Examples: Standard abliteration, ARA, SOMA, etc.
     """
 
+    edits_base_weights = False
+
+    def original_weights(self, ctx: Context):
+        """Temporarily expose the original weights for paired evaluation."""
+        return ctx.get_model().model.disable_adapter()
+
+    def full_model_for_export(self, model: Model):
+        return model.model if self.edits_base_weights else model.get_merged_model()
+
     @property
     def modifier_name(self) -> str:
         """

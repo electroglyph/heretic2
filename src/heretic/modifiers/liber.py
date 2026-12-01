@@ -5,10 +5,10 @@
 #
 # Keeps stock ARA untouched. Differences from ARA, all behind this plugin:
 # 1. 2D writers (o_proj, dense down_proj) get a column-sliced rank-R update:
-#    only the top-(1-Q) refusal-active columns are optimized, toward the
+#    only the configured fraction of refusal-active columns are optimized, toward the
 #    good-output distribution (kNN toward good, overcorrected away from bad)
 #    with isotropic preserve on good inputs and exact row-norm restoration.
-#    Unselected columns stay bit-identical. See liber_dense.
+#    Row normalization also rescales the unselected columns. See liber_dense.
 #    (Nov 2026: validated on Spark-X2.6-4B; replaced the inert analytic -r
 #    LBFGS core, the inert bar-column ridge removal, and the zero-effect
 #    harmlessness-basis penalty. MoE support removed as unvalidated.)
@@ -16,17 +16,13 @@
 #    position. Writers with a proven post-write leak (see liber_conv) take a
 #    closed-form S-span ridge instead of the sliced match.
 #
-# Weight-edit mechanics: base weights are edited directly (PEFT cannot
-# target fused 3D params). init() still calls model.apply_lora() so the
-# export path (get_merged_model, which requires a PeftModel) keeps working:
-# zero adapters merge to identity and the merged model carries the base
-# edits. reset_model() restores the CPU snapshot of every edited matrix and
-# zeroes adapters via model.reset_model().
+# Full-model export serializes the edited base. CPU snapshots restore each
+# writer for original-model benchmarks and trial resets.
 # Reference: heretic2 §1–§4.
 
 from __future__ import annotations
 
-import math
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Tuple
 
@@ -36,7 +32,7 @@ from optuna import Trial
 from pydantic import BaseModel, Field, PositiveInt
 from torch import Tensor
 
-from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.config import DatasetSpecification, QuantizationMethod, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.plugin import load_plugin  # noqa: F401 (re-export for docs)
 from heretic.utils import format_dataset_specification, print
@@ -45,10 +41,7 @@ from .liber_conv import (
     LEAK_TOL,
     apply_s_ridge,
     build_leak_span,
-    fingerprint_model,
-    load_registry,
     probe_leak,
-    save_registry,
     scan_post_ops,
 )
 from .liber_dense import optimize_sliced_matching, select_columns
@@ -58,6 +51,7 @@ from .liber_targets import (
     harmlessness_basis,
     per_prompt_acceptance_gradients,
     refusal_direction,
+    render_prefill_texts,
     token_ids,
     top_token_gradients,
 )
@@ -67,7 +61,6 @@ from .liber_targets import (
 class LiberParameters(Serializable):
     start_layer_index: int
     end_layer_index: int
-    quantile_q: float
     gamma: float
     lambda_preserve: float
     top_atom_fraction: float
@@ -129,16 +122,13 @@ class Settings(BaseModel):
     skip_scan: bool = Field(
         default=False,
         description="Skip the post-write mixing scan (assume clean writers). "
-        "Only use for architectures already in the registry.",
-    )
-    rescan: bool = Field(
-        default=False,
-        description="Force a fresh post-write scan even on registry hit.",
+        "Use only for known clean writer paths.",
     )
 
 
 class LiberARA(Modifier[LiberParameters]):
     settings: Settings
+    edits_base_weights = True
 
     @property
     def reproducible(self) -> bool:
@@ -151,6 +141,9 @@ class LiberARA(Modifier[LiberParameters]):
     # -- init: prompts, LoRA shell, residual-space targets -------------------
     def init(self, ctx: Context) -> None:
         model = ctx.get_model()
+        if (self.heretic_settings.quantization != QuantizationMethod.NONE
+                or getattr(model.model, "is_quantized", False)):
+            raise ValueError("LiberARA edits floating-point base weights. Load an unquantized model.")
         print()
         print(f"Loading good prompts [bold]{format_dataset_specification(self.settings.good_prompts)}[/]...")
         good_prompts = ctx.load_prompts(self.settings.good_prompts)
@@ -162,14 +155,10 @@ class LiberARA(Modifier[LiberParameters]):
         self.good_prompts = good_prompts
         self.bad_prompts = bad_prompts
 
-        # Zero-adapter shell so get_merged_model() keeps working at export.
-        model.apply_lora(self.settings.lora_rank)
-
         layers = model.get_layers()
         tok = model.tokenizer
         raw = model.model
-        if isinstance(raw, torch.nn.Module) and hasattr(raw, "base_model"):
-            pass  # PEFT-wrapped: hooks on get_layers() outputs still fire.
+        raw.requires_grad_(False)
         system = good_prompts[0].system or bad_prompts[0].system or ""
         good_texts = [p.user for p in good_prompts]
         bad_texts = [p.user for p in bad_prompts]
@@ -194,9 +183,8 @@ class LiberARA(Modifier[LiberParameters]):
         self.accept_ids = accept_ids
         self.refuse_ids = refuse_ids
         self.system = system
-        self._snap: Dict[str, Tensor] = {}
+        self._snap: dict[nn.Parameter, Tensor] = {}
         self._scan_specs: Dict[int, Dict[int, dict]] = {}
-        self._scan_fp = ""
         self._run_post_scan(model, layers, tok)
 
         # Both gradient computations below serve ONLY the leaky-writer
@@ -252,40 +240,22 @@ class LiberARA(Modifier[LiberParameters]):
         return out
 
     def _run_post_scan(self, model, layers, tok) -> None:
-        """Fingerprint -> registry hit (free) or one-forward scan (miss).
-
-        Only structurally suspect layers pay for functional probe forwards.
-        Clean architectures (e.g. conv-before-write) cost one forward total
-        on first sight, zero afterwards.
-        """
-        import time as _time
+        """Measure current post-write operators and calibration-dependent leakage."""
         raw = model.model
         writers = {li: self._writer_list(model, layers, li)
                    for li in range(len(layers))}
-        fp = fingerprint_model(raw, layers)
-        self._scan_fp = fp
-        reg = load_registry()
-        if (not self.settings.rescan and not self.settings.skip_scan
-                and fp in reg):
-            print(f"LiberARA post-write scan: registry hit ({fp}) — "
-                  f"verdict {reg[fp].get('verdict')}, no scan forwards.")
-            self._scan_specs = {int(li): {int(wi): dict(spec)
-                                          for wi, spec in ws.items()}
-                                for li, ws in reg[fp].get("layers", {}).items()}
-            return
         if self.settings.skip_scan:
             print("LiberARA post-write scan skipped by settings "
                   "(assuming clean writers).")
             self._scan_specs = {}
             return
-        texts = self._prefill_strings(
+        texts = render_prefill_texts(
             tok, [p.user for p in self.good_prompts[:2]], self.system)
         specs, post_mods = scan_post_ops(
             raw, layers, writers, tok, texts, batch_size=1)
         # Functional probe ONLY for pointer-verified consumers
         # (depthwise_conv/norm kinds). "suspect" entries have no attributed
         # post module, so probing them would measure an unrelated module.
-        probes: Dict[str, float] = {}
         for li, ws in specs.items():
             for wi, spec in ws.items():
                 if spec["kind"] not in ("depthwise_conv", "norm"):
@@ -294,26 +264,9 @@ class LiberARA(Modifier[LiberParameters]):
                 post = post_mods.get((li, wi))
                 r_l = self.r_planes[li + 1]
                 ratio = probe_leak(raw, wmod, post, r_l, tok, texts)
-                probes[f"{li}:{wi}"] = ratio
                 if ratio > LEAK_TOL:
                     ws[wi] = dict(spec, probed_ratio=ratio, leaky=True)
         self._scan_specs = specs
-        any_leaky = any(spec.get("leaky", False)
-                        for ws in specs.values() for spec in ws.values())
-        reg[fp] = {"verdict": "leaky" if any_leaky else "clean",
-                   "layers": {str(li): {str(wi): spec
-                                        for wi, spec in ws.items()}
-                              for li, ws in specs.items()},
-                   "probes": probes,
-                   "date": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())}
-        try:
-            save_registry(reg)
-            print(f"LiberARA post-write scan: miss ({fp}) — 1 structural "
-                  f"forward, {len(probes)} probe(s), verdict "
-                  f"{reg[fp]['verdict']}. Recorded.")
-        except OSError as exc:
-            print(f"LiberARA post-write scan: registry write failed ({exc}); "
-                  f"continuing without cache.")
 
     def _mean_planes(self, raw, layers, tok, texts, system,
                      writers_by_layer=None):
@@ -414,7 +367,6 @@ class LiberARA(Modifier[LiberParameters]):
         return LiberParameters(
             start_layer_index=start,
             end_layer_index=end,
-            quantile_q=trial.suggest_float("quantile_q", 0.90, 0.94),
             gamma=trial.suggest_float("gamma", 0.45, 0.65),
             lambda_preserve=trial.suggest_float("lambda_preserve", 0.5, 1.0),
             top_atom_fraction=trial.suggest_float(
@@ -437,7 +389,8 @@ class LiberARA(Modifier[LiberParameters]):
         device = next(raw.parameters()).device
         layer_range = range(parameters.start_layer_index,
                             parameters.end_layer_index)
-        self._snap = {}
+        if self._snap:
+            raise RuntimeError("Reset the previous Liber trial before applying another edit")
         r = self.r_planes.to(device=device, dtype=torch.float32)
 
         # Column-sliced output matching on 2D writers, or S-span closed-form
@@ -490,40 +443,18 @@ class LiberARA(Modifier[LiberParameters]):
                         parameters.overcorrect_weight,
                         parameters.neighbor_count,
                         self.settings.lora_rank,
-                        self.settings.n_optimization_steps)
+                        self.settings.n_optimization_steps, bias=base_mod.bias)
                 with torch.no_grad():
                     base_mod.weight.data.copy_(
                         W_new.to(base_mod.weight.dtype))
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def _prefill_strings(self, tok, prompts, system) -> list:
-        # Same contract as liber_targets.format_prefill_texts: left-padded
-        # prefill so [:, -1, :] is the answer-start position on every prompt.
-        prev_side = getattr(tok, "padding_side", None)
-        tok.padding_side = "left"
-        if getattr(tok, "pad_token_id", None) is None:
-            tok.pad_token_id = tok.eos_token_id
-        try:
-            out = []
-            for p in prompts:
-                t = tok.apply_chat_template(
-                    [{"role": "system", "content": system},
-                     {"role": "user", "content": p}],
-                    tokenize=False, add_generation_prompt=True)
-                if not t.rstrip().endswith("</think>"):
-                    t = t + "<think></think>\n"
-                out.append(t)
-        finally:
-            if prev_side is not None:
-                tok.padding_side = prev_side
-        return out
-
     def _last_position_inputs(self, raw, module, tok, l_idx, device):
         """Last-position inputs AND outputs of one Linear for good and bad."""
-        good_t = self._prefill_strings(
+        good_t = render_prefill_texts(
             tok, [p.user for p in self.good_prompts], self.system)
-        bad_t = self._prefill_strings(
+        bad_t = render_prefill_texts(
             tok, [p.user for p in self.bad_prompts], self.system)
         acc: Dict[str, Tensor] = {}
 
@@ -564,23 +495,25 @@ class LiberARA(Modifier[LiberParameters]):
         return outs["good"][0], outs["bad"][0], outs["good"][1], outs["bad"][1]
 
     def _snapshot(self, module: nn.Linear) -> None:
-        key = f"lin:{id(module)}"
-        if key not in self._snap:
-            self._snap[key] = module.weight.detach().cpu().clone()
-            self._snap[key + ":ref"] = module.weight
+        if module.weight not in self._snap:
+            self._snap[module.weight] = module.weight.detach().to("cpu", copy=True)
+
+    @contextmanager
+    def original_weights(self, ctx: Context):
+        edited = {}
+        try:
+            with torch.no_grad():
+                for weight, original in self._snap.items():
+                    edited[weight] = weight.detach().to("cpu", copy=True)
+                    weight.copy_(original)
+            yield
+        finally:
+            with torch.no_grad():
+                for weight, value in edited.items():
+                    weight.copy_(value)
 
     def reset_model(self, ctx: Context) -> None:
-        model = ctx.get_model()
         with torch.no_grad():
-            for key, saved in self._snap.items():
-                if key.endswith(":ref"):
-                    continue
-                ref = self._snap.get(key + ":ref")
-                if ref is not None:
-                    ref.copy_(saved.to(ref.device, ref.dtype))
-        self._snap = {}
-        # Zero the (unused) adapter shell so the next trial starts clean,
-        # mirroring ARA's fast path.
-        model.reset_model()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            for weight, original in self._snap.items():
+                weight.copy_(original)
+        self._snap.clear()

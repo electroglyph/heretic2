@@ -95,24 +95,16 @@ class ConvScanTests(unittest.TestCase):
         specs, _ = lc.scan_post_ops(m, [m], {0: [m.writer]}, tok, ["a", "b"])
         self.assertEqual(specs[0][0]["kind"], "clean")
 
-    def test_registry_roundtrip(self) -> None:
-        import tempfile, os
-        tmp = os.path.join(tempfile.mkdtemp(), "reg.json")
-        orig = lc.REGISTRY_PATH
-        lc.REGISTRY_PATH = tmp
-        try:
-            self.assertEqual(lc.load_registry(), {})
-            lc.save_registry({"fp1": {"verdict": "clean"}})
-            self.assertEqual(lc.load_registry()["fp1"]["verdict"], "clean")
-        finally:
-            lc.REGISTRY_PATH = orig
-
-    def test_fingerprint_stable(self) -> None:
-        m1 = self._model()
-        m2 = self._model()
-        layers = [m1]
-        self.assertEqual(lc.fingerprint_model(m1, layers),
-                         lc.fingerprint_model(m2, layers))
+    def test_scan_uses_current_checkpoint_taps(self):
+        model = self._model()
+        tokenizer = StubTok(torch.randint(0, 64, (2, 12)))
+        def scan():
+            specs, _ = lc.scan_post_ops(model, [model], {0: [model.writer]}, tokenizer, ["test"])
+            return torch.tensor(specs[0][0]["taps"])
+        original = scan()
+        with torch.no_grad():
+            model.post.weight.add_(1)
+        torch.testing.assert_close(scan(), original + 1)
 
 
 if __name__ == "__main__":

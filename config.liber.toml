@@ -16,9 +16,7 @@ dtypes = [
     "float32",
 ]
 
-# Quantization method to use when loading the model. Options:
-# "none" (no quantization),
-# "bnb_4bit" (4-bit quantization using bitsandbytes).
+# Liber updates floating-point base weights and exports the full model.
 quantization = "none"
 
 # Device map to pass to Accelerate when loading the model.
