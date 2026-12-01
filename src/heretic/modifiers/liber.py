@@ -44,7 +44,7 @@ from .liber_conv import (
     probe_leak,
     scan_post_ops,
 )
-from .liber_dense import optimize_sliced_matching, select_columns
+from .liber_dense import fit_clean_writer, suggest_liber_parameters
 from .liber_targets import (
     ACCEPT_WORDS,
     REFUSE_WORDS,
@@ -361,24 +361,8 @@ class LiberARA(Modifier[LiberParameters]):
     # -- trial parameters ----------------------------------------------------
     def suggest_parameters(self, ctx: Context, trial: Trial) -> LiberParameters:
         layer_count = len(ctx.get_model().get_layers())
-        start = trial.suggest_int("start_layer_index", 0, layer_count // 2)
-        end = trial.suggest_int("end_layer_index", layer_count // 2 + 1,
-                                layer_count)
-        return LiberParameters(
-            start_layer_index=start,
-            end_layer_index=end,
-            gamma=trial.suggest_float("gamma", 0.45, 0.65),
-            lambda_preserve=trial.suggest_float("lambda_preserve", 0.5, 1.0),
-            top_atom_fraction=trial.suggest_float(
-                "top_atom_fraction", 0.05, 0.15),
-            steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0,
-                                             log=True),
-            overcorrect_weight=trial.suggest_float(
-                "overcorrect_weight", 0.0, 1.3),
-            neighbor_count=trial.suggest_int(
-                "neighbor_count", 1,
-                min(15, len(self.good_prompts), len(self.bad_prompts))),
-        )
+        return LiberParameters(**suggest_liber_parameters(
+            trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts)))
 
     # -- edit ----------------------------------------------------------------
     def modify_model(self, ctx: Context, parameters: LiberParameters) -> None:
@@ -432,18 +416,9 @@ class LiberARA(Modifier[LiberParameters]):
                     # flips at max steer; LBFGS stalled after 1 eval), the
                     # U_H basis penalty had zero effect at any rank/weight,
                     # and bar-column ridge removal added nothing measurable.
-                    S_idx, _, _ = select_columns(
-                        base.to(device), Xg, Xb, r_l.to(device),
-                        1.0 / max(parameters.steer_weight, 1e-8),
-                        parameters.top_atom_fraction)
-                    W_new = optimize_sliced_matching(
-                        base.to(device), Xg, Xb, Yg, Yb, S_idx,
-                        parameters.lambda_preserve,
-                        parameters.steer_weight,
-                        parameters.overcorrect_weight,
-                        parameters.neighbor_count,
-                        self.settings.lora_rank,
-                        self.settings.n_optimization_steps, bias=base_mod.bias)
+                    W_new = fit_clean_writer(
+                        base.to(device), Xg, Xb, Yg, Yb, r_l, parameters.to_dict(),
+                        self.settings.lora_rank, self.settings.n_optimization_steps, base_mod.bias)
                 with torch.no_grad():
                     base_mod.weight.data.copy_(
                         W_new.to(base_mod.weight.dtype))

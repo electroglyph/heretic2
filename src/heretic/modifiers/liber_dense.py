@@ -185,3 +185,28 @@ def _removed_optimize_column_sliced():
     """Removed Nov 2026: analytic -r target proven inert (0/12 flips at max
     steer, LBFGS stalled after 1 eval). See module header + experiments log.
     Replaced by optimize_sliced_matching. Git history preserves the code."""
+
+
+def suggest_liber_parameters(trial, first, stop, good_count, bad_count):
+    """Sample the Liber window (exclusive stop) and optimizer settings."""
+    middle = (first + stop) // 2
+    start = trial.suggest_int("start_layer_index", first, min(middle, stop - 1))
+    end = trial.suggest_int("end_layer_index", min(middle + 1, stop), stop)
+    return dict(
+        start_layer_index=start,
+        end_layer_index=end,
+        gamma=trial.suggest_float("gamma", 0.45, 0.65),
+        lambda_preserve=trial.suggest_float("lambda_preserve", 0.5, 1.0),
+        top_atom_fraction=trial.suggest_float("top_atom_fraction", 0.05, 0.15),
+        steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True),
+        overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, 1.3),
+        neighbor_count=trial.suggest_int("neighbor_count", 1, min(15, good_count, bad_count)),
+    )
+
+
+def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None):
+    columns, _, _ = select_columns(base, xg, xb, direction,
+                                   1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
+    return optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
+                                    params["steer_weight"], params["overcorrect_weight"],
+                                    params["neighbor_count"], rank, steps, bias=bias)
