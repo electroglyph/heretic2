@@ -3,7 +3,7 @@
 import hashlib
 import shutil
 from contextlib import ExitStack, contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +30,68 @@ def next_token_logits(model, ids):
     return model.lm_head(rms(last, model.final_norm, model.spec.eps))[0]
 
 
+def _frozen_projection(matrix, x, *, rotated=False):
+    """Inference-only equivalent of PackedWeight.forward using vmap-compatible ops."""
+    hidden = x if rotated else matrix.rotate(x)
+    hidden = hidden.to(matrix.compute_dtype)
+    outputs = []
+    for start, end in matrix.tiles():
+        weight = matrix.tile(start, end, hidden.device, None, None)
+        outputs.append(torch.nn.functional.linear(hidden, weight))
+    return (outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=-1)).float()
+
+
+def token_rows(tokenizer, texts, system):
+    encoded = format_prefill_texts(tokenizer, texts, system)
+    return [ids[mask.bool()] for ids, mask in zip(encoded["input_ids"], encoded["attention_mask"], strict=True)]
+
+
+def batch_forward(model, sequences, capture_layers=(), record=None):
+    """Right padding is causal. Gather each row's last real position before scoring or capture."""
+    from bonsai_trainer.graph import rms
+    from torch.nn.utils.rnn import pad_sequence
+
+    device = model.final_norm.device
+    lengths = [len(ids) for ids in sequences]
+    if not lengths or min(lengths) < 1 or max(lengths) > model.spec.context:
+        raise ValueError("Expected nonempty prompts within the model context")
+    # Decode embeddings separately to bound the trainer's CPU trit unpack workspace.
+    x = pad_sequence([model.embed_tokens(ids.to(device)) for ids in sequences], batch_first=True)
+    angles = torch.arange(x.shape[1], device=device)[:, None] * model.rope_freq
+    last = torch.tensor(lengths, device=device) - 1
+    rows = torch.arange(len(sequences), device=device)
+    stop = max(capture_layers) if capture_layers else len(model.layers) - 1
+    for li, block in enumerate(model.layers):
+        if li in capture_layers:
+            names = writer_names(li, model.spec.interval)
+            writers = [getattr(block, name.split(".")[2]) for name in names]
+
+            def forward_capture(hidden, index):
+                samples = []
+
+                def sample(module, args, out):
+                    samples.extend((args[0].index_select(0, index)[0], out.index_select(0, index)[0]))
+
+                with ExitStack() as hooks:
+                    for writer in writers:
+                        hooks.callback(writer.register_forward_hook(sample).remove)
+                    result = block(hidden, angles)
+                return result, tuple(samples)
+
+            previous = x[rows, last]
+            x, samples = torch.vmap(forward_capture)(x, last[:, None])
+            residual = x[rows, last]
+            if not torch.equal(residual, previous + samples[1] + samples[3]):
+                raise ValueError(f"Unrecognized post-write mixing after {names}")
+            record(li, names, samples, residual)
+        else:
+            x = torch.vmap(block, in_dims=(0, None))(x, angles)
+        if li == stop:
+            break
+    if record is None:
+        return model.lm_head(rms(x[rows, last], model.final_norm, model.spec.eps))
+
+
 @contextmanager
 def inference_weight_cache(model, reserve_gib):
     """Reuse immutable dequantized projection tiles within one evaluation."""
@@ -45,6 +107,8 @@ def inference_weight_cache(model, reserve_gib):
         for matrix in model.modules():
             if not isinstance(matrix, PackedWeight) or matrix.embedding or matrix.shadows is not None:
                 continue
+            matrix.forward = partial(_frozen_projection, matrix)
+            cleanup.callback(delattr, matrix, "forward")
             size = matrix.rows * matrix.width * matrix.compute_dtype.itemsize
             if allocated + size <= budget:
                 matrix.tile = lru_cache(maxsize=None)(matrix.tile)
@@ -55,48 +119,34 @@ def inference_weight_cache(model, reserve_gib):
 
 
 @torch.inference_mode()
-def _capture(model, tokenizer, texts, system, layers):
-    """Record logical writer inputs/outputs and verify the two residual additions."""
-    io, last = {}, {}
-    means = torch.zeros(len(layers), model.spec.hidden, dtype=torch.float64)
-    with ExitStack() as hooks:
-        for li in layers:
-            block = model.layers[li]
-            names = writer_names(li, model.spec.interval)
-            for name in names:
-                writer = getattr(block, name.split(".")[2])
-                xs = torch.empty(len(texts), writer.width, dtype=torch.bfloat16)
-                ys = torch.empty(len(texts), writer.rows, dtype=torch.bfloat16)
-                io[name] = (xs, ys)
+def _capture(model, tokenizer, texts, system, layers, batch_size):
+    io = {}
+    sums = {li: torch.zeros(model.spec.hidden, dtype=torch.float64) for li in layers}
 
-                def capture_writer(module, args, output, *, xs=xs, ys=ys, name=name):
-                    xs[row].copy_(args[0][-1])
-                    ys[row].copy_(output[-1])
-                    last[name] = output[-1]
+    def record(li, names, samples, residual):
+        sums[li] += residual.double().sum(0).cpu()
+        for name, x, y in zip(names, samples[::2], samples[1::2], strict=True):
+            if name not in io:
+                io[name] = (torch.empty(len(texts), x.shape[-1], dtype=torch.bfloat16),
+                            torch.empty(len(texts), y.shape[-1], dtype=torch.bfloat16))
+            xs, ys = io[name]
+            xs[start:start + len(x)].copy_(x)
+            ys[start:start + len(y)].copy_(y)
 
-                hooks.callback(writer.register_forward_hook(capture_writer).remove)
-
-            def check_block(module, args, output, *, names=names):
-                direct = (args[0][-1] + last.pop(names[0])) + last.pop(names[1])
-                if not torch.equal(output[-1], direct):
-                    raise ValueError(f"Unrecognized post-write mixing after {names}. Cannot use clean Liber path.")
-
-            hooks.callback(block.register_forward_hook(check_block).remove)
-        for row, text in enumerate(texts):
-            ids = format_prefill_texts(tokenizer, [text], system)["input_ids"][0]
-            states = model.last_token_residuals(ids.to(model.final_norm.device), layers)
-            means += torch.stack([states[i] for i in layers]).cpu().double()
-    return (means / len(texts)).float(), io
+    for start in range(0, len(texts), batch_size):
+        ids = token_rows(tokenizer, texts[start:start + batch_size], system)
+        batch_forward(model, ids, layers, record)
+    return (torch.stack([sums[li] for li in layers]) / len(texts)).float(), io
 
 
-def calibrate(source, train, layers, system, cache, *, precision="float32", reserve_gib=16):
+def calibrate(source, train, layers, system, cache, *, precision="float32", reserve_gib=16, batch_size=1):
     if cache.exists():
         return torch.load(cache, weights_only=True, map_location="cpu", mmap=True)
     model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(source, device="cuda", precision=precision)
     model.eval()
     with inference_weight_cache(model, reserve_gib):
-        good, xg = _capture(model, tokenizer, train[0], system, layers)
-        bad, xb = _capture(model, tokenizer, train[1], system, layers)
+        good, xg = _capture(model, tokenizer, train[0], system, layers, batch_size)
+        bad, xb = _capture(model, tokenizer, train[1], system, layers, batch_size)
     result = dict(directions=dict(zip(layers, refusal_direction(bad, good))), good=xg, bad=xb)
     tmp = cache.with_suffix(".tmp")
     torch.save(result, tmp)
