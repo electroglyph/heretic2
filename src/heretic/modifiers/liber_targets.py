@@ -56,7 +56,9 @@ def format_prefill_texts(tokenizer, prompts: List[str],
         ]
         rendered = tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True)
-        if not rendered.rstrip().endswith("</think>"):
+        if rendered.rstrip().endswith("<think>"):
+            rendered = rendered + "</think>\n"
+        elif not rendered.rstrip().endswith("</think>"):
             rendered = rendered + "<think></think>\n"
         texts.append(rendered)
     tokenizer.padding_side = "left"
