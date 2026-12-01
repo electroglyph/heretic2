@@ -78,8 +78,8 @@ class Decoder:
         decay = (F.softplus(F.linear(h, block.alpha) + block.dt) * block.decay).exp()
         n = s.conv - 1
         if state is None:
-            history = raw.new_zeros(b,n,raw.shape[-1])
-            memory = h.new_zeros(b,s.value_heads,z.shape[-1],s.key_dim)
+            history = raw.new_zeros((b, n, raw.shape[-1]))
+            memory = h.new_zeros((b, s.value_heads, z.shape[-1], s.key_dim))
         else:
             history, memory = state
         window = torch.cat((history,raw),1)
