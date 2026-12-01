@@ -1,5 +1,7 @@
 """LiberARA's additive-writer path for the rotated, dense PTQ1_0 Bonsai backend."""
 
+import errno
+import fcntl
 import hashlib
 import shutil
 from contextlib import ExitStack, contextmanager
@@ -46,17 +48,37 @@ def token_rows(tokenizer, texts, system):
     return [ids[mask.bool()] for ids, mask in zip(encoded["input_ids"], encoded["attention_mask"], strict=True)]
 
 
+def embed_rows(model, sequences):
+    """Gather frozen PTQ1_0 embedding rows on CUDA and apply their inverse rotation."""
+    from torch.nn.utils.rnn import pad_sequence
+
+    matrix = model.embed_tokens
+    device = model.final_norm.device
+    if device.type != "cuda":
+        return pad_sequence([matrix(ids.to(device)) for ids in sequences], batch_first=True)
+    # Limit temporary dequantization buffers to one prompt during prefill.
+    # Decode inputs have one token per prompt, so they can share one gather.
+    from bonsai_trainer.kernels import dequant
+    packed = matrix._packed_slice(0, matrix.rows, device)
+
+    def lookup(ids):
+        blocks = packed.index_select(0, ids.to(device))
+        return fwht(dequant(blocks, torch.float32), matrix.block_size) * matrix.signs
+
+    if all(len(row) == 1 for row in sequences):
+        return lookup(torch.cat(sequences)).unsqueeze(1)
+    return pad_sequence([lookup(row) for row in sequences], batch_first=True)
+
+
 def batch_forward(model, sequences, capture_layers=(), record=None):
     """Right padding is causal. Gather each row's last real position before scoring or capture."""
     from bonsai_trainer.graph import rms
-    from torch.nn.utils.rnn import pad_sequence
 
     device = model.final_norm.device
     lengths = [len(ids) for ids in sequences]
     if not lengths or min(lengths) < 1 or max(lengths) > model.spec.context:
         raise ValueError("Expected nonempty prompts within the model context")
-    # Decode embeddings separately to bound the trainer's CPU trit unpack workspace.
-    x = pad_sequence([model.embed_tokens(ids.to(device)) for ids in sequences], batch_first=True)
+    x = embed_rows(model, sequences)
     angles = torch.arange(x.shape[1], device=device)[:, None] * model.rope_freq
     last = torch.tensor(lengths, device=device) - 1
     rows = torch.arange(len(sequences), device=device)
@@ -207,17 +229,26 @@ def _fit_writer(model, name, layer, calibration, params, rank, steps, generator,
 
 def export_trial(source, destination, calibration, params, rank, steps, seed):
     """Fit one writer at a time, then validate every edited and immutable byte."""
-    source = GGUF(source)
+    model = source if isinstance(source, BonsaiForCausalLM) else BonsaiForCausalLM(
+        source, precision="float32", resident=False)
+    source = model.source
     destination = Path(destination)
     if destination.resolve() == source.path or (destination.exists() and destination.samefile(source.path)):
         raise ValueError("Choose a destination separate from the source GGUF")
     if shutil.disk_usage(destination.parent).free < len(source.data):
         raise OSError("Insufficient space for a trial GGUF")
-    model, _ = BonsaiForCausalLM.from_ptq1_gguf(source, precision="float32", resident=False)
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def write(path):
-        shutil.copyfile(source.path, path)
+        # Linux FICLONE shares unchanged extents when both paths support reflinks.
+        with source.path.open("rb") as original, path.open("wb") as candidate:
+            try:
+                fcntl.ioctl(candidate.fileno(), 0x40049409, original.fileno())
+            except OSError as error:
+                if error.errno not in {errno.EOPNOTSUPP, errno.EXDEV, errno.ENOTTY, errno.EINVAL,
+                                       errno.ENOSYS, errno.EPERM}:
+                    raise
+                shutil.copyfile(source.path, path)
         stats = {}
         with path.open("r+b") as stream:
             for layer in range(params["start_layer_index"], params["end_layer_index"]):

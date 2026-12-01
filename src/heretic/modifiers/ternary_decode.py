@@ -1,7 +1,7 @@
 """Incremental greedy decoding for the Bonsai hybrid text backbone."""
 import torch
 from torch.nn import functional as F
-from torch.nn.utils.rnn import pad_sequence
+from .ternary_liber import embed_rows
 
 from bonsai_trainer.graph import rms, rope
 
@@ -16,7 +16,7 @@ class Decoder:
     def forward(self, sequences, keep=None):
         model = self.model
         device = model.final_norm.device
-        x = pad_sequence([model.embed_tokens(ids.to(device)) for ids in sequences], batch_first=True)
+        x = embed_rows(model, sequences)
         batch, length, _ = x.shape
         lengths = torch.tensor([len(ids) for ids in sequences], device=device)
         index = None if keep is None else torch.tensor(keep, device=device)
