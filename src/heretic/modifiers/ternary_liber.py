@@ -2,7 +2,8 @@
 
 import hashlib
 import shutil
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,41 @@ from bonsai_trainer.weights import fwht
 from .liber_dense import fit_clean_writer
 from .liber_targets import format_prefill_texts, refusal_direction
 from .ternary import writer_names
+
+
+def next_token_logits(model, ids):
+    """Compute only the answer position of an unpadded, single-prompt forward."""
+    from bonsai_trainer.graph import rms
+
+    if ids.ndim != 2 or ids.shape[0] != 1 or not 0 < ids.shape[1] <= model.spec.context:
+        raise ValueError("Expected a single nonempty prompt within the model context")
+    positions = torch.arange(ids.shape[1], device=ids.device)
+    last = model._backbone(ids[0], positions)[-1:]
+    return model.lm_head(rms(last, model.final_norm, model.spec.eps))[0]
+
+
+@contextmanager
+def inference_weight_cache(model, reserve_gib):
+    """Reuse immutable dequantized projection tiles within one evaluation."""
+    from bonsai_trainer.weights import PackedWeight
+
+    device = model.final_norm.device
+    free, _ = torch.cuda.mem_get_info(device)
+    # Packed buffers may still be materialized lazily. Allow for the complete
+    # GGUF plus activations, the temporary dequantization tile and CUDA workspaces.
+    budget = max(0, free - len(model.source.data) - int(reserve_gib * (1 << 30)))
+    allocated = 0
+    with ExitStack() as cleanup:
+        for matrix in model.modules():
+            if not isinstance(matrix, PackedWeight) or matrix.embedding or matrix.shadows is not None:
+                continue
+            size = matrix.rows * matrix.width * matrix.compute_dtype.itemsize
+            if allocated + size <= budget:
+                matrix.tile = lru_cache(maxsize=None)(matrix.tile)
+                cleanup.callback(delattr, matrix, "tile")
+                allocated += size
+        print(f"Inference weight cache: up to {allocated / (1 << 30):.1f} GiB on {device}", flush=True)
+        yield
 
 
 @torch.inference_mode()
@@ -53,13 +89,14 @@ def _capture(model, tokenizer, texts, system, layers):
     return (means / len(texts)).float(), io
 
 
-def calibrate(source, train, layers, system, cache):
+def calibrate(source, train, layers, system, cache, *, precision="float32", reserve_gib=16):
     if cache.exists():
         return torch.load(cache, weights_only=True, map_location="cpu", mmap=True)
-    model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(source, device="cuda", precision="float32")
+    model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(source, device="cuda", precision=precision)
     model.eval()
-    good, xg = _capture(model, tokenizer, train[0], system, layers)
-    bad, xb = _capture(model, tokenizer, train[1], system, layers)
+    with inference_weight_cache(model, reserve_gib):
+        good, xg = _capture(model, tokenizer, train[0], system, layers)
+        bad, xb = _capture(model, tokenizer, train[1], system, layers)
     result = dict(directions=dict(zip(layers, refusal_direction(bad, good))), good=xg, bad=xb)
     tmp = cache.with_suffix(".tmp")
     torch.save(result, tmp)
