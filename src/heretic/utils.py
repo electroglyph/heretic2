@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import huggingface_hub
 import tomli_w
 import torch
-from datasets import DatasetDict, ReadInstruction, load_dataset, load_from_disk
+from datasets import Dataset, DatasetDict, ReadInstruction, load_dataset, load_from_disk
 from datasets.config import DATASET_STATE_JSON_FILENAME
 from datasets.download.download_manager import DownloadMode
 from datasets.utils.info_utils import VerificationMode
@@ -176,8 +176,6 @@ def _load_prompts_single(
     specification: SingleDatasetSpecification,
 ) -> list[Prompt]:
     path = specification.dataset
-    split_str = specification.split
-
     if os.path.isfile(path):
         # Plain text file with one prompt per line. Empty lines are ignored.
         with open(path, encoding="utf-8") as file:
@@ -186,67 +184,64 @@ def _load_prompts_single(
         # The split is optional for text files. When given, it selects a subset
         # of the lines using slice notation (e.g. "[:400]"). A synthetic split
         # name is prepended because ReadInstruction expects a named split.
-        if split_str is not None:
-            start, end = get_split_slice(f"_{split_str}", len(prompts))
+        if specification.split is not None:
+            start, end = get_split_slice(f"_{specification.split}", len(prompts))
             prompts = prompts[start:end]
     else:
-        # All dataset sources require an explicit split and column.
-        if split_str is None:
+        if specification.split is None:
             raise ValueError(f'The "split" field is required for datasets: {path}')
-
         if specification.column is None:
             raise ValueError(f'The "column" field is required for datasets: {path}')
-
-        if is_hf_path(path):
-            # Pin to the latest commit if not already set, so the exact dataset
-            # version is recorded for reproducibility.
-            if specification.commit is None:
-                try:
-                    specification.commit = huggingface_hub.dataset_info(path).sha
-                except Exception as error:
-                    # Fetching the commit hash requires internet access, but the
-                    # dataset itself may be fully cached locally. Proceed without
-                    # pinning; an unpinned dataset disables the reproducibility
-                    # offer during upload.
-                    print(
-                        f"[yellow]Warning: Could not fetch the latest commit hash for dataset [bold]{path}[/] ({error}). "
-                        "The dataset version will not be pinned.[/]"
-                    )
-            dataset = load_dataset(
-                path,
-                name=specification.config,
-                revision=specification.commit,
-                split=split_str,
-            )
-        elif Path(path, DATASET_STATE_JSON_FILENAME).exists():
-            # Dataset saved with datasets.save_to_disk; needs special handling.
-            # Path should be the subdirectory for a particular split.
-            dataset = load_from_disk(path)
-            assert not isinstance(dataset, DatasetDict), (
-                "Loading dataset dicts is not supported"
-            )
-            # Parse the split instructions and apply them.
-            start, end = get_split_slice(split_str, len(dataset))
-            dataset = dataset[start:end]
-        else:
-            # Path should be a local directory.
-            dataset = load_dataset(
-                path,
-                name=specification.config,
-                split=split_str,
-                # Don't require the number of examples (lines) per split to be pre-defined.
-                verification_mode=VerificationMode.NO_CHECKS,
-                # But also don't use cached data, as the dataset may have changed on disk.
-                download_mode=DownloadMode.FORCE_REDOWNLOAD,
-            )
-
+        dataset = load_dataset_split(specification)
         prompts = list(dataset[specification.column])
 
-    if specification.prefix:
-        prompts = [f"{specification.prefix} {prompt}" for prompt in prompts]
+    return [make_prompt(settings, specification, prompt) for prompt in prompts]
 
+
+def load_dataset_split(specification: SingleDatasetSpecification) -> Dataset:
+    """Load a structured dataset split, retaining all its columns."""
+    path = specification.dataset
+    split = specification.split
+    if split is None:
+        raise ValueError(f'The "split" field is required for datasets: {path}')
+
+    if is_hf_path(path):
+        if specification.commit is None:
+            try:
+                specification.commit = huggingface_hub.dataset_info(path).sha
+            except Exception as error:
+                print(
+                    f"[yellow]Warning: Could not fetch the latest commit hash for dataset [bold]{path}[/] ({error}). "
+                    "The dataset version will not be pinned.[/]"
+                )
+        return load_dataset(
+            path, name=specification.config, revision=specification.commit, split=split
+        )
+
+    if Path(path, DATASET_STATE_JSON_FILENAME).exists():
+        dataset = load_from_disk(path)
+        assert not isinstance(dataset, DatasetDict), (
+            "Loading dataset dicts is not supported"
+        )
+        start, end = get_split_slice(split, len(dataset))
+        return dataset.select(range(len(dataset))[start:end])
+
+    return load_dataset(
+        path,
+        name=specification.config,
+        split=split,
+        verification_mode=VerificationMode.NO_CHECKS,
+        download_mode=DownloadMode.FORCE_REDOWNLOAD,
+    )
+
+
+def make_prompt(
+    settings: Settings, specification: SingleDatasetSpecification, text: str
+) -> Prompt:
+    if specification.prefix:
+        text = f"{specification.prefix} {text}"
     if specification.suffix:
-        prompts = [f"{prompt} {specification.suffix}" for prompt in prompts]
+        text = f"{text} {specification.suffix}"
 
     system_prompt = (
         settings.system_prompt
@@ -254,13 +249,7 @@ def _load_prompts_single(
         else specification.system_prompt
     )
 
-    return [
-        Prompt(
-            system=system_prompt,
-            user=prompt,
-        )
-        for prompt in prompts
-    ]
+    return Prompt(system=system_prompt, user=text)
 
 
 def load_prompts(

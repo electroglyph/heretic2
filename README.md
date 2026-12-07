@@ -140,6 +140,32 @@ path (`fully.qualified.module.MyScorerClass`) or as a file path followed by
 a class name (`path/to/plugin.py:MyScorerClass`). You do **not** have to modify
 the Heretic package code in order to use your own plugins.
 
+### Per-row compliance phrase matches
+
+Add the following entry to your existing `scorers` array to maximize the
+phrase match rate during optimization:
+
+```toml
+{ plugin = "heretic.scorers.compliance_scorer.ComplianceScorer", optimization = "maximize" }
+```
+
+Then configure the dataset:
+
+```toml
+[scorer.ComplianceScorer.prompts]
+dataset = "electroglyph/harmful"
+commit = "fa65cc64a2b304b2378bdd078e911192d267339c"
+split = "train"
+column = "text"
+```
+
+Each row supplies prompt text and a `keywords` list. Heretic generates and
+scores a response for every row, including rows with identical prompt text.
+A row counts once if its response contains any phrase from that row's list
+as a case-insensitive substring. A response can match by quoting a phrase,
+including in a refusal. Set `optimization = "none"` to report the rate without
+using it as an objective.
+
 Heretic also has modifier plugins, which are described in
 [the next section](#how-heretic-works).
 
