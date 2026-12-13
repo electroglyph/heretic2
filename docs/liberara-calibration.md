@@ -30,3 +30,17 @@ measured fixed-prefix routing data before interpreting an improvement.
 The end-of-study controls compare the winner with the router penalty disabled
 and then with both additions disabled. Compare these two controls to isolate
 the effect of the extra positions.
+
+## Next experiment — joint residual preservation
+
+Investigate joint residual preservation across the entire edited layer window
+using actual combined activations. LiberARA fits each writer independently
+against cached baseline inputs. Earlier edits can change the inputs that later
+writers receive.
+
+If the paired controls show better routing but persistent continuation drift,
+run the same benign calibration prompts through the window with all edits
+active. Compare the residuals at the window exit with the unedited model at
+matching token positions. Test whether constraining that combined change
+preserves held-out continuation quality and task performance better than
+uniformly shrinking the edits by a comparable amount.
