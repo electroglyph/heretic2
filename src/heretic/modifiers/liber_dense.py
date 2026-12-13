@@ -238,11 +238,28 @@ def _removed_optimize_column_sliced():
     Replaced by optimize_sliced_matching. Git history preserves the code."""
 
 
-def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=None):
-    """Sample the Liber window (exclusive stop) and optimizer settings."""
+def _suggest_window(trial, first, stop, width_first):
     middle = (first + stop) // 2
-    start = trial.suggest_int("start_layer_index", first, min(middle, stop - 1))
-    end = trial.suggest_int("end_layer_index", min(middle + 1, stop), stop)
+    if not width_first:
+        return (trial.suggest_int("start_layer_index", first, middle),
+                trial.suggest_int("end_layer_index", middle + 1, stop))
+
+    # Uniform endpoints concentrate startup trials around half the model.
+    # Give every width equal prior mass and retain every midpoint-crossing window.
+    width = trial.suggest_int("window_width", 1, stop - first)
+    low = max(first, middle + 1 - width)
+    high = min(middle, stop - width)
+    # Keep position in the multivariate TPE intersection even for a unique start.
+    # Shift the median from 50% to 62.5% without excluding early starts.
+    u = trial.suggest_float("window_position", 0.0, 1.0)
+    position = u + 0.5 * u * (1.0 - u)
+    start = min(high, low + int(position * (high - low + 1)))
+    return start, start + width
+
+
+def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=None, *, width_first=False):
+    """Sample the Liber window (exclusive stop) and optimizer settings."""
+    start, end = _suggest_window(trial, first, stop, width_first)
     dense, ridge = paths(start, end) if paths else (True, True)
     return dict(
         start_layer_index=start,

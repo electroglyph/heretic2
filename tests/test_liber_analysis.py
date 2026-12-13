@@ -147,3 +147,48 @@ def test_dense_statistics():
     assert details["closure_calls"] >= 1
     assert details["selected_columns"] == 3
     torch.testing.assert_close(updated.norm(dim=1), w.norm(dim=1))
+
+
+@pytest.mark.parametrize("first,stop", [(0, 1), (0, 2), (3, 10), (0, 24)])
+def test_width_first_preserves_all_windows(first, stop):
+    from heretic.modifiers.liber_dense import _suggest_window
+
+    middle = (first + stop) // 2
+    expected = {(i, j) for i in range(first, middle + 1)
+                for j in range(middle + 1, stop + 1)}
+    actual = set()
+    for width in range(1, stop - first + 1):
+        starts = []
+        for index in range(101):
+            trial = SimpleNamespace(suggest_int=lambda *args: width,
+                                    suggest_float=lambda *args: index / 100)
+            start, end = _suggest_window(trial, first, stop, True)
+            assert end - start == width
+            actual.add((start, end))
+            starts.append(start)
+        assert starts == sorted(starts)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("model_type,mode,width_first", [
+    ("lfm3", "auto", True), ("other", "auto", False),
+    ("lfm3", "endpoints", False), ("other", "width_first", True),
+])
+def test_liber_window_sampling_and_replay(model_type, mode, width_first):
+    from optuna.trial import FixedTrial
+    from heretic.modifiers.liber import LiberARA, LiberParameters, Settings
+
+    model = SimpleNamespace(get_layers=lambda: range(24),
+                            model=SimpleNamespace(config=SimpleNamespace(model_type=model_type)))
+    modifier = object.__new__(LiberARA)
+    modifier.settings = Settings(window_sampling=mode)
+    modifier.good_prompts = modifier.bad_prompts = [None]
+    modifier.r_planes = torch.empty(25, 4)
+    modifier._scan_specs = {12: {0: {"leaky": True}}}
+    modifier._writer_list = lambda model, layers, li: [torch.nn.Linear(4, 4)] if li == 12 else []
+    params = (dict(window_width=5, window_position=0.5) if width_first
+              else dict(start_layer_index=8, end_layer_index=13))
+    trial = FixedTrial(dict(**params, gamma=0.5, lambda_preserve=0.7, top_atom_fraction=0.1))
+    result = modifier.suggest_parameters(SimpleNamespace(get_model=lambda: model), trial)
+    assert (result.start_layer_index, result.end_layer_index) == ((11, 16) if width_first else (8, 13))
+    assert LiberParameters.from_dict(result.to_dict()) == result

@@ -91,6 +91,10 @@ class LiberParameters(Serializable):
 
 
 class Settings(BaseModel):
+    window_sampling: Literal["auto", "width_first", "endpoints"] = Field(
+        default="auto",
+        description="Auto samples width first on LFM3 and independent endpoints elsewhere.",
+    )
     orientation: Literal["unsigned", "projection", "contrast"] = "unsigned"
     ranking: Literal["power", "efficiency"] = "power"
     harmless_rank: int = Field(default=64, ge=0)
@@ -419,8 +423,12 @@ class LiberARA(Modifier[LiberParameters]):
                      if writer.weight.shape[0] == self.r_planes.shape[1]}
             return False in flags, True in flags
 
+        sampling = self.settings.window_sampling
+        if sampling == "auto":
+            sampling = "width_first" if model.model.config.model_type == "lfm3" else "endpoints"
         return LiberParameters(**suggest_liber_parameters(
-            trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths))
+            trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths,
+            width_first=sampling == "width_first"))
 
     # -- edit ----------------------------------------------------------------
     def modify_model(self, ctx: Context, parameters: LiberParameters) -> None:
