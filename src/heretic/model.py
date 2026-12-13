@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from inspect import signature
 from typing import Any, TypeAlias, cast
 
 import torch
@@ -31,6 +32,26 @@ from transformers.generation import (
 from .config import QuantizationMethod, Settings
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
+
+
+def _lfm3_cache_input(module, args, kwargs):
+    # Legacy LiquidAI code silently swallows the new keyword in **kwargs,
+    # allocating a fresh cache for each one-token decode.
+    cache = kwargs.pop("cache", None)
+    if cache is not None:
+        previous = kwargs.get("past_key_values")
+        if previous is not None and previous is not cache:
+            raise ValueError("Conflicting LFM3 generation caches")
+        kwargs["past_key_values"] = cache
+    return args, kwargs
+
+
+def _adapt_lfm3_cache(model):
+    if model.config.model_type != "lfm3":
+        return
+    params = signature(model.forward).parameters
+    if "past_key_values" in params and "cache" not in params:
+        model.register_forward_pre_hook(_lfm3_cache_input, with_kwargs=True)
 
 
 def get_model_class(
@@ -217,6 +238,7 @@ class Model:
                     **extra_kwargs,
                 )
 
+                _adapt_lfm3_cache(self.model)
                 self.dtype = self.model.dtype
 
                 # If we reach this point and the model requires trust_remote_code,
@@ -448,6 +470,7 @@ class Model:
             **extra_kwargs,
         )
 
+        _adapt_lfm3_cache(self.model)
         check_model_resident(self.model)
 
         self.needs_reload = False
