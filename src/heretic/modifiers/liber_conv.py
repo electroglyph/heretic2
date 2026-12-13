@@ -26,8 +26,7 @@ def _conv_taps(mod: nn.Module) -> Optional[List[Tensor]]:
         w = mod.weight.detach().float().cpu()
         if mod.groups == w.shape[0] and w.shape[1] == 1:
             # depthwise [C, 1, K...]: taps are per-channel vectors
-            k = w.shape[2]
-            return [w[:, 0, i].reshape(-1) for i in range(k)]
+            return list(w.flatten(1).unbind(1))
     return None
 
 
@@ -67,12 +66,11 @@ def scan_post_ops(
     model.eval()
     device = next(model.parameters()).device
     out_ptr: Dict[int, int] = {}
-    out_shape: Dict[int, Tuple] = {}
     # Live refs: freed writer outputs get their storage recycled by later
     # modules, which would false-match pointer comparison. Holding them for
     # the duration of the forward makes every match genuine dataflow.
     out_keep: Dict[int, Tensor] = {}
-    con_in: Dict[Tuple[int, int], List[int]] = {}
+    con_in: Dict[Tuple[int, int], Dict[int, int]] = {}
     order: Dict[Tuple[str, int, int], int] = {}
     tick = [0]
 
@@ -82,27 +80,16 @@ def scan_post_ops(
             if torch.is_tensor(t):
                 out_keep[pos] = t.detach()
                 out_ptr[pos] = t.data_ptr()
-                out_shape[pos] = tuple(t.shape)
         return _fn
 
     def c_hook(li: int, ci: int):
-        def _fn(_m, args, kwargs=None):
-            try:
-                if isinstance(args, tuple):
-                    x = args[0] if len(args) > 0 else None
-                    if x is None and isinstance(kwargs, dict):
-                        for v in kwargs.values():
-                            if torch.is_tensor(v):
-                                x = v
-                                break
-                else:
-                    x = args
-                if torch.is_tensor(x):
-                    con_in.setdefault((li, ci), []).append(x.data_ptr())
-                    order[("conv", li, ci)] = tick[0]
-                    tick[0] += 1
-            except Exception:
-                pass
+        def _fn(_m, args, kwargs):
+            x = args[0] if args else next(
+                (v for v in kwargs.values() if torch.is_tensor(v)), None)
+            if torch.is_tensor(x):
+                con_in.setdefault((li, ci), {})[x.data_ptr()] = tick[0]
+                order[("conv", li, ci)] = tick[0]
+                tick[0] += 1
         return _fn
 
     def w_order(pos: int):
@@ -130,7 +117,7 @@ def scan_post_ops(
                     seen.append(m)
             conv_mods[li] = seen
             for ci, m in enumerate(seen):
-                handles.append(m.register_forward_pre_hook(c_hook(li, ci)))
+                handles.append(m.register_forward_pre_hook(c_hook(li, ci), with_kwargs=True))
         enc = tokenizer(texts[:batch_size], return_tensors="pt", padding=True,
                         truncation=True, return_token_type_ids=False).to(device)
         with torch.no_grad():
@@ -148,7 +135,7 @@ def scan_post_ops(
             gpos = next(p for p, mod in pos_of.items() if mod is w)
             spec: dict = {"kind": "clean", "taps": [], "has_bias": False}
             for ci, m in enumerate(conv_mods.get(li, [])):
-                ptrs = con_in.get((li, ci), [])
+                ptrs = con_in.get((li, ci), {})
                 taps = _conv_taps(m)
                 nv = _norm_vector(m)
                 # Both required: pointer match AND the consumer runs after
@@ -156,9 +143,9 @@ def scan_post_ops(
                 # from a pre-write module has the same pointer but ran
                 # earlier; order-only followers consume the residual sum,
                 # not the isolated write).
-                after = order.get(("conv", li, ci), -1) > order.get(
-                    ("writer", gpos, -1), 10 ** 9)
-                consumed = out_ptr.get(gpos, -1) in ptrs and after
+                written = order.get(("writer", gpos, -1), 10 ** 9)
+                after = order.get(("conv", li, ci), -1) > written
+                consumed = ptrs.get(out_ptr.get(gpos, -1), -1) > written
                 if taps is not None and consumed:
                     spec = {"kind": "depthwise_conv",
                             "taps": [t.tolist() for t in taps],
@@ -190,15 +177,14 @@ def build_leak_span(r_unit: Tensor,
     vecs = [r_unit.detach().float().reshape(-1)]
     for spec in op_specs:
         for tap in spec.get("taps", []):
-            d = torch.tensor(tap, dtype=torch.float32)
+            d = torch.as_tensor(tap, dtype=torch.float32, device=r_unit.device)
             if d.numel() == vecs[0].numel():
                 vecs.append(d * vecs[0])
     M = torch.stack(vecs, dim=1)  # (D, m)
-    Q, R = torch.linalg.qr(M)
-    keep = R.abs().diag() > 1e-6 * R.abs().max().clamp_min(1e-12)
-    if int(keep.sum()) == 0:
-        keep[0] = True
-    return Q[:, keep].contiguous()
+    # A dependent early tap makes the corresponding QR column arbitrary.
+    # SVD retains the actual span even when later taps add new directions.
+    U, values, _ = torch.linalg.svd(M, full_matrices=False)
+    return U[:, values > 1e-6 * values.max()].contiguous()
 
 
 @torch.no_grad()
@@ -218,41 +204,10 @@ def probe_leak(
     """
     if post_mod is None:
         return 0.0
-    model.eval()
-    device = next(model.parameters()).device
     r = r_unit.detach().float().reshape(-1)
-    rec: Dict[str, Tensor] = {}
-
-    def post_hook(_m, _a, out):
-        t = out[0] if isinstance(out, tuple) else out
-        if torch.is_tensor(t):
-            rec.setdefault("z", []).append(t.detach().float().cpu())
-
-    # clean pass
-    h1 = post_mod.register_forward_hook(post_hook)
-    enc = tokenizer(texts[:2], return_tensors="pt", padding=True,
-                    truncation=True, return_token_type_ids=False).to(device)
-    with torch.no_grad():
-        model(**enc, use_cache=False)
-    h1.remove()
-    z = torch.cat(rec["z"], dim=0)
-    if z.ndim == 3:
-        # channel-last (B, L, D) -> last position; channel-first
-        # (B, C=D, L) conv output -> last time step
-        if z.shape[-1] == r.numel():
-            z = z[:, -1, :]
-        elif z.shape[1] == r.numel():
-            z = z[:, :, -1]
-        else:
-            raise RuntimeError(f"cannot locate channel dim in {tuple(z.shape)}")
-    z = z.reshape(-1, r.numel())
-    base = float((z @ r).norm().item())
+    base = post_output_projection(model, post_mod, r, tokenizer, texts[:2])
     if base < 1e-9:
         return 0.0
-
-    # ablated pass: project r out of the writer in-hook (functional replace)
-    rec.clear()
-    rec["ablate"] = True  # type: ignore[assignment]
 
     def writer_replace(_m, _a, out):
         t = out[0] if isinstance(out, tuple) else out
@@ -266,22 +221,8 @@ def probe_leak(
             return yn.reshape(t.shape).to(t.dtype)
         return out
 
-    h2 = writer.register_forward_hook(writer_replace)
-    h3 = post_mod.register_forward_hook(post_hook)
-    with torch.no_grad():
-        model(**enc, use_cache=False)
-    h2.remove()
-    h3.remove()
-    z2 = torch.cat(rec["z"], dim=0)
-    if z2.ndim == 3:
-        if z2.shape[-1] == r.numel():
-            z2 = z2[:, -1, :]
-        elif z2.shape[1] == r.numel():
-            z2 = z2[:, :, -1]
-        else:
-            raise RuntimeError(
-                f"cannot locate channel dim in {tuple(z2.shape)}")
-    leak = float((z2.reshape(-1, r.numel()) @ r).norm().item())
+    with writer.register_forward_hook(writer_replace):
+        leak = post_output_projection(model, post_mod, r, tokenizer, texts[:2])
     return leak / base
 
 
@@ -301,7 +242,7 @@ def post_output_projection(
     """
     model.eval()
     device = next(model.parameters()).device
-    r = r_unit.detach().float().reshape(-1)
+    r = r_unit.detach().float().cpu().reshape(-1)
     rec: Dict[str, list] = {}
 
     def post_hook(_m, _a, out):
@@ -317,14 +258,19 @@ def post_output_projection(
     finally:
         h.remove()
     z = torch.cat(rec["z"], dim=0)
-    if z.ndim == 3:
+    if isinstance(post_mod, nn.Conv1d):
+        # A causal Conv1d may emit a padded tail that the caller discards.
+        last = min(enc["input_ids"].shape[-1], z.shape[-1]) - 1
+        z = z[:, :, last]
+    elif isinstance(post_mod, nn.Conv2d):
+        z = z[:, :, -1, -1]
+    elif z.ndim == 3:
         if z.shape[-1] == r.numel():
             z = z[:, -1, :]
         elif z.shape[1] == r.numel():
             z = z[:, :, -1]
         else:
-            raise RuntimeError(
-                f"cannot locate channel dim in {tuple(z.shape)}")
+            raise RuntimeError(f"cannot locate channel dim in {tuple(z.shape)}")
     return float((z.reshape(-1, r.numel()) @ r).norm().item())
 
 
@@ -367,5 +313,5 @@ def apply_s_ridge(
     W = W + gamma * torch.outer(a_orth, beta * mask.float())
     if preserve_col_norms:
         W = W * (norms / W.norm(dim=0, keepdim=True).clamp_min(1e-8))
-    return W, {"redirect_atoms": int(mask.sum().item()),
+    return W, {"redirect_atoms": k,
                "span_rank": int(S.shape[1])}

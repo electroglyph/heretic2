@@ -403,13 +403,11 @@ class LiberARA(Modifier[LiberParameters]):
                     a_l = self.a_mean[l_idx].to(device=device,
                                                 dtype=torch.float32)
                     S = build_leak_span(r_l.cpu(), [spec]).to(device)
-                    a_orth = a_l - S @ (S.T @ a_l)
-                    W_new, info = apply_s_ridge(
-                        base.to(device), S, Xg, Xb, a_orth,
+                    W_new, _ = apply_s_ridge(
+                        base.to(device), S, Xg, Xb, a_l,
                         parameters.gamma, parameters.top_atom_fraction,
                         parameters.lambda_preserve,
                         self.settings.preserve_col_magnitudes)
-                    print(f"LiberARA S-ridge l{l_idx}w{wi}: {info}")
                 else:
                     # Validated dense path (Nov 2026): sliced output matching.
                     # The old analytic -r LBFGS core was proven inert (0/12

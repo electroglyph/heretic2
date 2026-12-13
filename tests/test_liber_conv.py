@@ -52,6 +52,52 @@ class ConvScanTests(unittest.TestCase):
         m.eval()
         return m
 
+    def test_probe_measures_last_real_token(self):
+        model = self._model()
+        ids = torch.randint(0, 64, (2, 13))
+        # The untrimmed output length also equals the channel count.
+        direction = torch.eye(16)[2]
+        captured = []
+        with model.post.register_forward_hook(lambda m, args, out: captured.append(out)):
+            model(ids)
+        expected = captured[0][:, 2, ids.shape[1] - 1].norm().item()
+        actual = lc.post_output_projection(model, model.post, direction, StubTok(ids), ["a", "b"])
+        self.assertAlmostEqual(actual, expected, places=6)
+
+    def test_probe_failure_removes_all_hooks(self):
+        model = self._model()
+        tok = StubTok(torch.randint(0, 64, (2, 12)))
+        calls = []
+
+        def interrupt(m, args):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("interrupted")
+
+        with model.register_forward_pre_hook(interrupt), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            lc.probe_leak(model, model.writer, model.post, torch.eye(16)[0], tok, ["a", "b"])
+        self.assertFalse(model.writer._forward_hooks)
+        self.assertFalse(model.post._forward_hooks)
+
+    def test_dependent_taps_keep_later_independent_directions(self):
+        direction = torch.ones(4) / 2
+        taps = [[1.] * 4, [1., 2., 3., 4.]]
+        span = lc.build_leak_span(direction, [{"taps": taps}])
+        target = direction * torch.tensor(taps[1])
+        torch.testing.assert_close(span @ (span.T @ target), target)
+        self.assertEqual(span.shape[1], 2)
+
+    def test_keyword_norm_consumer(self):
+        class KeywordNorm(ToyPostConv):
+            def forward(self, input_ids, **kwargs):
+                return self.post(input=self.writer(self.embed(input_ids)))
+
+        model = KeywordNorm()
+        model.post = nn.LayerNorm(16)
+        tok = StubTok(torch.randint(0, 64, (2, 12)))
+        specs, _ = lc.scan_post_ops(model, [model], {0: [model.writer]}, tok, ["a"])
+        self.assertEqual(specs[0][0]["kind"], "norm")
+
     def test_detect_and_fix(self) -> None:
         m = self._model()
         r = torch.randn(16)
