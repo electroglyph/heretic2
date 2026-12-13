@@ -153,5 +153,39 @@ class ConvScanTests(unittest.TestCase):
         torch.testing.assert_close(scan(), original + 1)
 
 
+def test_cached_norm_probe_matches_forward():
+    torch.manual_seed(3)
+    model = nn.Sequential(nn.Linear(8, 8), nn.RMSNorm(8)).bfloat16()
+    model[1].weight.data.uniform_(0.2, 2.)
+    x = torch.randn(12, 3, 8).bfloat16()
+    r = torch.nn.functional.normalize(torch.randn(8), dim=0)
+    y = model[0](x)
+    original = (model(x)[:, -1].float() @ r).norm()
+    ablated = (y.float() - (y.float() @ r).unsqueeze(-1) * r).bfloat16()
+    expected = (model[1](ablated)[:, -1].float() @ r).norm() / original
+    actual = lc.probe_norm_outputs(model[1], y[:, -1], r)
+    torch.testing.assert_close(torch.tensor(actual), expected)
+
+
+def test_ridge_cache_matches_direct_formula_across_trials():
+    torch.manual_seed(22)
+    w = torch.randn(8, 12)
+    good, bad = torch.randn(10, 12), torch.randn(7, 12)
+    span = torch.eye(8)[:, :2]
+    target = torch.eye(8)[3]
+    stats = lc.prepare_s_ridge(w, span, good, bad, target)
+    for gamma, fraction, preserve in [(0.5, 0.25, 1.), (0.6, 0.5, 0.7)]:
+        mg, mb = good.square().mean(0), bad.square().mean(0)
+        rho = mb / (mb + preserve * mg + 1e-8)
+        strength = w[:2].norm(dim=0)
+        ids = (mb.sqrt() * strength).topk(round(fraction * 12)).indices
+        expected = w.clone()
+        expected[:2] -= rho * w[:2]
+        expected[3, ids] += gamma * rho[ids] * strength[ids]
+        expected *= w.norm(dim=0) / expected.norm(dim=0)
+        actual, _ = lc.apply_prepared_ridge(w, stats, gamma, fraction, preserve)
+        torch.testing.assert_close(actual, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

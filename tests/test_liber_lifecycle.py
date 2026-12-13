@@ -86,3 +86,53 @@ torch.save(m(torch.tensor([[1,2,3]])).logits.detach(), sys.argv[2])
     torch.testing.assert_close(torch.load(tmp_path / "out.pt", weights_only=True), edited)
     mod.reset_model(ctx)
     torch.testing.assert_close(logits(), original, rtol=0, atol=0)
+
+
+def test_cached_ridge_replay_and_interrupted_trial(monkeypatch):
+    torch.manual_seed(12)
+    writers = [torch.nn.Linear(6, 4, bias=False) for _ in range(2)]
+    originals = [m.weight.detach().clone() for m in writers]
+    model = SimpleNamespace(get_layers=lambda: [writers],
+                            get_layer_modules=lambda _: {"writers": writers})
+    ctx = SimpleNamespace(get_model=lambda: model)
+    mod = object.__new__(LiberARA)
+    mod.settings = Settings()
+    mod.r_planes = torch.eye(4)[:2]
+    mod._scan_specs = {0: {i: {"leaky": True} for i in range(2)}}
+    mod.a_mean = {0: torch.eye(4)[2]}
+    mod._snap = {}
+    mod._ridge_stats = {}
+    mod._writer_io = {(0, i): (torch.randn(5, 6), torch.randn(5, 6), None, None)
+                      for i in range(2)}
+    params = LiberParameters(0, 1, 0.5, 1., 0.5, 1.)
+    mod.modify_model(ctx, params)
+    edited = [m.weight.detach().clone() for m in writers]
+    assert not mod._writer_io
+    assert all(not torch.equal(a, b) for a, b in zip(edited, originals))
+    mod.reset_model(ctx)
+    edit = mod._edit_writer
+
+    def interrupt(*args):
+        if args[3] == 1:
+            raise RuntimeError("interrupted")
+        edit(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mod, "_edit_writer", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            mod.modify_model(ctx, params)
+    assert not mod._snap
+    assert all(torch.equal(w.weight, x) for w, x in zip(writers, originals))
+    mod.modify_model(ctx, params)
+    assert all(torch.equal(w.weight, x) for w, x in zip(writers, edited))
+
+
+def test_dependent_gradient_constraints_leave_unrelated_axes_intact():
+    from heretic.modifiers.liber_targets import _joint_basis, harmlessness_basis, project_out_subspace
+
+    x = torch.eye(4)
+    samples = torch.stack([x[0], x[0], -x[0], -x[0]])[:, None]
+    harmless = harmlessness_basis(samples, 3)[0].T
+    basis = _joint_basis(x[0], harmless, "cpu")
+    assert basis.shape == (4, 1)
+    torch.testing.assert_close(project_out_subspace(x, basis), torch.diag(torch.tensor([0., 1., 1., 1.])))

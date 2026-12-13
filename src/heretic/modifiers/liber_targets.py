@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from inspect import signature
 from typing import Dict, List, Optional
 
 import torch
@@ -81,6 +82,30 @@ def refusal_direction(mean_bad: Tensor, mean_good: Tensor) -> Tensor:
     return F.normalize(diff, p=2, dim=1)
 
 
+def last_logit_options(model):
+    """Skip the full sequence vocabulary projection when explicitly supported."""
+    try:
+        parameters = signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"logits_to_keep": 1} if "logits_to_keep" in parameters else {}
+
+
+def _joint_basis(direction, harmless, device):
+    """Exclude dependent and zero columns instead of projecting out arbitrary QR axes."""
+    columns = []
+    if direction is not None:
+        columns.append(direction.detach().reshape(-1, 1).cpu().float())
+    if harmless is not None:
+        columns.append(harmless.detach().cpu().float())
+    if not columns:
+        return None
+    u, values, _ = torch.linalg.svd(torch.cat(columns, dim=1), full_matrices=False)
+    if not values.numel():
+        return None
+    return u[:, values > values.max() * 1e-6].contiguous().to(device)
+
+
 def per_prompt_acceptance_gradients(
     model: torch.nn.Module,
     layers,
@@ -118,15 +143,14 @@ def per_prompt_acceptance_gradients(
         l: torch.zeros((n_bad, d_model), dtype=torch.float32)
         for l in range(n_layers)
     }
-    # Per-plane refusal directions when given (P, D): layer l uses plane l+1.
-    # Single (D,) vector: shared global direction (heretic2 §3.1 contract).
-    r_planes = None
-    r_col = None
-    if r_unit.ndim == 2:
-        r_planes = r_unit.detach().to(device=device, dtype=torch.float32)
-    else:
-        r_col = r_unit.detach().to(device=device, dtype=torch.float32
-                                   ).reshape(-1, 1)
+    # These joint subspaces are unchanged across prompt batches.
+    bases = []
+    for li in range(n_layers):
+        direction = r_unit if orth_r else None
+        if direction is not None and direction.ndim == 2:
+            direction = direction[li + 1] if li + 1 < len(direction) else direction.mean(0)
+        bases.append(_joint_basis(direction, (harmless_bases or {}).get(li), device))
+    options = last_logit_options(model)
     enc_all = format_prefill_texts(tokenizer, prompts, system_prompt)
     all_ids = enc_all["input_ids"]
     all_mask = enc_all["attention_mask"]
@@ -159,7 +183,7 @@ def per_prompt_acceptance_gradients(
             # grad_fn".
             with torch.enable_grad():
                 logits = model(input_ids=input_ids, attention_mask=attn_mask,
-                               use_cache=False).logits[:, -1, :].float()
+                               use_cache=False, **options).logits[:, -1, :].float()
                 s = (torch.logsumexp(logits[:, accept_ids], dim=-1)
                      - torch.logsumexp(logits[:, refuse_ids], dim=-1))
                 # Prompt i's graph is independent of prompt j's, so one backward
@@ -167,34 +191,8 @@ def per_prompt_acceptance_gradients(
                 s.sum().backward()
             for l_idx in range(n_layers):
                 g = captured[l_idx].grad[:, -1, :].detach().float()
-                # Joint orthogonalization vs span(r, U_H): build the combined
-                # basis and project once. Sequential (r then U) reintroduces
-                # r whenever U_H contains an r-component (it does: U_H is
-                # built from raw top-1 grads, deliberately NOT pre-orth vs r).
-                # QR makes the result exactly ⊥ both (Theorem 5: P_{r,U_H}).
-                if orth_r:
-                    if r_planes is not None and (l_idx + 1) < r_planes.shape[0]:
-                        rc = r_planes[l_idx + 1].to(dtype=torch.float32)
-                    elif r_planes is not None:
-                        rc = r_planes.mean(dim=0).to(dtype=torch.float32)
-                    else:
-                        rc = r_col.reshape(-1).to(dtype=torch.float32)
-                    Uh = None
-                    if harmless_bases and l_idx in harmless_bases \
-                            and harmless_bases[l_idx] is not None:
-                        Uh = harmless_bases[l_idx].to(
-                            device=device, dtype=torch.float32)  # (D, K)
-                    if Uh is not None:
-                        C = torch.cat([rc.reshape(-1, 1), Uh], dim=1)
-                        Q, _ = torch.linalg.qr(C)
-                        g = g - (g @ Q) @ Q.T
-                    else:
-                        g = g - (g @ rc.reshape(-1, 1)) * rc.reshape(1, -1)
-                elif harmless_bases and l_idx in harmless_bases \
-                        and harmless_bases[l_idx] is not None:
-                    g = project_out_subspace(
-                        g, harmless_bases[l_idx].to(device=device,
-                                                   dtype=torch.float32))
+                if bases[l_idx] is not None:
+                    g = project_out_subspace(g, bases[l_idx])
                 out[l_idx][start:end] = (g / g.norm(
                     dim=-1, keepdim=True).clamp_min(1e-8)).cpu()
         finally:
@@ -209,22 +207,24 @@ def harmlessness_basis(per_prompt: Tensor, rank: int) -> Tensor:
     """Top-`rank` principal directions of harmless first-token gradients.
 
     `per_prompt` is [prompts, n_planes, hidden]; returns [n_planes, rank,
-    hidden] orthonormal rows spanning the residual directions the harmless
+    hidden] principal directions (zero-padded for rank deficiency) spanning the residual directions the harmless
     next-token distribution is most sensitive to. Steering orthogonal to
     this basis cannot move that distribution to first order.
     Exact port of libershift/redirect.py:harmlessness_basis (Gram eigh,
     mean-centered, unit rows).
     """
     n_planes = per_prompt.shape[1]
-    basis = torch.empty(n_planes, rank, per_prompt.shape[2])
+    basis = torch.zeros(n_planes, rank, per_prompt.shape[2])
     for plane in range(n_planes):
         x = per_prompt[:, plane, :].float()
         x = x - x.mean(dim=0, keepdim=True)
         gram = x @ x.T
         values, vectors = torch.linalg.eigh(gram.double())
+        # Centered or repeated prompts may not span the requested rank.
+        # Never normalize numerical noise into a unit constraint.
         order = values.argsort(descending=True)[:rank]
-        vectors = vectors[:, order].float()
-        basis[plane] = unit((vectors.T @ x))
+        order = order[values[order] > values[-1].clamp_min(0) * 1e-6]
+        basis[plane, :len(order)] = unit(vectors[:, order].float().T @ x)
     return basis
 
 
@@ -252,6 +252,7 @@ def top_token_gradients(
     n_prompts = len(prompts)
     # hidden size from first layer probe
     rows: List[Tensor] = []
+    options = last_logit_options(model)
     enc_all = format_prefill_texts(tokenizer, prompts, system_prompt)
     all_ids = enc_all["input_ids"]
     all_mask = enc_all["attention_mask"]
@@ -275,7 +276,7 @@ def top_token_gradients(
             model.zero_grad(set_to_none=True)
             with torch.enable_grad():
                 out = model(input_ids=input_ids, attention_mask=attn_mask,
-                            use_cache=False)
+                            use_cache=False, **options)
                 logits = out.logits[:, -1, :].float()
                 top = logits.argmax(dim=-1)
                 chosen = logits.gather(1, top[:, None]).squeeze(1)

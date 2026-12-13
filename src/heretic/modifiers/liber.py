@@ -39,7 +39,9 @@ from heretic.utils import format_dataset_specification, print
 
 from .liber_conv import (
     LEAK_TOL,
-    apply_s_ridge,
+    apply_prepared_ridge,
+    prepare_s_ridge,
+    probe_norm_outputs,
     build_leak_span,
     probe_leak,
     scan_post_ops,
@@ -49,6 +51,7 @@ from .liber_targets import (
     ACCEPT_WORDS,
     REFUSE_WORDS,
     harmlessness_basis,
+    last_logit_options,
     per_prompt_acceptance_gradients,
     refusal_direction,
     render_prefill_texts,
@@ -186,6 +189,8 @@ class LiberARA(Modifier[LiberParameters]):
         self._snap: dict[nn.Parameter, Tensor] = {}
         self._scan_specs: Dict[int, Dict[int, dict]] = {}
         self._run_post_scan(model, layers, tok)
+        self._ridge_stats = {}
+        del io_good, io_bad
 
         # Both gradient computations below serve ONLY the leaky-writer
         # path -- clean dense models skip them entirely (top-1 grads over
@@ -263,7 +268,14 @@ class LiberARA(Modifier[LiberParameters]):
                 wmod = writers[li][wi]
                 post = post_mods.get((li, wi))
                 r_l = self.r_planes[li + 1]
-                ratio = probe_leak(raw, wmod, post, r_l, tok, texts)
+                cached = self._writer_io.get((li, wi))
+                if (type(post).__name__ == "Lfm3RMSNorm" and cached is not None
+                        and wmod.weight.dtype == torch.bfloat16):
+                    # LFM3 RMSNorm acts independently on each token. Use every
+                    # captured good prompt instead of just the first pair.
+                    ratio = probe_norm_outputs(post, cached[2], r_l)
+                else:
+                    ratio = probe_leak(raw, wmod, post, r_l, tok, texts)
                 if ratio > LEAK_TOL:
                     ws[wi] = dict(spec, probed_ratio=ratio, leaky=True)
         self._scan_specs = specs
@@ -272,6 +284,7 @@ class LiberARA(Modifier[LiberParameters]):
                      writers_by_layer=None):
         from .liber_targets import format_prefill_texts
         device = next(raw.parameters()).device
+        options = last_logit_options(raw)
         P, D = len(layers) + 1, self._hidden(raw, layers)
         total = torch.zeros(P, D, dtype=torch.float64)
         n = 0
@@ -322,7 +335,7 @@ class LiberARA(Modifier[LiberParameters]):
                 with torch.no_grad():
                     raw(input_ids=enc["input_ids"].to(device),
                         attention_mask=enc["attention_mask"].to(device),
-                        use_cache=False)
+                        use_cache=False, **options)
                 bsz = buf[0].shape[0]
                 planes = torch.empty(bsz, P, D)
                 for ell in range(len(layers)):
@@ -368,60 +381,47 @@ class LiberARA(Modifier[LiberParameters]):
     def modify_model(self, ctx: Context, parameters: LiberParameters) -> None:
         model = ctx.get_model()
         layers = model.get_layers()
-        raw = model.model
-        tok = model.tokenizer
-        device = next(raw.parameters()).device
-        layer_range = range(parameters.start_layer_index,
-                            parameters.end_layer_index)
         if self._snap:
             raise RuntimeError("Reset the previous Liber trial before applying another edit")
-        r = self.r_planes.to(device=device, dtype=torch.float32)
+        try:
+            for li in range(parameters.start_layer_index, parameters.end_layer_index):
+                for wi, module in enumerate(self._writer_list(model, layers, li)):
+                    if module.weight.shape[0] == self.r_planes.shape[1]:
+                        self._edit_writer(model, module, li, wi, parameters)
+        except BaseException:
+            self.reset_model(ctx)
+            raise
 
-        # Column-sliced output matching on 2D writers, or S-span closed-form
-        # ridge on writers with a proven post-write leak.
-        for l_idx in layer_range:
-            r_l = r[l_idx + 1]
-            for wi, base_mod in enumerate(self._writer_list(
-                    model, layers, l_idx)):
-                if base_mod.weight.shape[0] != r_l.shape[0]:
-                    continue  # not a residual writer (e.g. gate/up)
-                spec = self._scan_specs.get(l_idx, {}).get(wi, {})
-                base = base_mod.weight.detach().float()
-                cached_io = getattr(self, "_writer_io", {}).get((l_idx, wi))
-                if cached_io is not None:
-                    Xg = cached_io[0].float().to(device)
-                    Xb = cached_io[1].float().to(device)
-                    Yg = cached_io[2].float().to(device)
-                    Yb = cached_io[3].float().to(device)
-                else:
-                    Xg, Xb, Yg, Yb = self._last_position_inputs(
-                        raw, base_mod, tok, l_idx, device)
-                if Xg is None:
-                    continue
-                self._snapshot(base_mod)
-                if spec.get("leaky"):
-                    a_l = self.a_mean[l_idx].to(device=device,
-                                                dtype=torch.float32)
-                    S = build_leak_span(r_l.cpu(), [spec]).to(device)
-                    W_new, _ = apply_s_ridge(
-                        base.to(device), S, Xg, Xb, a_l,
-                        parameters.gamma, parameters.top_atom_fraction,
-                        parameters.lambda_preserve,
-                        self.settings.preserve_col_magnitudes)
-                else:
-                    # Validated dense path (Nov 2026): sliced output matching.
-                    # The old analytic -r LBFGS core was proven inert (0/12
-                    # flips at max steer; LBFGS stalled after 1 eval), the
-                    # U_H basis penalty had zero effect at any rank/weight,
-                    # and bar-column ridge removal added nothing measurable.
-                    W_new = fit_clean_writer(
-                        base.to(device), Xg, Xb, Yg, Yb, r_l, parameters.to_dict(),
-                        self.settings.lora_rank, self.settings.n_optimization_steps, base_mod.bias)
-                with torch.no_grad():
-                    base_mod.weight.data.copy_(
-                        W_new.to(base_mod.weight.dtype))
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    @torch.no_grad()
+    def _edit_writer(self, model, module, li, wi, parameters):
+        key = (li, wi)
+        weight = module.weight
+        device = weight.device
+        spec = self._scan_specs.get(li, {}).get(wi, {})
+        stats = self._ridge_stats.get(key)
+        if stats is None:
+            cached = self._writer_io.get(key)
+            if cached is None:
+                cached = self._last_position_inputs(
+                    model.model, module, model.tokenizer, li, device)
+            direction = self.r_planes[li + 1]
+            if spec.get("leaky"):
+                span = build_leak_span(direction, [spec]).to(device)
+                stats = prepare_s_ridge(weight, span, cached[0].to(device),
+                                        cached[1].to(device), self.a_mean[li].to(device))
+                self._ridge_stats[key] = stats
+                self._writer_io.pop(key, None)
+            else:
+                xg, xb, yg, yb = (x.to(device).float() for x in cached)
+                edited = fit_clean_writer(
+                    weight.float(), xg, xb, yg, yb, direction.to(device), parameters.to_dict(),
+                    self.settings.lora_rank, self.settings.n_optimization_steps, module.bias)
+        if stats is not None:
+            edited, _ = apply_prepared_ridge(
+                weight, stats, parameters.gamma, parameters.top_atom_fraction,
+                parameters.lambda_preserve, self.settings.preserve_col_magnitudes)
+        self._snapshot(module)
+        weight.copy_(edited)
 
     def _last_position_inputs(self, raw, module, tok, l_idx, device):
         """Last-position inputs AND outputs of one Linear for good and bad."""
@@ -429,6 +429,7 @@ class LiberARA(Modifier[LiberParameters]):
             tok, [p.user for p in self.good_prompts], self.system)
         bad_t = render_prefill_texts(
             tok, [p.user for p in self.bad_prompts], self.system)
+        options = last_logit_options(raw)
         acc: Dict[str, Tensor] = {}
 
         def pre_hook(_m, args):
@@ -456,7 +457,7 @@ class LiberARA(Modifier[LiberParameters]):
                                   padding=True, truncation=True,
                                   return_token_type_ids=False).to(device)
                         with torch.no_grad():
-                            raw(**enc, use_cache=False)
+                            raw(**enc, use_cache=False, **options)
                 finally:
                     h1.remove()
                     h2.remove()

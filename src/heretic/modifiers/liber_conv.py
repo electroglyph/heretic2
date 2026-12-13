@@ -11,6 +11,7 @@
 #
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -275,6 +276,70 @@ def post_output_projection(
 
 
 @torch.no_grad()
+def probe_norm_outputs(post: nn.Module, outputs: Tensor, direction: Tensor) -> float:
+    """Replay a pointwise norm on cached answer positions, without rerunning the decoder."""
+    y = outputs.to(post.weight.device)
+    r = direction.to(device=y.device, dtype=torch.float32)
+    x = y.float()
+    projected = (x - torch.outer(x @ r, r)).to(y.dtype)
+    clean, ablated = post(torch.cat((y, projected), dim=0)).float().chunk(2)
+    base = (clean @ r).norm()
+    leak = (ablated @ r).norm()
+    return float(torch.where(base < 1e-9, 0., leak / base))
+
+
+@dataclass(frozen=True)
+class RidgeStats:
+    span: Tensor
+    projection: Tensor
+    strengths: Tensor
+    good_power: Tensor
+    bad_power: Tensor
+    order: Tensor
+    norms: Tensor
+    target: Tensor
+
+
+@torch.no_grad()
+def prepare_s_ridge(W_base: Tensor, S: Tensor, Xg: Tensor, Xb: Tensor, a: Tensor) -> RidgeStats:
+    """Keep only trial-independent statistics of the original writer."""
+    W = W_base.float()
+    target = a.reshape(-1)
+    target = target - S @ (S.T @ target)
+    # Avoid amplifying roundoff when the target is entirely in the span.
+    length = target.norm()
+    target = torch.where(length > 1e-6 * a.norm(), target / length.clamp_min(1e-12), 0.)
+    proj = S.T @ W
+    strength = proj.norm(dim=0)
+    mg = Xg.float().square().mean(dim=0)
+    mb = Xb.float().square().mean(dim=0)
+    order = (mb.sqrt() * strength).argsort(descending=True)
+    return RidgeStats(S, proj, strength, mg, mb, order, W.norm(dim=0, keepdim=True), target)
+
+
+@torch.no_grad()
+def apply_prepared_ridge(W_base: Tensor, stats: RidgeStats, gamma: float,
+                         top_fraction: float, lambda_preserve: float,
+                         preserve_col_norms: bool = True) -> Tuple[Tensor, dict]:
+    """Apply a trial to the same unmodified weight used to prepare stats."""
+    mb = stats.bad_power
+    rho = mb / (mb + lambda_preserve * stats.good_power + 1e-8)
+    width = W_base.shape[1]
+    k = max(1, min(width, round(top_fraction * width)))
+    beta = rho * stats.strengths
+    beta[stats.order[k:]] = 0
+    base = W_base.float()
+    W = base - stats.span @ (rho.unsqueeze(0) * stats.projection)
+    W.add_(gamma * torch.outer(stats.target, beta))
+    if preserve_col_norms:
+        length = W.norm(dim=0, keepdim=True)
+        # A fully removed nonzero column has no direction to normalize.
+        W.mul_(stats.norms / length.clamp_min(1e-30))
+        W = torch.where(length > 0, W, base)
+    return W, {"redirect_atoms": k, "span_rank": stats.span.shape[1]}
+
+
+@torch.no_grad()
 def apply_s_ridge(
     W_base: Tensor,
     S: Tensor,
@@ -292,26 +357,6 @@ def apply_s_ridge(
     d_f -= rho_f * S s_f; top-(1-Q) by rms_b*||s_f|| get
     += gamma*rho_f*(a - S(S^T a)). Column norms restored (dim=0).
     """
-    W = W_base.clone().float()
-    StS_a = S.T @ a.reshape(-1)
-    a_orth = (a.reshape(-1) - S @ StS_a)
-    a_orth = a_orth / a_orth.norm().clamp_min(1e-12)
-    proj = S.T @ W  # (k, d_in)
-    snorm = proj.norm(dim=0)
-    mg = Xg.pow(2).mean(dim=0)
-    mb = Xb.pow(2).mean(dim=0)
-    rho = mb / (mb + lambda_preserve * mg + 1e-8)
-    score = mb.sqrt() * snorm
-    k = max(1, min(W.shape[1] - 1, int(round(top_fraction * W.shape[1]))))
-    order = score.argsort(descending=True)
-    mask = torch.zeros(W.shape[1], dtype=torch.bool, device=W.device)
-    mask[order[:k]] = True
-    norms = W.norm(dim=0, keepdim=True).clamp_min(1e-8)
-    beta = rho * snorm
-    # d_f -= rho_f * S s_f  <=>  W -= S @ diag(rho) @ S^T @ W
-    W = W - S @ (rho.unsqueeze(0) * proj)
-    W = W + gamma * torch.outer(a_orth, beta * mask.float())
-    if preserve_col_norms:
-        W = W * (norms / W.norm(dim=0, keepdim=True).clamp_min(1e-8))
-    return W, {"redirect_atoms": k,
-               "span_rank": int(S.shape[1])}
+    stats = prepare_s_ridge(W_base, S, Xg, Xb, a)
+    return apply_prepared_ridge(W_base, stats, gamma, top_fraction,
+                                lambda_preserve, preserve_col_norms)
