@@ -78,6 +78,7 @@ class LiberParameters(Serializable):
     overcorrect_decay: float = 0.
     multi_position: bool = False
     router_weight: float = 0.
+    retry_stalled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -110,6 +111,7 @@ class Settings(BaseModel):
     diagnostics: bool = False
     validate_writers: bool = False
     router_weight: float = Field(default=0., ge=0, allow_inf_nan=False)
+    retry_stalled: bool = False
     routing_prompts: int = Field(default=0, ge=0)
 
     good_prompts: DatasetSpecification = Field(
@@ -444,6 +446,7 @@ class LiberARA(Modifier[LiberParameters]):
         params = LiberParameters(**suggest_liber_parameters(
             trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths,
             width_first=sampling == "width_first"))
+        params.retry_stalled = params.slice_norm and self.settings.retry_stalled
         if params.slice_norm and getattr(self, "routing_references", None):
             params.multi_position = True
             params.router_weight = self.settings.router_weight
@@ -492,6 +495,7 @@ class LiberARA(Modifier[LiberParameters]):
                 edited = fit_clean_writer(
                     weight.float(), xg, xb, yg, yb, direction.to(device), parameters.to_dict(),
                     self.settings.lora_rank, self.settings.n_optimization_steps, module.bias, details,
+                    deployment_dtype=weight.dtype,
                     routing=self.routing_references[key] if parameters.multi_position else None)
         if stats is not None:
             edited, details = apply_prepared_ridge(

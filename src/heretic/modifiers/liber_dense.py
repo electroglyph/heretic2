@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Tuple
 
 import torch
@@ -121,6 +122,8 @@ def optimize_sliced_matching(
     overcorrect_decay: float = 0.,
     routing: RouterReference | None = None,
     router_weight: float = 0.,
+    retry_stalled: bool = False,
+    deployment_dtype: torch.dtype | None = None,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -189,9 +192,6 @@ def optimize_sliced_matching(
         writer_bias = bias.detach().to(W_base) if bias is not None else None
     n_out = max(neighbor_count, 1)
 
-    opt = LBFGS([A, B], lr=1.0, max_iter=20, history_size=10,
-                line_search_fn="strong_wolfe")
-
     # Preserve the two independent gradient reductions and cdist's
     # small-input direct kernel. Only the target rows are constant.
     cache = min(len(Y_good_dev), len(Y_bad_dev)) > 25 and not (
@@ -203,8 +203,39 @@ def optimize_sliced_matching(
     loss_trace = []
     initial_distance = None
 
-    def closure() -> Tensor:
+    def objective(new_good, new_bad, delta, extra_delta):
         nonlocal initial_distance
+        if bias is not None:
+            new_good = new_good + writer_bias
+            new_bad = new_bad + writer_bias
+        loss_p = (new_good - Y_good_dev).pow(2).mean()
+        if cache:
+            toward = _cached_distances(new_bad, good_ref, Y_good_dev, n_out)
+            away = _cached_distances(new_bad, bad_ref, Y_bad_dev, n_out)
+        else:
+            toward = _knn_mean_distances(new_bad, Y_good_dev, n_out)
+            away = _knn_mean_distances(new_bad, Y_bad_dev, n_out)
+        toward_mean = toward.mean()
+        if initial_distance is None:
+            initial_distance = toward_mean.detach()
+        if budgeted:
+            # Penalize the actual normalized change. Keep both terms in the
+            # differentiable objective so the Wolfe search sees its true slope.
+            usage_sq = delta.square().sum() / budget.square()
+            effective = overcorrect_weight / (1 + overcorrect_decay * usage_sq)
+            loss_s = toward_mean - effective * away.mean() + displacement_penalty * initial_distance * usage_sq
+        else:
+            loss_s = toward_mean - overcorrect_weight * away.mean()
+        if routing is not None:
+            # Answer-start rows already contribute to loss_p. Count them only once.
+            interior_loss = (extra_delta.square().mean(-1) * interior).sum()
+            loss_p = (loss_p * len(X_good) + interior_loss) / count
+            if routed and router_weight:
+                divergence = router_kl(extra_delta, gain, gate, logp, probability)
+                loss_s = loss_s + router_weight * initial_distance * divergence
+        return preserve_weight * loss_p + steer_weight * loss_s
+
+    def closure(opt, loss_scale) -> Tensor:
         opt.zero_grad(set_to_none=True)
         # Factored low-rank evaluation on the S slice only:
         #   X @ upd_full.T == (X[:, S_idx] @ A.T) @ B.T
@@ -225,49 +256,23 @@ def optimize_sliced_matching(
             scale = (row_norms.squeeze(1) / eff_norms).unsqueeze(0)
             new_good = (base_product_g + (X_good_S @ A.T) @ B.T) * scale
             new_bad = (base_product_b + (X_bad_S @ A.T) @ B.T) * scale
-        if bias is not None:
-            new_good = new_good + writer_bias
-            new_bad = new_bad + writer_bias
-        loss_p = (new_good - Y_good_dev).pow(2).mean()
-        if cache:
-            toward = _cached_distances(new_bad, good_ref, Y_good_dev, n_out)
-            away = _cached_distances(new_bad, bad_ref, Y_bad_dev, n_out)
-        else:
-            toward = _knn_mean_distances(new_bad, Y_good_dev, n_out)
-            away = _knn_mean_distances(new_bad, Y_bad_dev, n_out)
-        toward_mean = toward.mean()
-        if initial_distance is None:
-            initial_distance = toward_mean.detach()
-        if budgeted:
-            # Penalize the actual normalized change. Keep both terms in the
-            # differentiable objective so the Wolfe search sees its true slope.
-            delta = W_S * correction.T + dW_S * scale.T
-            usage_sq = delta.square().sum() / budget.square()
-            effective = overcorrect_weight / (1 + overcorrect_decay * usage_sq)
-            loss_s = toward_mean - effective * away.mean() + displacement_penalty * initial_distance * usage_sq
-        else:
-            loss_s = toward_mean - overcorrect_weight * away.mean()
+        delta = W_S * correction.T + dW_S * scale.T if budgeted else None
+        extra_delta = None
         if routing is not None:
             extra_delta = extra_base * correction + ((extra_x @ A.T) @ B.T) * scale
-            # Answer-start rows already contribute to loss_p. Count them only once.
-            interior_loss = (extra_delta.square().mean(-1) * interior).sum()
-            loss_p = (loss_p * len(X_good) + interior_loss) / count
-            if routed and router_weight:
-                divergence = router_kl(extra_delta, gain, gate, logp, probability)
-                loss_s = loss_s + router_weight * initial_distance * divergence
-        loss = preserve_weight * loss_p + steer_weight * loss_s
+        loss = objective(new_good, new_bad, delta, extra_delta)
         if diagnostics is not None:
             loss_trace.append(loss.detach())
-        loss.backward()
-        return loss
+        scaled = loss if loss_scale == 1 else loss * loss_scale
+        scaled.backward()
+        return scaled
 
-    # Outer steps (NOT a single LBFGS call): a single strong-Wolfe call can
-    # stall at the init point; outer steps converge. ARA-validated.
-    for _ in range(max(n_steps, 1)):
-        opt.step(closure)
-    opt.zero_grad(set_to_none=True)
-    with torch.no_grad():
-        W_new = W_base.clone()
+    @torch.no_grad()
+    def solve(multiplier):
+        opt = LBFGS([A, B], lr=1.0, max_iter=20, history_size=10, line_search_fn="strong_wolfe")
+        for _ in range(max(n_steps, 1)):
+            opt.step(lambda: closure(opt, multiplier))
+        opt.zero_grad(set_to_none=True)
         candidate = W_S + (B @ A)
         if slice_norm:
             scale = _slice_scale(candidate, selected_norm)
@@ -287,6 +292,50 @@ def optimize_sliced_matching(
                 if limit_displacement and distance > budget:
                     fraction = budget / distance
                     candidate = _limit_slice(W_S, candidate, selected_norm, fraction)
+        return candidate
+
+    def deployed_loss(delta):
+        return objective(base_product_g + X_good_S @ delta.T,
+                         base_product_b + X_bad_S @ delta.T, delta,
+                         extra_x @ delta.T if routing is not None else None)
+
+    with torch.no_grad():
+        candidate = solve(1)
+        if retry_stalled and budgeted:
+            stalled = torch.equal(candidate, W_S)
+            accepted = False
+            difference = None
+            elapsed = 0.
+            if stalled:
+                # Absolute LBFGS stopping tolerances can end a low-scale solve at
+                # initialization. Retry from the same factors with fresh history.
+                start = time.perf_counter()
+                prior = diagnostics.copy() if diagnostics is not None else None
+                first_calls = len(loss_trace)
+                gen.manual_seed(seed)
+                torch.nn.init.kaiming_uniform_(A, a=math.sqrt(5), generator=gen)
+                B.zero_()
+                proposal = solve(256)
+                trial = proposal.to(deployment_dtype or W_base.dtype).to(W_base.dtype)
+                change = trial - W_S
+                if torch.isfinite(trial).all() and (not limit_displacement or change.norm() <= budget):
+                    diff = deployed_loss(change) - deployed_loss(torch.zeros_like(change))
+                    if torch.isfinite(diff):
+                        difference = float(diff)
+                        accepted = difference < 0
+                        if accepted:
+                            # Return the pre-cast slice for rounding diagnostics.
+                            candidate = proposal
+                if not accepted and prior is not None:
+                    diagnostics.update(prior)
+                    # A failed line search can end with a nonfinite evaluation.
+                    loss_trace[-1] = loss_trace[first_calls - 1]
+                elapsed = time.perf_counter() - start
+            if diagnostics is not None:
+                diagnostics.update(retry_attempted=stalled, retry_accepted=accepted,
+                                   retry_loss_delta=difference, retry_seconds=elapsed)
+        W_new = W_base.clone()
+        if slice_norm:
             if routing is not None and diagnostics is not None:
                 applied = extra_x @ (candidate - W_S).T
                 diagnostics.update(router_layer=routing.target_layer,
@@ -396,6 +445,7 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
         overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, MAX_DENSE_OVERCORRECTION) if dense else 0.,
         slice_norm=dense,
         multi_position=False,
+        retry_stalled=False,
         router_weight=0.,
         displacement_penalty=0.02 if dense else 0.,
         limit_displacement=dense,
@@ -404,7 +454,7 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
     )
 
 
-def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None, routing=None):
+def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None, routing=None, deployment_dtype=None):
     columns, others, _ = select_columns(base, xg, xb, direction,
                                    1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
     result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
@@ -415,7 +465,8 @@ def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=
                                     displacement_penalty=params.get("displacement_penalty", 0.),
                                     limit_displacement=params.get("limit_displacement", False),
                                     overcorrect_decay=params.get("overcorrect_decay", 0.),
-                                    routing=routing, router_weight=params.get("router_weight", 0.))
+                                    routing=routing, router_weight=params.get("router_weight", 0.),
+                                    retry_stalled=params.get("retry_stalled", False), deployment_dtype=deployment_dtype)
     if diagnostics is not None:
         diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
     return result

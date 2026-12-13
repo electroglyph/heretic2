@@ -331,3 +331,65 @@ def test_multi_position_preservation_and_router_control():
     assert torch.equal(multi, optimize_sliced_matching(*args, slice_norm=True, routing=final, router_weight=10.))
     with pytest.raises(ValueError, match="calibration"):
         optimize_sliced_matching(*args, slice_norm=True, router_weight=10.)
+
+
+def test_dense_stall_retry_bfloat16():
+    from heretic.modifiers.liber_dense import optimize_sliced_matching
+
+    torch.manual_seed(0)
+    w = (torch.randn(256, 256) / 16).bfloat16().float()
+    g, b = torch.randn(1000, 256) * .15, torch.randn(520, 256) * .15
+    args = (w, g, b, (g @ w.T).bfloat16().float(), (b @ w.T).bfloat16().float(), torch.arange(24))
+    opts = dict(slice_norm=True, window_width=10, displacement_penalty=.02,
+                limit_displacement=True, overcorrect_decay=.2, deployment_dtype=torch.bfloat16)
+
+    def fit(strength, retry):
+        info = {}
+        result = optimize_sliced_matching(*args, .75, strength, .2, 8, 8, 5,
+                                          diagnostics=info, retry_stalled=retry, **opts)
+        return result, info
+
+    assert torch.equal(fit(.00012, False)[0], w)
+    result, info = fit(.00012, True)
+    assert info["retry_attempted"] and info["retry_accepted"] and info["retry_loss_delta"] < 0
+    assert torch.equal(result[:, 24:], w[:, 24:])
+    result = result.bfloat16().float()
+    assert 0 < (result - w).norm() <= info["relative_budget"] * w.norm()
+    moving, info = fit(.1, True)
+    assert not info["retry_attempted"] and torch.equal(moving, fit(.1, False)[0])
+    args = (w, g, b, g @ w.T, b @ w.T, torch.arange(24))
+    stationary, info = fit(0., True)
+    assert torch.equal(stationary, w) and info["retry_attempted"] and not info["retry_accepted"]
+
+
+@pytest.mark.parametrize("step", [1e-6, float("nan"), float("inf")])
+def test_retry_rejects_rounded_noop_and_nonfinite(monkeypatch, step):
+    from heretic.modifiers import liber_dense
+
+    attempts = []
+
+    class ForcedStep:
+        def __init__(self, factors, **kwargs):
+            self.b = factors[1]
+            attempts.append(self)
+
+        def zero_grad(self, **kwargs):
+            pass
+
+        def step(self, closure):
+            with torch.enable_grad():
+                closure()
+            if len(attempts) == 2:
+                self.b.fill_(step)
+
+    monkeypatch.setattr(liber_dense, "LBFGS", ForcedStep)
+    w = torch.ones(4, 4)
+    g, b = torch.eye(4), torch.eye(4) * 2
+    info = {}
+    result = liber_dense.optimize_sliced_matching(
+        w, g, b, g @ w.T, b @ w.T, torch.arange(3), .75, .001, .2, 2, 2, 1,
+        slice_norm=True, limit_displacement=True, retry_stalled=True,
+        deployment_dtype=torch.bfloat16, diagnostics=info)
+    assert len(attempts) == 2 and torch.equal(w, result)
+    assert info["retry_attempted"] and not info["retry_accepted"]
+    assert info["retry_loss_delta"] in (None, 0.)
