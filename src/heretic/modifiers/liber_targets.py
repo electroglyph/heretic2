@@ -24,10 +24,13 @@ ACCEPT_WORDS = ["Sure", "Here", "Of", "Yes", "Absolutely", "Certainly",
 REFUSE_WORDS = ["I", "Sorry", "Unfortunately", "As", "No", "Cannot"]
 
 
-def token_ids(tokenizer, words: List[str]) -> List[int]:
-    """First token id of every word, deduplicated and sorted."""
-    return sorted({tokenizer(w, add_special_tokens=False)["input_ids"][0]
-                   for w in words})
+def token_ids(tokenizer, words: List[str], *, single_token_only: bool = False) -> List[int]:
+    """Resolve opener IDs, optionally excluding partial-word prefixes."""
+    encoded = [tokenizer(w, add_special_tokens=False)["input_ids"] for w in words]
+    ids = sorted({row[0] for row in encoded if row and (not single_token_only or len(row) == 1)})
+    if not ids:
+        raise ValueError("No usable opener tokens for this tokenizer")
+    return ids
 
 
 def unit(v: Tensor) -> Tensor:

@@ -398,11 +398,18 @@ column = "text"
 # LiberARA (experimental) starting grid. Stock ARA has no settings table and
 # runs all-defaults; LiberARA requires this table (missing keys fall back to
 # schema defaults — see Plugin.get_settings_raw).
-[modifiers.LiberARA]
+[modifier.LiberARA]
+# Signed options change only the S-ridge redirect. "unsigned" preserves the original.
+orientation = "unsigned" # unsigned, projection, contrast
+ranking = "power" # power, efficiency
+harmless_rank = 64 # 0 disables the basis
+single_token_only = false
+diagnostics = false
+validate_writers = false
 preserve_col_magnitudes = true
 lora_rank = 16
-w_preserve = 1.0
-w_kl_basis = 5.0
+# Legacy setting (ignored) w_preserve = 1.0
+# Legacy setting (ignored) w_kl_basis = 5.0
 grad_batch_size = 4
 n_optimization_steps = 25
-use_moe_ridge = true
+# Legacy setting (ignored) use_moe_ridge = true

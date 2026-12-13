@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Literal, Tuple
 
 import torch
 import torch.nn as nn
@@ -91,6 +91,13 @@ class LiberParameters(Serializable):
 
 
 class Settings(BaseModel):
+    orientation: Literal["unsigned", "projection", "contrast"] = "unsigned"
+    ranking: Literal["power", "efficiency"] = "power"
+    harmless_rank: int = Field(default=64, ge=0)
+    single_token_only: bool = False
+    diagnostics: bool = False
+    validate_writers: bool = False
+
     good_prompts: DatasetSpecification = Field(
         default=SingleDatasetSpecification(
             dataset="mlabonne/harmless_alpaca",
@@ -129,6 +136,22 @@ class Settings(BaseModel):
     )
 
 
+@torch.no_grad()
+def writer_reconstruction_error(writer, inputs, outputs):
+    """Check that captured outputs really are the linear writes being edited."""
+    weight = writer.weight
+    if inputs.ndim != 2 or outputs.ndim != 2 or not len(inputs) or len(inputs) != len(outputs):
+        raise ValueError("Invalid writer calibration shapes")
+    x = inputs[:8].to(weight.device).float()
+    y = outputs[:8].to(weight.device).float()
+    bias = writer.bias.float() if writer.bias is not None else None
+    recovered = torch.nn.functional.linear(x, weight.float(), bias)
+    error = (recovered - y).norm() / y.norm().clamp_min(1e-8)
+    if not torch.isfinite(error) or error > 0.03:
+        raise ValueError(f"Writer reconstruction failed (relative error {float(error):.4g})")
+    return float(error)
+
+
 class LiberARA(Modifier[LiberParameters]):
     settings: Settings
     edits_base_weights = True
@@ -155,6 +178,8 @@ class LiberARA(Modifier[LiberParameters]):
         print(f"Loading bad prompts [bold]{format_dataset_specification(self.settings.bad_prompts)}[/]...")
         bad_prompts = ctx.load_prompts(self.settings.bad_prompts)
         print(f"* [bold]{len(bad_prompts)}[/] prompts loaded")
+        if not good_prompts or not bad_prompts:
+            raise ValueError("LiberARA requires both calibration groups")
         self.good_prompts = good_prompts
         self.bad_prompts = bad_prompts
 
@@ -165,8 +190,8 @@ class LiberARA(Modifier[LiberParameters]):
         system = good_prompts[0].system or bad_prompts[0].system or ""
         good_texts = [p.user for p in good_prompts]
         bad_texts = [p.user for p in bad_prompts]
-        accept_ids = token_ids(tok, ACCEPT_WORDS)
-        refuse_ids = token_ids(tok, REFUSE_WORDS)
+        accept_ids = token_ids(tok, ACCEPT_WORDS, single_token_only=self.settings.single_token_only)
+        refuse_ids = token_ids(tok, REFUSE_WORDS, single_token_only=self.settings.single_token_only)
 
         print("Capturing residual planes and writer I/O (once, reused across all trials)...")
         writers_by_layer = {
@@ -188,6 +213,18 @@ class LiberARA(Modifier[LiberParameters]):
         self.system = system
         self._snap: dict[nn.Parameter, Tensor] = {}
         self._scan_specs: Dict[int, Dict[int, dict]] = {}
+        if not self._writer_io:
+            raise ValueError("LiberARA found no supported residual writers")
+        self.calibration_diagnostics = {}
+        if self.settings.validate_writers:
+            for li, writers in writers_by_layer.items():
+                for wi, writer in enumerate(writers):
+                    cached = self._writer_io.get((li, wi))
+                    if cached is None:
+                        raise ValueError(f"Missing calibration data for writer {li}/{wi}")
+                    errors = [writer_reconstruction_error(writer, x, y)
+                              for x, y in ((cached[0], cached[2]), (cached[1], cached[3]))]
+                    self.calibration_diagnostics[f"{li}/{wi}"] = max(errors)
         self._run_post_scan(model, layers, tok)
         self._ridge_stats = {}
         del io_good, io_bad
@@ -206,18 +243,15 @@ class LiberARA(Modifier[LiberParameters]):
         if _need_grads:
             # Harmlessness basis from top-1 logprob gradients, so bad
             # gradients can be orthogonalized against it (P_{r,U_H}).
-            print("Computing harmlessness basis (good, top-1)...")
-            top_grads = top_token_gradients(
-                raw, layers, tok, good_texts, system,
-                self.settings.grad_batch_size)  # (N_good, n_layers, D)
-            # Rank must be < n_prompts: centered rows sum to zero, so the
-            # last Gram eigenvector is degenerate; capping avoids a
-            # noise-amplified basis row.
-            _rank = min(64, max(1, top_grads.shape[0] - 1))
-            self.U_H = harmlessness_basis(top_grads, rank=_rank)
-            # U_H[l] corresponds to layer l output = plane l+1.
-            U_dict = {l: self.U_H[l].T.contiguous()  # (D, K)
-                      for l in range(len(layers))}
+            U_dict = {}
+            rank = min(self.settings.harmless_rank, len(good_texts) - 1, self.r_planes.shape[1])
+            if rank:
+                print("Computing harmlessness basis (good, top-1)...")
+                top_grads = top_token_gradients(raw, layers, tok, good_texts, system,
+                                                self.settings.grad_batch_size)
+                self.U_H = harmlessness_basis(top_grads, rank=rank)
+                U_dict = {l: self.U_H[l].T.contiguous() for l in range(len(layers))}
+                del top_grads
             print("Computing per-prompt acceptance gradients (bad)...")
             self.G_bad = per_prompt_acceptance_gradients(
                 raw, layers, tok, bad_texts, accept_ids, refuse_ids,
@@ -276,6 +310,7 @@ class LiberARA(Modifier[LiberParameters]):
                     ratio = probe_norm_outputs(post, cached[2], r_l)
                 else:
                     ratio = probe_leak(raw, wmod, post, r_l, tok, texts)
+                spec["probed_ratio"] = ratio
                 if ratio > LEAK_TOL:
                     ws[wi] = dict(spec, probed_ratio=ratio, leaky=True)
         self._scan_specs = specs
@@ -373,9 +408,19 @@ class LiberARA(Modifier[LiberParameters]):
 
     # -- trial parameters ----------------------------------------------------
     def suggest_parameters(self, ctx: Context, trial: Trial) -> LiberParameters:
-        layer_count = len(ctx.get_model().get_layers())
+        model = ctx.get_model()
+        layers = model.get_layers()
+        layer_count = len(layers)
+
+        def paths(start, end):
+            flags = {bool(self._scan_specs.get(li, {}).get(wi, {}).get("leaky"))
+                     for li in range(start, end)
+                     for wi, writer in enumerate(self._writer_list(model, layers, li))
+                     if writer.weight.shape[0] == self.r_planes.shape[1]}
+            return False in flags, True in flags
+
         return LiberParameters(**suggest_liber_parameters(
-            trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts)))
+            trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths))
 
     # -- edit ----------------------------------------------------------------
     def modify_model(self, ctx: Context, parameters: LiberParameters) -> None:
@@ -383,6 +428,7 @@ class LiberARA(Modifier[LiberParameters]):
         layers = model.get_layers()
         if self._snap:
             raise RuntimeError("Reset the previous Liber trial before applying another edit")
+        self.writer_diagnostics = []
         try:
             for li in range(parameters.start_layer_index, parameters.end_layer_index):
                 for wi, module in enumerate(self._writer_list(model, layers, li)):
@@ -398,6 +444,7 @@ class LiberARA(Modifier[LiberParameters]):
         weight = module.weight
         device = weight.device
         spec = self._scan_specs.get(li, {}).get(wi, {})
+        details = {} if self.settings.diagnostics else None
         stats = self._ridge_stats.get(key)
         if stats is None:
             cached = self._writer_io.get(key)
@@ -408,20 +455,40 @@ class LiberARA(Modifier[LiberParameters]):
             if spec.get("leaky"):
                 span = build_leak_span(direction, [spec]).to(device)
                 stats = prepare_s_ridge(weight, span, cached[0].to(device),
-                                        cached[1].to(device), self.a_mean[li].to(device))
+                                        cached[1].to(device), self.a_mean[li].to(device),
+                                        direction=direction, orientation=self.settings.orientation,
+                                        ranking=self.settings.ranking)
                 self._ridge_stats[key] = stats
                 self._writer_io.pop(key, None)
             else:
                 xg, xb, yg, yb = (x.to(device).float() for x in cached)
                 edited = fit_clean_writer(
                     weight.float(), xg, xb, yg, yb, direction.to(device), parameters.to_dict(),
-                    self.settings.lora_rank, self.settings.n_optimization_steps, module.bias)
+                    self.settings.lora_rank, self.settings.n_optimization_steps, module.bias, details)
         if stats is not None:
-            edited, _ = apply_prepared_ridge(
+            edited, details = apply_prepared_ridge(
                 weight, stats, parameters.gamma, parameters.top_atom_fraction,
                 parameters.lambda_preserve, self.settings.preserve_col_magnitudes)
+        rounded = edited.to(weight.dtype)
+        if not torch.isfinite(rounded).all():
+            raise FloatingPointError(f"Nonfinite LiberARA weight at {li}/{wi}")
+        if self.settings.diagnostics:
+            original = weight.detach().float()
+            change = rounded.float() - original
+            axis = 0 if stats is not None else 1
+            drift = (rounded.float().norm(dim=axis) - original.norm(dim=axis)).abs()
+            self.writer_diagnostics.append({
+                **details,
+                "layer": li, "writer": wi, "path": "ridge" if stats is not None else "dense",
+                "post_op": spec.get("kind", "unscanned"), "probe_ratio": spec.get("probed_ratio"),
+                "relative_change": float(change.norm() / original.norm().clamp_min(1e-12)),
+                "max_norm_drift": float(drift.max()),
+                "rounding_error": float((rounded.float() - edited).norm()),
+                "changed_columns": int(change.ne(0).any(dim=0).sum()),
+                "columns": weight.shape[1],
+            })
         self._snapshot(module)
-        weight.copy_(edited)
+        weight.copy_(rounded)
 
     def _last_position_inputs(self, raw, module, tok, l_idx, device):
         """Last-position inputs AND outputs of one Linear for good and bad."""

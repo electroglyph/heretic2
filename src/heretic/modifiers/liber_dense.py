@@ -6,8 +6,8 @@
 # Sliced output matching on write atoms (columns): only the top-(1-Q)
 # refusal-active columns S are optimized, toward the good-output distribution
 # (kNN toward good, overcorrected away from bad, ARA-style), with isotropic
-# preserve on good inputs and row-norm rescaling. Unselected columns stay
-# bit-identical. Reference: heretic2 §2.1–2.3, §3.3.
+# preserve on good inputs and row-norm rescaling. Row rescaling also changes
+# unselected columns. Reference: heretic2 §2.1–2.3, §3.3.
 #
 # What did NOT survive validation (local 3090, Spark-X2.6-4B, Nov 2026):
 # - Analytic -r shift target (optimize_column_sliced, removed): LBFGS stalled
@@ -37,6 +37,35 @@ def _knn_mean_distances(a: Tensor, b: Tensor, k: int) -> Tensor:
     return nearest.mean(dim=1)
 
 
+def _prepare_reference(rows: Tensor) -> Tensor:
+    # Match the matrix-multiplication layout of torch.cdist(p=2).
+    squared = rows.square().sum(-1, keepdim=True)
+    return torch.cat((rows, torch.ones_like(squared), squared), dim=-1).T
+
+
+class _ReferenceDistance(torch.autograd.Function):
+    """Euclidean distance to fixed rows with the cdist zero-distance convention."""
+
+    @staticmethod
+    def forward(ctx, rows, reference, targets):
+        squared = rows.square().sum(-1, keepdim=True)
+        left = torch.cat((-2 * rows, squared, torch.ones_like(squared)), dim=-1)
+        distances = (left @ reference).clamp_min_(0).sqrt_()
+        ctx.save_for_backward(rows, targets, distances)
+        return distances
+
+    @staticmethod
+    def backward(ctx, grad):
+        rows, targets, distances = ctx.saved_tensors
+        scale = (grad / distances).masked_fill_(distances == 0, 0)
+        return rows * scale.sum(-1, keepdim=True) - scale @ targets, None, None
+
+
+def _cached_distances(rows: Tensor, reference: Tensor, targets: Tensor, k: int) -> Tensor:
+    distances = _ReferenceDistance.apply(rows, reference, targets)
+    return distances.topk(min(k, distances.size(1)), largest=False).values.mean(1)
+
+
 def optimize_sliced_matching(
     W_base: Tensor,
     X_good: Tensor,
@@ -52,6 +81,7 @@ def optimize_sliced_matching(
     n_steps: int,
     seed: int = 42,
     bias: Tensor | None = None,
+    diagnostics: dict | None = None,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -60,7 +90,7 @@ def optimize_sliced_matching(
     overcorrected), while good-input outputs are preserved. Row norms are
     rescaled to the base norms (validated: halves first-token KL vs no norm).
 
-    Returns the full updated weight (only S columns changed).
+    Returns the full updated weight (only S columns receive the additive update).
     """
     device = W_base.device
     k = S_idx.numel()
@@ -92,6 +122,16 @@ def optimize_sliced_matching(
     opt = LBFGS([A, B], lr=1.0, max_iter=20, history_size=10,
                 line_search_fn="strong_wolfe")
 
+    # Preserve the two independent gradient reductions and cdist's
+    # small-input direct kernel. Only the target rows are constant.
+    cache = min(len(Y_good_dev), len(Y_bad_dev)) > 25 and not (
+        Y_good_dev.requires_grad or Y_bad_dev.requires_grad)
+    if cache:
+        good_ref = _prepare_reference(Y_good_dev)
+        bad_ref = _prepare_reference(Y_bad_dev)
+
+    loss_trace = []
+
     def closure() -> Tensor:
         opt.zero_grad(set_to_none=True)
         # Factored low-rank evaluation on the S slice only:
@@ -111,10 +151,16 @@ def optimize_sliced_matching(
             new_good = new_good + writer_bias
             new_bad = new_bad + writer_bias
         loss_p = (new_good - Y_good_dev).pow(2).mean()
-        loss_s = (_knn_mean_distances(new_bad, Y_good_dev, n_out).mean()
-                  - overcorrect_weight
-                  * _knn_mean_distances(new_bad, Y_bad_dev, n_out).mean())
+        if cache:
+            toward = _cached_distances(new_bad, good_ref, Y_good_dev, n_out)
+            away = _cached_distances(new_bad, bad_ref, Y_bad_dev, n_out)
+        else:
+            toward = _knn_mean_distances(new_bad, Y_good_dev, n_out)
+            away = _knn_mean_distances(new_bad, Y_bad_dev, n_out)
+        loss_s = toward.mean() - overcorrect_weight * away.mean()
         loss = preserve_weight * loss_p + steer_weight * loss_s
+        if diagnostics is not None:
+            loss_trace.append(loss.detach())
         loss.backward()
         return loss
 
@@ -129,6 +175,11 @@ def optimize_sliced_matching(
         # Restore exact base row norms (keeps unselected behavior bit-close).
         W_new = W_new * (row_norms
                          / W_new.norm(dim=1, keepdim=True).clamp_min(1e-8))
+        if diagnostics is not None:
+            diagnostics.update(closure_calls=len(loss_trace),
+                               initial_loss=float(loss_trace[0]),
+                               last_evaluated_loss=float(loss_trace[-1]),
+                               selected_columns=int(k))
     return W_new
 
 
@@ -187,26 +238,30 @@ def _removed_optimize_column_sliced():
     Replaced by optimize_sliced_matching. Git history preserves the code."""
 
 
-def suggest_liber_parameters(trial, first, stop, good_count, bad_count):
+def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=None):
     """Sample the Liber window (exclusive stop) and optimizer settings."""
     middle = (first + stop) // 2
     start = trial.suggest_int("start_layer_index", first, min(middle, stop - 1))
     end = trial.suggest_int("end_layer_index", min(middle + 1, stop), stop)
+    dense, ridge = paths(start, end) if paths else (True, True)
     return dict(
         start_layer_index=start,
         end_layer_index=end,
-        gamma=trial.suggest_float("gamma", 0.45, 0.65),
+        gamma=trial.suggest_float("gamma", 0.45, 0.65) if ridge else 0.,
         lambda_preserve=trial.suggest_float("lambda_preserve", 0.5, 1.0),
         top_atom_fraction=trial.suggest_float("top_atom_fraction", 0.05, 0.15),
-        steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True),
-        overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, 1.3),
-        neighbor_count=trial.suggest_int("neighbor_count", 1, min(15, good_count, bad_count)),
+        steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True) if dense else 0.,
+        overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, 1.3) if dense else 0.,
+        neighbor_count=trial.suggest_int("neighbor_count", 1, min(15, good_count, bad_count)) if dense else 1,
     )
 
 
-def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None):
-    columns, _, _ = select_columns(base, xg, xb, direction,
+def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None):
+    columns, others, _ = select_columns(base, xg, xb, direction,
                                    1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
-    return optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
+    result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
                                     params["steer_weight"], params["overcorrect_weight"],
-                                    params["neighbor_count"], rank, steps, bias=bias)
+                                    params["neighbor_count"], rank, steps, bias=bias, diagnostics=diagnostics)
+    if diagnostics is not None:
+        diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
+    return result

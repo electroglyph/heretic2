@@ -298,10 +298,13 @@ class RidgeStats:
     order: Tensor
     norms: Tensor
     target: Tensor
+    orientation: Tensor
 
 
 @torch.no_grad()
-def prepare_s_ridge(W_base: Tensor, S: Tensor, Xg: Tensor, Xb: Tensor, a: Tensor) -> RidgeStats:
+def prepare_s_ridge(W_base: Tensor, S: Tensor, Xg: Tensor, Xb: Tensor, a: Tensor,
+                    *, direction: Tensor | None = None, orientation: str = "unsigned",
+                    ranking: str = "power") -> RidgeStats:
     """Keep only trial-independent statistics of the original writer."""
     W = W_base.float()
     target = a.reshape(-1)
@@ -313,8 +316,26 @@ def prepare_s_ridge(W_base: Tensor, S: Tensor, Xg: Tensor, Xb: Tensor, a: Tensor
     strength = proj.norm(dim=0)
     mg = Xg.float().square().mean(dim=0)
     mb = Xb.float().square().mean(dim=0)
-    order = (mb.sqrt() * strength).argsort(descending=True)
-    return RidgeStats(S, proj, strength, mg, mb, order, W.norm(dim=0, keepdim=True), target)
+    # S is an arbitrary orthonormal basis. Its first vector has no stable
+    # sign. Use the original direction for signed attribution.
+    contrast = Xb.float().mean(0) - Xg.float().mean(0)
+    alpha = direction.to(W) @ W if direction is not None else None
+    if orientation == "contrast":
+        signs = contrast.sign()
+    elif orientation == "projection" and alpha is not None:
+        signs = alpha.sign()
+    elif orientation == "unsigned":
+        signs = torch.ones_like(strength)
+    else:
+        raise ValueError("Invalid ridge orientation or missing direction")
+    if ranking == "efficiency" and alpha is not None:
+        score = contrast * alpha / (alpha.abs() * mg.sqrt()).clamp_min(1e-10)
+    elif ranking == "power":
+        score = mb.sqrt() * strength
+    else:
+        raise ValueError("Invalid ridge ranking or missing direction")
+    order = score.argsort(descending=True, stable=True)
+    return RidgeStats(S, proj, strength, mg, mb, order, W.norm(dim=0, keepdim=True), target, signs)
 
 
 @torch.no_grad()
@@ -326,7 +347,7 @@ def apply_prepared_ridge(W_base: Tensor, stats: RidgeStats, gamma: float,
     rho = mb / (mb + lambda_preserve * stats.good_power + 1e-8)
     width = W_base.shape[1]
     k = max(1, min(width, round(top_fraction * width)))
-    beta = rho * stats.strengths
+    beta = rho * stats.strengths * stats.orientation
     beta[stats.order[k:]] = 0
     base = W_base.float()
     W = base - stats.span @ (rho.unsqueeze(0) * stats.projection)
