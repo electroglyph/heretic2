@@ -70,6 +70,8 @@ class LiberParameters(Serializable):
     steer_weight: float
     overcorrect_weight: float = 0.9687
     neighbor_count: int = 3
+    # Records predating slice normalization used whole-row rescaling.
+    slice_norm: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

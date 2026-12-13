@@ -192,3 +192,47 @@ def test_liber_window_sampling_and_replay(model_type, mode, width_first):
     result = modifier.suggest_parameters(SimpleNamespace(get_model=lambda: model), trial)
     assert (result.start_layer_index, result.end_layer_index) == ((11, 16) if width_first else (8, 13))
     assert LiberParameters.from_dict(result.to_dict()) == result
+
+
+def test_dense_sampling_and_legacy_replay():
+    from heretic.modifiers.liber import LiberParameters
+    from heretic.modifiers.liber_dense import MAX_DENSE_OVERCORRECTION
+
+    def maximum(name, low, high, **kwargs):
+        return high
+
+    trial = SimpleNamespace(suggest_int=maximum, suggest_float=maximum)
+    params = suggest_liber_parameters(trial, 0, 24, 16, 16)
+    assert params["overcorrect_weight"] == MAX_DENSE_OVERCORRECTION < 1
+    assert LiberParameters.from_dict(params).slice_norm
+    params.pop("slice_norm")
+    params["overcorrect_weight"] = 1.2
+    old = LiberParameters.from_dict(params)
+    assert not old.slice_norm and old.overcorrect_weight == 1.2
+
+
+@pytest.mark.parametrize("batch", [8, 32])
+def test_slice_norm_keeps_other_columns_and_matches_projected_loss(batch):
+    from heretic.modifiers.liber_dense import optimize_sliced_matching, _knn_mean_distances
+
+    torch.manual_seed(13)
+    w = torch.randn(16, 32)
+    idx = torch.tensor([1, 3, 4, 11, 23, 29])
+    w[0, idx] = 0
+    mask = torch.ones(32, dtype=torch.bool)
+    mask[idx] = False
+    good, bad = torch.randn(2, batch, 32)
+    bias = torch.randn(16)
+    yg, yb = good @ w.T + bias, bad @ w.T + bias
+    details = {}
+    updated = optimize_sliced_matching(w, good, bad, yg, yb, idx, .8, .4, .65,
+                                       3, 4, 2, bias=bias, diagnostics=details, slice_norm=True)
+    assert torch.equal(w[:, mask], updated[:, mask])
+    assert torch.equal(w[0], updated[0])
+    assert not torch.equal(w, updated)
+    torch.testing.assert_close(updated.norm(dim=1), w.norm(dim=1))
+    torch.testing.assert_close(updated[:, idx].norm(dim=1), w[:, idx].norm(dim=1))
+    pred_g, pred_b = good @ updated.T + bias, bad @ updated.T + bias
+    loss = .8 * (pred_g - yg).square().mean() + .4 * (
+        _knn_mean_distances(pred_b, yg, 3).mean() - .65 * _knn_mean_distances(pred_b, yb, 3).mean())
+    assert float(loss) < details["initial_loss"]

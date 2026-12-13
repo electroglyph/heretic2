@@ -5,9 +5,8 @@
 #
 # Sliced output matching on write atoms (columns): only the top-(1-Q)
 # refusal-active columns S are optimized, toward the good-output distribution
-# (kNN toward good, overcorrected away from bad, ARA-style), with isotropic
-# preserve on good inputs and row-norm rescaling. Row rescaling also changes
-# unselected columns. Reference: heretic2 §2.1–2.3, §3.3.
+# (kNN toward good, overcorrected away from bad, ARA-style). New trials
+# preserve each selected row segment's norm. Reference: heretic2 §2.1–2.3, §3.3.
 #
 # What did NOT survive validation (local 3090, Spark-X2.6-4B, Nov 2026):
 # - Analytic -r shift target (optimize_column_sliced, removed): LBFGS stalled
@@ -27,6 +26,14 @@ from typing import Tuple
 import torch
 from torch import Tensor
 from torch.optim import LBFGS
+
+# Beyond one, the distance difference can reward moving far from both sets.
+MAX_DENSE_OVERCORRECTION = 0.95
+
+
+def _slice_scale(candidate: Tensor, original_norm: Tensor) -> Tensor:
+    length = candidate.norm(dim=1, keepdim=True)
+    return torch.where(length > 1e-12, original_norm / length.clamp_min(1e-12), 0.)
 
 
 def _knn_mean_distances(a: Tensor, b: Tensor, k: int) -> Tensor:
@@ -82,6 +89,7 @@ def optimize_sliced_matching(
     seed: int = 42,
     bias: Tensor | None = None,
     diagnostics: dict | None = None,
+    slice_norm: bool = False,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -90,7 +98,8 @@ def optimize_sliced_matching(
     overcorrected), while good-input outputs are preserved. Row norms are
     rescaled to the base norms (validated: halves first-token KL vs no norm).
 
-    Returns the full updated weight (only S columns receive the additive update).
+    With slice_norm, all unselected columns stay bit-identical. The whole-row
+    path is retained for old parameter records and standalone callers.
     """
     device = W_base.device
     k = S_idx.numel()
@@ -114,6 +123,10 @@ def optimize_sliced_matching(
         ).clamp_min(0.0)
         X_good_S = X_good[:, S_idx].contiguous()
         X_bad_S = X_bad[:, S_idx].contiguous()
+        if slice_norm:
+            selected_norm = W_S.norm(dim=1, keepdim=True)
+            selected_g = X_good_S @ W_S.T
+            selected_b = X_bad_S @ W_S.T
         Y_good_dev = Y_good.to(device)
         Y_bad_dev = Y_bad.to(device)
         writer_bias = bias.detach().to(W_base) if bias is not None else None
@@ -140,13 +153,19 @@ def optimize_sliced_matching(
         # Avoids materializing a full [d_out, d_in] tensor or running a dense
         # [N, d_in] @ [d_in, d_out] matmul on every L-BFGS inner evaluation.
         dW_S = B @ A
-        eff_norms = (
-            bar_norm_sq + (W_S + dW_S).pow(2).sum(dim=1)
-        ).clamp_min(1e-16).sqrt()
-        # Row-norm rescale applied to outputs as a per-column factor.
-        scale = (row_norms.squeeze(1) / eff_norms).unsqueeze(0)
-        new_good = (base_product_g + (X_good_S @ A.T) @ B.T) * scale
-        new_bad = (base_product_b + (X_bad_S @ A.T) @ B.T) * scale
+        if slice_norm:
+            # X_bar W_bar.T stays fixed. A degenerate slice keeps its base value.
+            scale = _slice_scale(W_S + dW_S, selected_norm).T
+            correction = torch.where(scale > 0, scale - 1, 0.)
+            new_good = base_product_g + selected_g * correction + ((X_good_S @ A.T) @ B.T) * scale
+            new_bad = base_product_b + selected_b * correction + ((X_bad_S @ A.T) @ B.T) * scale
+        else:
+            eff_norms = (
+                bar_norm_sq + (W_S + dW_S).pow(2).sum(dim=1)
+            ).clamp_min(1e-16).sqrt()
+            scale = (row_norms.squeeze(1) / eff_norms).unsqueeze(0)
+            new_good = (base_product_g + (X_good_S @ A.T) @ B.T) * scale
+            new_bad = (base_product_b + (X_bad_S @ A.T) @ B.T) * scale
         if bias is not None:
             new_good = new_good + writer_bias
             new_bad = new_bad + writer_bias
@@ -171,12 +190,16 @@ def optimize_sliced_matching(
     opt.zero_grad(set_to_none=True)
     with torch.no_grad():
         W_new = W_base.clone()
-        W_new[:, S_idx] = W_S + (B @ A)
-        # Restore exact base row norms (keeps unselected behavior bit-close).
-        W_new = W_new * (row_norms
-                         / W_new.norm(dim=1, keepdim=True).clamp_min(1e-8))
+        candidate = W_S + (B @ A)
+        if slice_norm:
+            scale = _slice_scale(candidate, selected_norm)
+            W_new[:, S_idx] = torch.where(scale > 0, candidate * scale, W_S)
+        else:
+            W_new[:, S_idx] = candidate
+            W_new = W_new * (row_norms
+                             / W_new.norm(dim=1, keepdim=True).clamp_min(1e-8))
         if diagnostics is not None:
-            diagnostics.update(closure_calls=len(loss_trace),
+            diagnostics.update(slice_norm=slice_norm, closure_calls=len(loss_trace),
                                initial_loss=float(loss_trace[0]),
                                last_evaluated_loss=float(loss_trace[-1]),
                                selected_columns=int(k))
@@ -268,7 +291,8 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
         lambda_preserve=trial.suggest_float("lambda_preserve", 0.5, 1.0),
         top_atom_fraction=trial.suggest_float("top_atom_fraction", 0.05, 0.15),
         steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True) if dense else 0.,
-        overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, 1.3) if dense else 0.,
+        overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, MAX_DENSE_OVERCORRECTION) if dense else 0.,
+        slice_norm=dense,
         neighbor_count=trial.suggest_int("neighbor_count", 1, min(15, good_count, bad_count)) if dense else 1,
     )
 
@@ -278,7 +302,8 @@ def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=
                                    1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
     result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
                                     params["steer_weight"], params["overcorrect_weight"],
-                                    params["neighbor_count"], rank, steps, bias=bias, diagnostics=diagnostics)
+                                    params["neighbor_count"], rank, steps, bias=bias, diagnostics=diagnostics,
+                                    slice_norm=params.get("slice_norm", False))
     if diagnostics is not None:
         diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
     return result
