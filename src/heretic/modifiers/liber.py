@@ -8,7 +8,7 @@
 #    only the configured fraction of refusal-active columns are optimized, toward the
 #    good-output distribution (kNN toward good, overcorrected away from bad)
 #    with isotropic preserve on good inputs and exact row-norm restoration.
-#    Row normalization also rescales the unselected columns. See liber_dense.
+#    New dense edits constrain displacement on selected columns. See liber_dense.
 #    (Nov 2026: validated on Spark-X2.6-4B; replaced the inert analytic -r
 #    LBFGS core, the inert bar-column ridge removal, and the zero-effect
 #    harmlessness-basis penalty. MoE support removed as unvalidated.)
@@ -72,6 +72,10 @@ class LiberParameters(Serializable):
     neighbor_count: int = 3
     # Records predating slice normalization used whole-row rescaling.
     slice_norm: bool = False
+    # Missing fields replay pre-budget studies exactly.
+    displacement_penalty: float = 0.
+    limit_displacement: bool = False
+    overcorrect_decay: float = 0.
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

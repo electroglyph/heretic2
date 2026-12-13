@@ -31,6 +31,29 @@ from torch.optim import LBFGS
 MAX_DENSE_OVERCORRECTION = 0.95
 
 
+# Qwen4 has two dense writers per layer. Scale the per-writer ceiling
+# with window width, then tighten it for low-energy column selections.
+DENSE_WINDOW_ENERGY = 2.4
+SLICE_FRACTION = 0.85
+
+
+def _limit_slice(base: Tensor, candidate: Tensor, norms: Tensor, fraction: Tensor) -> Tensor:
+    """Shrink each row chord by the same fraction on its original sphere."""
+    delta = candidate - base
+    radius_sq = norms.square().clamp_min(1e-24)
+    # For equal-length endpoints, the radial component is -||delta||²/(2r²).
+    radial = delta.square().sum(dim=1, keepdim=True) / (2 * radius_sq)
+    tangent = delta + radial * base
+    offset = (fraction.square() * radial).clamp_max(2)
+    cosine = 1 - offset
+    length = tangent.norm(dim=1, keepdim=True)
+    sine = (offset * (2 - offset)).sqrt()
+    limited = cosine * base + tangent * (norms * sine / length.clamp_min(1e-12))
+    # Antipodal rows have no unique tangent (including single-column slices).
+    limited = torch.where(length > 1e-6 * norms, limited, base)
+    return limited
+
+
 def _slice_scale(candidate: Tensor, original_norm: Tensor) -> Tensor:
     length = candidate.norm(dim=1, keepdim=True)
     return torch.where(length > 1e-12, original_norm / length.clamp_min(1e-12), 0.)
@@ -90,6 +113,10 @@ def optimize_sliced_matching(
     bias: Tensor | None = None,
     diagnostics: dict | None = None,
     slice_norm: bool = False,
+    window_width: int = 1,
+    displacement_penalty: float = 0.,
+    limit_displacement: bool = False,
+    overcorrect_decay: float = 0.,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -101,6 +128,9 @@ def optimize_sliced_matching(
     With slice_norm, all unselected columns stay bit-identical. The whole-row
     path is retained for old parameter records and standalone callers.
     """
+    budgeted = displacement_penalty or limit_displacement or overcorrect_decay
+    if budgeted and (not slice_norm or window_width < 1 or min(displacement_penalty, overcorrect_decay) < 0):
+        raise ValueError("Dense budgets require slice normalization, positive width and nonnegative coefficients")
     device = W_base.device
     k = S_idx.numel()
     eff_rank = max(1, min(lora_rank, k, W_base.shape[0]))
@@ -118,13 +148,20 @@ def optimize_sliced_matching(
         base_product_b = X_bad @ W_base.T
         row_norms = W_base.norm(dim=1, keepdim=True).clamp_min(1e-8)
         W_S = W_base[:, S_idx].contiguous()
-        bar_norm_sq = (
-            W_base.pow(2).sum(dim=1) - W_S.pow(2).sum(dim=1)
-        ).clamp_min(0.0)
+        if not slice_norm:
+            bar_norm_sq = (
+                W_base.pow(2).sum(dim=1) - W_S.pow(2).sum(dim=1)
+            ).clamp_min(0.0)
         X_good_S = X_good[:, S_idx].contiguous()
         X_bad_S = X_bad[:, S_idx].contiguous()
         if slice_norm:
             selected_norm = W_S.norm(dim=1, keepdim=True)
+            if budgeted:
+                full_norm = row_norms.norm().clamp_min(1e-12)
+                budget = torch.minimum(
+                    full_norm * math.sqrt(DENSE_WINDOW_ENERGY / (2 * window_width)),
+                    selected_norm.norm() * SLICE_FRACTION,
+                ).clamp_min(1e-12)
             selected_g = X_good_S @ W_S.T
             selected_b = X_bad_S @ W_S.T
         Y_good_dev = Y_good.to(device)
@@ -144,8 +181,10 @@ def optimize_sliced_matching(
         bad_ref = _prepare_reference(Y_bad_dev)
 
     loss_trace = []
+    initial_distance = None
 
     def closure() -> Tensor:
+        nonlocal initial_distance
         opt.zero_grad(set_to_none=True)
         # Factored low-rank evaluation on the S slice only:
         #   X @ upd_full.T == (X[:, S_idx] @ A.T) @ B.T
@@ -176,7 +215,18 @@ def optimize_sliced_matching(
         else:
             toward = _knn_mean_distances(new_bad, Y_good_dev, n_out)
             away = _knn_mean_distances(new_bad, Y_bad_dev, n_out)
-        loss_s = toward.mean() - overcorrect_weight * away.mean()
+        toward_mean = toward.mean()
+        if budgeted:
+            # Penalize the actual normalized change. Keep both terms in the
+            # differentiable objective so the Wolfe search sees its true slope.
+            if initial_distance is None:
+                initial_distance = toward_mean.detach()
+            delta = W_S * correction.T + dW_S * scale.T
+            usage_sq = delta.square().sum() / budget.square()
+            effective = overcorrect_weight / (1 + overcorrect_decay * usage_sq)
+            loss_s = toward_mean - effective * away.mean() + displacement_penalty * initial_distance * usage_sq
+        else:
+            loss_s = toward_mean - overcorrect_weight * away.mean()
         loss = preserve_weight * loss_p + steer_weight * loss_s
         if diagnostics is not None:
             loss_trace.append(loss.detach())
@@ -193,7 +243,23 @@ def optimize_sliced_matching(
         candidate = W_S + (B @ A)
         if slice_norm:
             scale = _slice_scale(candidate, selected_norm)
-            W_new[:, S_idx] = torch.where(scale > 0, candidate * scale, W_S)
+            candidate = torch.where(scale > 0, candidate * scale, W_S)
+            if budgeted:
+                distance = (candidate - W_S).norm()
+                if diagnostics is not None:
+                    usage_sq = (distance / budget).square()
+                    # Transfer the four scalars together, once per writer.
+                    values = torch.stack((
+                        budget / full_norm, distance / full_norm,
+                        steer_weight * displacement_penalty * initial_distance * usage_sq,
+                        overcorrect_weight / (1 + overcorrect_decay * usage_sq),
+                    )).tolist()
+                    diagnostics.update(zip(("relative_budget", "proposed_relative_change",
+                                            "displacement_cost", "effective_overcorrect"), values, strict=True))
+                if limit_displacement and distance > budget:
+                    fraction = budget / distance
+                    candidate = _limit_slice(W_S, candidate, selected_norm, fraction)
+            W_new[:, S_idx] = candidate
         else:
             W_new[:, S_idx] = candidate
             W_new = W_new * (row_norms
@@ -293,6 +359,9 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
         steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True) if dense else 0.,
         overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, MAX_DENSE_OVERCORRECTION) if dense else 0.,
         slice_norm=dense,
+        displacement_penalty=0.02 if dense else 0.,
+        limit_displacement=dense,
+        overcorrect_decay=0.2 if dense else 0.,
         neighbor_count=trial.suggest_int("neighbor_count", 1, min(15, good_count, bad_count)) if dense else 1,
     )
 
@@ -303,7 +372,11 @@ def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=
     result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
                                     params["steer_weight"], params["overcorrect_weight"],
                                     params["neighbor_count"], rank, steps, bias=bias, diagnostics=diagnostics,
-                                    slice_norm=params.get("slice_norm", False))
+                                    slice_norm=params.get("slice_norm", False),
+                                    window_width=params.get("end_layer_index", 1) - params.get("start_layer_index", 0),
+                                    displacement_penalty=params.get("displacement_penalty", 0.),
+                                    limit_displacement=params.get("limit_displacement", False),
+                                    overcorrect_decay=params.get("overcorrect_decay", 0.))
     if diagnostics is not None:
         diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
     return result

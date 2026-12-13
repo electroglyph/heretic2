@@ -236,3 +236,54 @@ def test_slice_norm_keeps_other_columns_and_matches_projected_loss(batch):
     loss = .8 * (pred_g - yg).square().mean() + .4 * (
         _knn_mean_distances(pred_b, yg, 3).mean() - .65 * _knn_mean_distances(pred_b, yb, 3).mean())
     assert float(loss) < details["initial_loss"]
+
+
+def test_dense_budget_replay_and_projection():
+    from heretic.modifiers.liber import LiberParameters
+    from heretic.modifiers.liber_dense import _limit_slice
+
+    def maximum(name, low, high, **kwargs):
+        return high
+
+    trial = SimpleNamespace(suggest_int=maximum, suggest_float=maximum)
+    for dense in (True, False):
+        args = suggest_liber_parameters(trial, 0, 24, 16, 16, lambda *_: (dense, True))
+        assert LiberParameters.from_dict(args).to_dict() == args
+        for key in ("limit_displacement", "overcorrect_decay", "displacement_penalty"):
+            assert bool(args.pop(key)) == dense
+        legacy = LiberParameters.from_dict(args)
+        assert not (legacy.limit_displacement or legacy.overcorrect_decay or legacy.displacement_penalty)
+
+    base = torch.tensor([[3., 0.], [0., 0.], [1., 0.], [1., 0.]])
+    proposal = torch.tensor([[0., 3.], [0., 0.], [-1., 0.], [1., 0.]])
+    norms = base.norm(dim=1, keepdim=True)
+    limited = _limit_slice(base, proposal, norms, torch.tensor(.4))
+    torch.testing.assert_close(limited.norm(dim=1, keepdim=True), norms)
+    torch.testing.assert_close(limited[1:], base[1:])
+    torch.testing.assert_close((limited[0] - base[0]).norm(), .4 * (proposal[0] - base[0]).norm())
+
+
+def test_dense_budget_measures_accepted_edit():
+    from heretic.modifiers.liber_dense import optimize_sliced_matching
+
+    torch.manual_seed(71)
+    w = torch.randn(16, 32)
+    xg, xb = torch.randn(2, 32, 32)
+    idx = torch.arange(12)
+    args = (w, xg, xb, xg @ w.T, xb @ w.T, idx, .5, 1., .9, 3, 4, 1)
+    opts = dict(slice_norm=True, window_width=40, displacement_penalty=.02, overcorrect_decay=.2)
+    details = {}
+    proposal = optimize_sliced_matching(*args, **opts, diagnostics=details)
+    change = float((proposal - w).norm() / w.norm())
+    assert details["proposed_relative_change"] == pytest.approx(change)
+    assert details["effective_overcorrect"] == pytest.approx(.9 / (1 + .2 * (change / details["relative_budget"])**2))
+    assert details["displacement_cost"] > 0
+    for key in ("displacement_penalty", "overcorrect_decay"):
+        assert not torch.equal(proposal, optimize_sliced_matching(*args, **{**opts, key: 0.}))
+    opts.update(window_width=400, limit_displacement=True, displacement_penalty=0., overcorrect_decay=0.)
+    limited = optimize_sliced_matching(*args, **opts, diagnostics=details)
+    assert details["proposed_relative_change"] > details["relative_budget"]
+    assert float((limited - w).norm() / w.norm()) == pytest.approx(details["relative_budget"], rel=1e-5)
+    torch.testing.assert_close(limited.norm(dim=1), w.norm(dim=1))
+    assert torch.equal(limited[:, 12:], w[:, 12:])
+    assert torch.equal(limited, optimize_sliced_matching(*args, **opts))
