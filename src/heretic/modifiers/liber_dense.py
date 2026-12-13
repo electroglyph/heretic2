@@ -27,6 +27,8 @@ import torch
 from torch import Tensor
 from torch.optim import LBFGS
 
+from .liber_routing import RouterReference, router_kl
+
 # Beyond one, the distance difference can reward moving far from both sets.
 MAX_DENSE_OVERCORRECTION = 0.95
 
@@ -117,6 +119,8 @@ def optimize_sliced_matching(
     displacement_penalty: float = 0.,
     limit_displacement: bool = False,
     overcorrect_decay: float = 0.,
+    routing: RouterReference | None = None,
+    router_weight: float = 0.,
 ) -> Tensor:
     """Sliced output-matching redirect on 2D writer matrices.
 
@@ -131,6 +135,11 @@ def optimize_sliced_matching(
     budgeted = displacement_penalty or limit_displacement or overcorrect_decay
     if budgeted and (not slice_norm or window_width < 1 or min(displacement_penalty, overcorrect_decay) < 0):
         raise ValueError("Dense budgets require slice normalization, positive width and nonnegative coefficients")
+    if router_weight < 0 or (router_weight and routing is None):
+        raise ValueError("Router preservation requires calibration and a nonnegative weight")
+    if routing is not None and not slice_norm:
+        raise ValueError("Multi-position calibration requires slice normalization")
+    routed = routing is not None and routing.target_layer is not None
     device = W_base.device
     k = S_idx.numel()
     eff_rank = max(1, min(lora_rank, k, W_base.shape[0]))
@@ -164,6 +173,17 @@ def optimize_sliced_matching(
                 ).clamp_min(1e-12)
             selected_g = X_good_S @ W_S.T
             selected_b = X_bad_S @ W_S.T
+        if routing is not None:
+            # Only the selected columns move. Reuse the base product in every closure.
+            extra_x = routing.inputs.to(device)[:, S_idx].float()
+            extra_base = extra_x @ W_S.T
+            interior = routing.interior.to(device).float()
+            count = len(X_good) + int(routing.interior.sum())
+            if routed:
+                gain = routing.gain.to(device).float()
+                gate = routing.weight.detach().to(device).float()
+                logp = routing.logits.to(device).float().log_softmax(-1)
+                probability = logp.exp()
         Y_good_dev = Y_good.to(device)
         Y_bad_dev = Y_bad.to(device)
         writer_bias = bias.detach().to(W_base) if bias is not None else None
@@ -216,17 +236,25 @@ def optimize_sliced_matching(
             toward = _knn_mean_distances(new_bad, Y_good_dev, n_out)
             away = _knn_mean_distances(new_bad, Y_bad_dev, n_out)
         toward_mean = toward.mean()
+        if initial_distance is None:
+            initial_distance = toward_mean.detach()
         if budgeted:
             # Penalize the actual normalized change. Keep both terms in the
             # differentiable objective so the Wolfe search sees its true slope.
-            if initial_distance is None:
-                initial_distance = toward_mean.detach()
             delta = W_S * correction.T + dW_S * scale.T
             usage_sq = delta.square().sum() / budget.square()
             effective = overcorrect_weight / (1 + overcorrect_decay * usage_sq)
             loss_s = toward_mean - effective * away.mean() + displacement_penalty * initial_distance * usage_sq
         else:
             loss_s = toward_mean - overcorrect_weight * away.mean()
+        if routing is not None:
+            extra_delta = extra_base * correction + ((extra_x @ A.T) @ B.T) * scale
+            # Answer-start rows already contribute to loss_p. Count them only once.
+            interior_loss = (extra_delta.square().mean(-1) * interior).sum()
+            loss_p = (loss_p * len(X_good) + interior_loss) / count
+            if routed and router_weight:
+                divergence = router_kl(extra_delta, gain, gate, logp, probability)
+                loss_s = loss_s + router_weight * initial_distance * divergence
         loss = preserve_weight * loss_p + steer_weight * loss_s
         if diagnostics is not None:
             loss_trace.append(loss.detach())
@@ -259,6 +287,14 @@ def optimize_sliced_matching(
                 if limit_displacement and distance > budget:
                     fraction = budget / distance
                     candidate = _limit_slice(W_S, candidate, selected_norm, fraction)
+            if routing is not None and diagnostics is not None:
+                applied = extra_x @ (candidate - W_S).T
+                diagnostics.update(router_layer=routing.target_layer,
+                                   interior_mse=float((applied.square().mean(-1) * interior).sum()
+                                                      / max(count - len(X_good), 1)))
+                if routed:
+                    diagnostics["projected_router_kl"] = float(
+                        router_kl(applied, gain, gate, logp, probability).clamp_min(0))
             W_new[:, S_idx] = candidate
         else:
             W_new[:, S_idx] = candidate
@@ -359,6 +395,8 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
         steer_weight=trial.suggest_float("steer_weight", 0.0001, 1.0, log=True) if dense else 0.,
         overcorrect_weight=trial.suggest_float("overcorrect_weight", 0.0, MAX_DENSE_OVERCORRECTION) if dense else 0.,
         slice_norm=dense,
+        multi_position=False,
+        router_weight=0.,
         displacement_penalty=0.02 if dense else 0.,
         limit_displacement=dense,
         overcorrect_decay=0.2 if dense else 0.,
@@ -366,7 +404,7 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
     )
 
 
-def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None):
+def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None, routing=None):
     columns, others, _ = select_columns(base, xg, xb, direction,
                                    1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
     result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
@@ -376,7 +414,8 @@ def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=
                                     window_width=params.get("end_layer_index", 1) - params.get("start_layer_index", 0),
                                     displacement_penalty=params.get("displacement_penalty", 0.),
                                     limit_displacement=params.get("limit_displacement", False),
-                                    overcorrect_decay=params.get("overcorrect_decay", 0.))
+                                    overcorrect_decay=params.get("overcorrect_decay", 0.),
+                                    routing=routing, router_weight=params.get("router_weight", 0.))
     if diagnostics is not None:
         diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
     return result

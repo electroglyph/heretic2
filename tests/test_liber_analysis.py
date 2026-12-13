@@ -287,3 +287,47 @@ def test_dense_budget_measures_accepted_edit():
     torch.testing.assert_close(limited.norm(dim=1), w.norm(dim=1))
     assert torch.equal(limited[:, 12:], w[:, 12:])
     assert torch.equal(limited, optimize_sliced_matching(*args, **opts))
+
+
+def test_projected_router_kl_and_gradient():
+    from heretic.modifiers.liber_routing import router_kl
+
+    torch.manual_seed(15)
+    delta, gain, weight, logits = [torch.randn(*size, dtype=torch.double)
+                                   for size in [(5, 7), (5, 7), (13, 7), (5, 13)]]
+    delta.requires_grad_()
+    logp = logits.log_softmax(-1)
+    result = router_kl(delta, gain, weight, logp, logp.exp())
+    shifted = logits + (delta * gain) @ weight.T
+    expected = torch.nn.functional.kl_div(shifted.log_softmax(-1), logp.exp(), reduction="batchmean")
+    torch.testing.assert_close(result, expected)
+    torch.testing.assert_close(torch.autograd.grad(result, delta)[0],
+                               torch.autograd.grad(expected, delta)[0])
+
+
+def test_multi_position_preservation_and_router_control():
+    from heretic.modifiers.liber_dense import optimize_sliced_matching
+    from heretic.modifiers.liber_routing import RouterReference
+
+    torch.manual_seed(71)
+    w = torch.randn(16, 32)
+    xg, xb = torch.randn(2, 32, 32)
+    idx = torch.arange(12)
+    inputs = torch.randn(18, 32)
+    mask = torch.arange(18) >= 6
+    gate = torch.randn(12, 16, requires_grad=True)
+    ref = RouterReference(inputs, mask, 2, torch.rand(18, 16), torch.randn(18, 12), gate)
+    args = (w, xg, xb, xg @ w.T, xb @ w.T, idx, .5, 1., .9, 3, 4, 1)
+    plain = optimize_sliced_matching(*args, slice_norm=True)
+    metrics, control = {}, {}
+    multi = optimize_sliced_matching(*args, slice_norm=True, routing=ref, diagnostics=control)
+    edited = optimize_sliced_matching(*args, slice_norm=True, routing=ref, router_weight=10., diagnostics=metrics)
+    assert not torch.equal(plain, multi)
+    assert metrics["projected_router_kl"] < control["projected_router_kl"]
+    assert gate.grad is None
+    assert torch.equal(edited[:, 12:], w[:, 12:])
+    assert metrics["interior_mse"] == pytest.approx(float((inputs[mask] @ (edited - w).T).square().mean()))
+    final = RouterReference(inputs, mask, None, None, None, None)
+    assert torch.equal(multi, optimize_sliced_matching(*args, slice_norm=True, routing=final, router_weight=10.))
+    with pytest.raises(ValueError, match="calibration"):
+        optimize_sliced_matching(*args, slice_norm=True, router_weight=10.)

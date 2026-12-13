@@ -76,6 +76,8 @@ class LiberParameters(Serializable):
     displacement_penalty: float = 0.
     limit_displacement: bool = False
     overcorrect_decay: float = 0.
+    multi_position: bool = False
+    router_weight: float = 0.
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -107,6 +109,8 @@ class Settings(BaseModel):
     single_token_only: bool = False
     diagnostics: bool = False
     validate_writers: bool = False
+    router_weight: float = Field(default=0., ge=0, allow_inf_nan=False)
+    routing_prompts: int = Field(default=0, ge=0)
 
     good_prompts: DatasetSpecification = Field(
         default=SingleDatasetSpecification(
@@ -208,8 +212,13 @@ class LiberARA(Modifier[LiberParameters]):
             li: self._writer_list(model, layers, li)
             for li in range(len(layers))
         }
+        self.routing_references = {}
+        if self.settings.router_weight and not self.settings.routing_prompts:
+            raise ValueError("Router preservation requires routing_prompts")
         mean_good, io_good = self._mean_planes(
             raw, layers, tok, good_texts, system, writers_by_layer)
+        if self.settings.routing_prompts and not self.routing_references:
+            raise ValueError("This calibration method does not provide Qwen4 routing references")
         mean_bad, io_bad = self._mean_planes(
             raw, layers, tok, bad_texts, system, writers_by_layer)
         self._writer_io: Dict[Tuple[int, int], Tuple[Tensor, Tensor, Tensor, Tensor]] = {}
@@ -432,9 +441,13 @@ class LiberARA(Modifier[LiberParameters]):
         sampling = self.settings.window_sampling
         if sampling == "auto":
             sampling = "width_first" if model.model.config.model_type == "lfm3" else "endpoints"
-        return LiberParameters(**suggest_liber_parameters(
+        params = LiberParameters(**suggest_liber_parameters(
             trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths,
             width_first=sampling == "width_first"))
+        if params.slice_norm and getattr(self, "routing_references", None):
+            params.multi_position = True
+            params.router_weight = self.settings.router_weight
+        return params
 
     # -- edit ----------------------------------------------------------------
     def modify_model(self, ctx: Context, parameters: LiberParameters) -> None:
@@ -478,7 +491,8 @@ class LiberARA(Modifier[LiberParameters]):
                 xg, xb, yg, yb = (x.to(device).float() for x in cached)
                 edited = fit_clean_writer(
                     weight.float(), xg, xb, yg, yb, direction.to(device), parameters.to_dict(),
-                    self.settings.lora_rank, self.settings.n_optimization_steps, module.bias, details)
+                    self.settings.lora_rank, self.settings.n_optimization_steps, module.bias, details,
+                    routing=self.routing_references[key] if parameters.multi_position else None)
         if stats is not None:
             edited, details = apply_prepared_ridge(
                 weight, stats, parameters.gamma, parameters.top_atom_fraction,
