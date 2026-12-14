@@ -399,13 +399,16 @@ def test_stream_screen_and_forward_verification():
     # Recompute the nominated window's gain from actual injection weights.
     t = mod.window_tensors
     p = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
-    amplitudes = mod.window_amounts(p)
+    mod.modify_model(ctx, p)
+    writer_inputs = torch.eye(2).repeat_interleave(2, dim=0)
     pred = sum(
-        amount
-        * t["responses"][i, p.source, 0, :, None, :]
+        ((writer_inputs @ (weight.weight.detach() - torch.eye(2)).T) @ mod.basis)[
+            :, None, :
+        ]
         * t["injection"][i, :, :, None]
-        for i, amount in amplitudes.items()
+        for i, weight in enumerate(ctx.projections)
     )
+    mod.reset_model(ctx)
     goal = t["targets"][p.source]
     error = pred[:2].square().sum() + (pred[2:] - goal).square().sum()
     assert mod.nominees[0]["predicted_gain"] == pytest.approx(
@@ -429,3 +432,24 @@ def test_failed_window_forward_restores_weights_and_batch_size(monkeypatch):
         mod.init(ctx)
     assert ctx.settings.batch_size == 3
     assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+def test_joint_allocation_matches_primal_and_tracks_writer_changes():
+    from heretic.modifiers.sparrow_streams import allocation, stream_basis
+
+    mix = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.1, 1.0]], dtype=torch.double)
+    step = torch.tensor([1.0, 3.0, 2.0], dtype=torch.double)
+    power = step.square() / step.square().mean() + 0.1
+    primal = torch.linalg.solve(mix @ mix.T + 0.1 * torch.diag(1 / power), mix)
+    torch.testing.assert_close(allocation(mix, step), primal)
+    assert primal[1, 0] > primal[0, 0]
+    batched = allocation(torch.stack([mix, mix]), torch.stack([step, step * 3]))
+    torch.testing.assert_close(batched, primal.expand(2, -1, -1))
+    assert torch.isfinite(allocation(mix * 0, step * 0)).all()
+    contrast = torch.tensor(
+        [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, -2.0, 0.0]]
+    )
+    axes = stream_basis(contrast, 4)
+    assert axes.shape == (3, 2)
+    torch.testing.assert_close(contrast @ axes @ axes.T, contrast)
+    torch.testing.assert_close(axes.T @ axes, torch.eye(2))

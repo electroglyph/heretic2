@@ -19,6 +19,7 @@ from heretic.modifiers.sparrow import (
     writers,
 )
 from heretic.modifiers.sparrow import capture as capture_base
+from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
 from heretic.utils import print
 
 
@@ -28,15 +29,6 @@ def capture(model, modules, prompts):
         getattr(layers[i], "attn_hyper_connection", None) is not None for i in modules
     )
     return capture_base(model, modules, prompts, streams=streams)
-
-
-def stream_basis_inputs(good, bad):
-    """Seed each shared output basis from its strongest stream contrast."""
-    g, b = {}, {}
-    for i, x in good.items():
-        index = (x.mean(0) - bad[i].mean(0)).norm(dim=-1).argmax()
-        g[i], b[i] = x[:, index], bad[i][:, index]
-    return g, b
 
 
 class Settings(SparrowSettings):
@@ -133,10 +125,8 @@ class SparrowSearch(Sparrow):
                 groups.append(capture(model, self.modules, prompts[n:]))
             (good, rg, pg), (bad, rb, pb) = groups
             streams = cfg.screen_windows and hasattr(rg, "injection")
-            if streams:
-                stream_good, stream_bad = rg, rb
-                rg, rb = stream_basis_inputs(rg, rb)
-            elif hasattr(rg, "injection"):
+            self.stream_fit = None
+            if not streams and hasattr(rg, "injection"):
                 rg = {i: x.mean(1) for i, x in rg.items()}
                 rb = {i: x.mean(1) for i, x in rb.items()}
             self.split_agreement = {}
@@ -145,7 +135,9 @@ class SparrowSearch(Sparrow):
                 a = g[::2].mean(0) - b[::2].mean(0)
                 c = g[1::2].mean(0) - b[1::2].mean(0)
                 self.split_agreement[i] = float(
-                    torch.nn.functional.cosine_similarity(a, c, dim=0)
+                    torch.nn.functional.cosine_similarity(
+                        a.flatten(), c.flatten(), dim=0
+                    )
                 )
             self.bases = {}
             targets = []
@@ -159,13 +151,27 @@ class SparrowSearch(Sparrow):
             for source in sources:
                 if source in self.bases:
                     continue
-                i, basis, target = shared_targets(rg, rb, cfg.rank, source)
-                if i not in self.bases:
-                    self.bases[i] = basis
-                    if streams:
-                        # Keep every stream in the fit, including opposing changes.
-                        target = (stream_good[i].mean(0) - stream_bad[i]) @ basis
-                    targets.append(target)
+                if streams:
+                    if source is None:
+                        valid = [
+                            i
+                            for i in rg
+                            if (rg[i].mean(0) - rb[i].mean(0)).norm() > 1e-10
+                        ]
+                        if not valid:
+                            raise ValueError("No stream contrast for Sparrow")
+                        source = max(valid, key=self.split_agreement.get)
+                    if source not in rg:
+                        raise ValueError(f"Unknown Sparrow source {source}")
+                    self.bases[source] = stream_basis(
+                        rg[source].mean(0) - rb[source].mean(0), cfg.rank
+                    )
+                else:
+                    i, basis, target = shared_targets(rg, rb, cfg.rank, source)
+                    if i not in self.bases:
+                        self.bases[i] = basis
+                        targets.append(target)
+            self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.radius = min(
                 cfg.max_radius or len(model.get_layers()),
                 max(self.modules) - min(self.modules),
@@ -173,36 +179,34 @@ class SparrowSearch(Sparrow):
             if cfg.screen_windows:
                 validation, residuals, _ = capture(model, self.modules, probes)
                 if streams:
-                    rg = stream_good
-                    fit_injection = stream_bad.injection
-                    del stream_good, stream_bad
-                    self.injection = residuals.injection
+                    self.stream_fit = StreamFit(
+                        rg,
+                        rb,
+                        self.modules,
+                        self.bases,
+                        self.ridges,
+                        validation,
+                        residuals,
+                    )
                 goals = {
                     i: (rg[i].mean(0) - residuals[i][n:]) @ u
                     for i, u in self.bases.items()
                 }
                 del residuals
             del groups, rg, rb
-            self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.max_rank = min(u.shape[1] for u in self.bases.values())
             widths = [u.shape[1] for u in self.bases.values()]
-            joined = torch.cat(targets, dim=-1)
+            joined = None if streams else torch.cat(targets, dim=-1)
             self.bank, self.norms = {}, {}
             for i, m in self.modules.items():
                 g, b = good.pop(i), bad.pop(i)
                 x = torch.cat([g, b])
                 self.norms[i] = max(float(m.weight.float().norm()), 1e-12)
-                requested = joined
-                if streams:
-                    # Least-squares inverse of this prompt's injection vector.
-                    h = fit_injection[i]
-                    projected = (h.unsqueeze(1) @ joined).squeeze(1)
-                    projected /= h.square().sum(1, keepdim=True).clamp_min(1e-8)
-                    requested = torch.cat(
-                        (projected.new_zeros(len(g), projected.size(1)), projected)
-                    )
                 for ridge in self.ridges:
-                    fit = fit_coefficients(x, requested, len(g), ridge)
+                    if streams:
+                        self.stream_fit.fit_gate(i, x, len(g), ridge)
+                        continue
+                    fit = fit_coefficients(x, joined, len(g), ridge)
                     if not torch.isfinite(fit).all():
                         raise ValueError(f"Nonfinite coefficients at layer {i}")
                     for source, block in zip(
@@ -215,10 +219,6 @@ class SparrowSearch(Sparrow):
                     raise ValueError("Nonfinite Sparrow opening contrast")
                 verify = bool(contrast.abs().max() > 0)
                 self._screen_windows(validation, goals, shortlist=2 if verify else 1)
-                if streams:
-                    self.window_tensors["target_injection"] = torch.stack(
-                        [fit_injection[i] for i in sorted(self.modules)]
-                    )
                 if verify:
                     self._verify_windows(ctx, probes, contrast)
                 return
@@ -248,27 +248,34 @@ class SparrowSearch(Sparrow):
         # Equal loss for leakage on references and error on target prompts.
         # Compare all ranks to the same full target energy for a given source.
         baseline = targets.square().flatten(1).sum(1).clamp_min(1e-12)
-        responses, ratios = [], []
-        for i in layers:
-            bank = torch.stack(
-                [self.bank[s, r, i][:rank] for s in sources for r in self.ridges]
-            )
-            if not torch.isfinite(inputs[i]).all():
-                raise ValueError(f"Nonfinite validation inputs at writer {i}")
-            pred = bank.flatten(0, 1) @ inputs[i].T
-            responses.append(pred.view(*shape, 2 * n).transpose(-1, -2))
-            ratios.append(
-                bank.square().sum(-1).view(shape).cumsum(-1).sqrt() / self.norms[i]
-            )
-        responses = torch.stack(responses).double()
-        ratios = torch.stack(ratios).double()
-        if not all(torch.isfinite(v).all() for v in (responses, ratios, targets)):
-            raise ValueError("Nonfinite Sparrow window predictions")
-        writes = responses
-        if targets.ndim == 4:
-            injection = torch.stack([self.injection[i] for i in layers])
-            writes = responses.unsqueeze(-2) * injection[:, None, None, :, :, None]
-        prefix = torch.cat((torch.zeros_like(writes[:1]), writes.cumsum(0)))
+        streams = getattr(self, "stream_fit", None)
+        if not torch.isfinite(targets).all():
+            raise ValueError("Nonfinite Sparrow targets")
+        if streams:
+            streams.prepare(self.norms)
+            evidence = streams.evidence()
+        else:
+            responses, ratios = [], []
+            for i in layers:
+                bank = torch.stack(
+                    [self.bank[s, r, i][:rank] for s in sources for r in self.ridges]
+                )
+                if not torch.isfinite(inputs[i]).all():
+                    raise ValueError(f"Nonfinite validation inputs at writer {i}")
+                pred = bank.flatten(0, 1) @ inputs[i].T
+                responses.append(pred.view(*shape, 2 * n).transpose(-1, -2))
+                ratios.append(
+                    bank.square().sum(-1).view(shape).cumsum(-1).sqrt() / self.norms[i]
+                )
+            responses = torch.stack(responses).double()
+            ratios = torch.stack(ratios).double()
+            if not all(torch.isfinite(v).all() for v in (responses, ratios, targets)):
+                raise ValueError("Nonfinite Sparrow window predictions")
+            prefix = torch.cat((torch.zeros_like(responses[:1]), responses.cumsum(0)))
+            evidence = {
+                "responses": responses.float(),
+                "relative_norms": ratios.float(),
+            }
         intervals, scores, strengths = [], [], []
         for width in range(1, len(layers) + 1):
             # Every contiguous interval of eligible writers, even if neither
@@ -283,7 +290,11 @@ class SparrowSearch(Sparrow):
                 continue
             idx = [p[0] for p in pairs]
             intervals.extend(p[1:] for p in pairs)
-            pred = (prefix[width:] - prefix[:-width])[idx]
+            if streams:
+                pred, peak = streams.predict(idx, width)
+            else:
+                pred = (prefix[width:] - prefix[:-width])[idx]
+                peak = ratios.unfold(0, width, 1).amax(-1)[idx]
             dot = (
                 (pred[:, :, :, n:] * targets[None, :, None])
                 .flatten(3, -2)
@@ -291,10 +302,9 @@ class SparrowSearch(Sparrow):
                 .cumsum(-1)
             )
             energy = pred.square().flatten(3, -2).sum(-2).cumsum(-1)
-            peak = ratios.unfold(0, width, 1).amax(-1)[idx]
             # Solve for a common per-writer coefficient, bounded by the
             # searchable strength range and the strictest writer norm cap.
-            scale = width**0.5
+            scale = 1.0 if streams else width**0.5
             minimum = 0.0625 / scale
             upper = (cfg.max_relative_norm / peak.clamp_min(1e-12)).clamp_max(
                 8.0 / scale
@@ -319,11 +329,8 @@ class SparrowSearch(Sparrow):
             "scores": scores.float(),
             "strengths": strengths.float(),
             "targets": targets.float(),
-            "responses": responses.float(),
-            "relative_norms": ratios.float(),
+            **evidence,
         }
-        if targets.ndim == 4:
-            self.window_tensors["injection"] = injection
         # Keep independent nominees at each width scale. Each must face the
         # same generation scorer as every other trial.
         best, config = scores.flatten(1).max(1)
@@ -595,7 +602,12 @@ class SparrowSearch(Sparrow):
             fraction = abs(i - p.center) / max(1, span)
             edge = p.edge if p.right and i == p.center + p.right else 1.0
             weights[i] = p.decay**fraction * edge
-        norm = sum(w * w for w in weights.values()) ** 0.5
+        # The joint inverse already allocates the window budget.
+        norm = (
+            1.0
+            if getattr(self, "stream_fit", None)
+            else sum(w * w for w in weights.values()) ** 0.5
+        )
         return {i: p.strength * w / norm for i, w in weights.items()}
 
     @torch.no_grad()
@@ -608,8 +620,16 @@ class SparrowSearch(Sparrow):
         self.factors.clear()
         self.amounts = {}
         try:
-            for i, amount in self.window_amounts(p).items():
-                coeff = self.bank[p.source, p.ridge, i][: p.rank].clone()
+            amounts = self.window_amounts(p)
+            joint = (
+                self.stream_fit.coefficients(amounts, p) if self.stream_fit else None
+            )
+            for i, amount in amounts.items():
+                coeff = (
+                    joint[i]
+                    if joint
+                    else self.bank[p.source, p.ridge, i][: p.rank].clone()
+                )
                 coeff[1:] *= p.secondary
                 ratio = float(coeff.norm()) / self.norms[i]
                 if ratio:
