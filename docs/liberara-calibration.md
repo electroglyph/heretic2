@@ -31,16 +31,21 @@ The end-of-study controls compare the winner with the router penalty disabled
 and then with both additions disabled. Compare these two controls to isolate
 the effect of the extra positions.
 
-## Next experiment — joint residual preservation
+## Joint residual preservation
 
-Investigate joint residual preservation across the entire edited layer window
-using actual combined activations. LiberARA fits each writer independently
-against cached baseline inputs. Earlier edits can change the inputs that later
-writers receive.
+Set `joint_prompts` to a separate benign calibration split to enable this
+experiment. The Qwen4 notebook uses eight prompts from `train[1000:1008]`.
+It caches unedited decoder outputs at the user midpoint, final user token and
+answer start. Each trial measures the combined edits at the last edited layer
+using all four residual streams together. Drift is the mean of per-position
+L2 changes divided by the matching unedited activation norms.
 
-If the paired controls show better routing but persistent continuation drift,
-run the same benign calibration prompts through the window with all edits
-active. Compare the residuals at the window exit with the unedited model at
-matching token positions. Test whether constraining that combined change
-preserves held-out continuation quality and task performance better than
-uniformly shrinking the edits by a comparable amount.
+Above the soft target (default 0.35), try up to two smaller common scales
+for dense edits. Preserve the selected row norms before rounding. Keep the
+lowest measured drift, including the full update as a candidate. The trial
+stores `joint_scale` for replay. Older records default to full scale.
+
+Compare against the unattenuated edit and a fixed scale of 0.85 on held-out
+prefixes. These checks measure distribution drift. Establishing task quality
+requires separate evaluation. Neither the target nor the fixed scale has
+been validated on the full model.

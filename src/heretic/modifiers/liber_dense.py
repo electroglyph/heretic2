@@ -40,14 +40,14 @@ DENSE_WINDOW_ENERGY = 2.4
 SLICE_FRACTION = 0.85
 
 
-def _limit_slice(base: Tensor, candidate: Tensor, norms: Tensor, fraction: Tensor) -> Tensor:
+def _limit_slice(base: Tensor, candidate: Tensor, norms: Tensor, fraction: Tensor | float) -> Tensor:
     """Shrink each row chord by the same fraction on its original sphere."""
     delta = candidate - base
     radius_sq = norms.square().clamp_min(1e-24)
     # For equal-length endpoints, the radial component is -||delta||²/(2r²).
     radial = delta.square().sum(dim=1, keepdim=True) / (2 * radius_sq)
     tangent = delta + radial * base
-    offset = (fraction.square() * radial).clamp_max(2)
+    offset = (fraction * fraction * radial).clamp_max(2)
     cosine = 1 - offset
     length = tangent.norm(dim=1, keepdim=True)
     sine = (offset * (2 - offset)).sqrt()
@@ -446,6 +446,7 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
         slice_norm=dense,
         multi_position=False,
         retry_stalled=False,
+        joint_scale=1.,
         router_weight=0.,
         displacement_penalty=0.02 if dense else 0.,
         limit_displacement=dense,
@@ -454,7 +455,8 @@ def suggest_liber_parameters(trial, first, stop, good_count, bad_count, paths=No
     )
 
 
-def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None, routing=None, deployment_dtype=None):
+def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=None, diagnostics=None, routing=None, deployment_dtype=None,
+                     return_columns=False):
     columns, others, _ = select_columns(base, xg, xb, direction,
                                    1.0 / max(params["steer_weight"], 1e-8), params["top_atom_fraction"])
     result = optimize_sliced_matching(base, xg, xb, yg, yb, columns, params["lambda_preserve"],
@@ -469,4 +471,4 @@ def fit_clean_writer(base, xg, xb, yg, yb, direction, params, rank, steps, bias=
                                     retry_stalled=params.get("retry_stalled", False), deployment_dtype=deployment_dtype)
     if diagnostics is not None:
         diagnostics["unselected_delta_norm"] = float((result[:, others] - base[:, others]).norm())
-    return result
+    return (result, columns) if return_columns else result

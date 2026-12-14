@@ -47,6 +47,7 @@ from .liber_conv import (
     scan_post_ops,
 )
 from .liber_dense import fit_clean_writer, suggest_liber_parameters
+from .liber_joint import JointResiduals, JointSlice, preserve_window
 from .liber_targets import (
     ACCEPT_WORDS,
     REFUSE_WORDS,
@@ -79,6 +80,7 @@ class LiberParameters(Serializable):
     multi_position: bool = False
     router_weight: float = 0.
     retry_stalled: bool = False
+    joint_scale: float | None = 1.  # None requests calibration, 1 replays legacy edits.
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -112,6 +114,8 @@ class Settings(BaseModel):
     validate_writers: bool = False
     router_weight: float = Field(default=0., ge=0, allow_inf_nan=False)
     retry_stalled: bool = False
+    joint_prompts: SingleDatasetSpecification | None = None
+    joint_target: float = Field(default=.35, gt=0, allow_inf_nan=False)
     routing_prompts: int = Field(default=0, ge=0)
 
     good_prompts: DatasetSpecification = Field(
@@ -214,6 +218,10 @@ class LiberARA(Modifier[LiberParameters]):
             li: self._writer_list(model, layers, li)
             for li in range(len(layers))
         }
+        self.joint_reference = None
+        if self.settings.joint_prompts is not None:
+            self.joint_reference = JointResiduals(
+                model, ctx.load_prompts(self.settings.joint_prompts), system, model.settings.batch_size)
         self.routing_references = {}
         if self.settings.router_weight and not self.settings.routing_prompts:
             raise ValueError("Router preservation requires routing_prompts")
@@ -446,6 +454,8 @@ class LiberARA(Modifier[LiberParameters]):
         params = LiberParameters(**suggest_liber_parameters(
             trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths,
             width_first=sampling == "width_first"))
+        if params.slice_norm and getattr(self, "joint_reference", None) is not None:
+            params.joint_scale = None
         params.retry_stalled = params.slice_norm and self.settings.retry_stalled
         if params.slice_norm and getattr(self, "routing_references", None):
             params.multi_position = True
@@ -459,17 +469,24 @@ class LiberARA(Modifier[LiberParameters]):
         if self._snap:
             raise RuntimeError("Reset the previous Liber trial before applying another edit")
         self.writer_diagnostics = []
+        self.joint_diagnostics = None
+        slices = [] if parameters.joint_scale != 1 else None
+        if slices is not None and not parameters.slice_norm:
+            raise ValueError("Joint attenuation requires slice normalization")
         try:
             for li in range(parameters.start_layer_index, parameters.end_layer_index):
                 for wi, module in enumerate(self._writer_list(model, layers, li)):
                     if module.weight.shape[0] == self.r_planes.shape[1]:
-                        self._edit_writer(model, module, li, wi, parameters)
+                        self._edit_writer(model, module, li, wi, parameters, slices)
+            if slices is not None:
+                self.joint_diagnostics = preserve_window(
+                    slices, parameters, getattr(self, "joint_reference", None), self.settings.joint_target)
         except BaseException:
             self.reset_model(ctx)
             raise
 
     @torch.no_grad()
-    def _edit_writer(self, model, module, li, wi, parameters):
+    def _edit_writer(self, model, module, li, wi, parameters, slices=None):
         key = (li, wi)
         weight = module.weight
         device = weight.device
@@ -492,10 +509,10 @@ class LiberARA(Modifier[LiberParameters]):
                 self._writer_io.pop(key, None)
             else:
                 xg, xb, yg, yb = (x.to(device).float() for x in cached)
-                edited = fit_clean_writer(
+                edited, columns = fit_clean_writer(
                     weight.float(), xg, xb, yg, yb, direction.to(device), parameters.to_dict(),
                     self.settings.lora_rank, self.settings.n_optimization_steps, module.bias, details,
-                    deployment_dtype=weight.dtype,
+                    deployment_dtype=weight.dtype, return_columns=True,
                     routing=self.routing_references[key] if parameters.multi_position else None)
         if stats is not None:
             edited, details = apply_prepared_ridge(
@@ -520,6 +537,9 @@ class LiberARA(Modifier[LiberParameters]):
                 "columns": weight.shape[1],
             })
         self._snapshot(module)
+        if slices is not None and stats is None:
+            info = self.writer_diagnostics[-1] if self.settings.diagnostics else None
+            slices.append(JointSlice(weight, weight.detach(), columns, edited, info))
         weight.copy_(rounded)
 
     def _last_position_inputs(self, raw, module, tok, l_idx, device):
