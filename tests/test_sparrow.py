@@ -193,3 +193,55 @@ def test_parallel_residual_streams_and_cleanup(flatten):
     finally:
         handle.remove()
     assert all(not layer._forward_hooks for layer in ctx.layers)
+
+
+def test_search_cached_replay_and_relative_profile():
+    from heretic.modifiers.sparrow_search import Settings as SearchSettings
+    from heretic.modifiers.sparrow_search import SparrowSearch
+
+    ctx = Hybrid()
+    mod = SparrowSearch(
+        SimpleNamespace(quantization=QuantizationMethod.NONE),
+        SearchSettings(
+            probe_per_group=2,
+            calibration_batch_size=1,
+            source_layer=2,
+            extra_sources=[1, 3],
+            extra_ridges=[1.0],
+            norm_profile=[0.03, 0.38, 0.19],
+        ),
+    )
+    mod.init(ctx)
+    assert ctx.settings.batch_size == 3
+    assert len(mod.bank) == 3 * 2 * 5
+    p = mod.suggest_parameters(
+        ctx,
+        FixedTrial(
+            {
+                "center": 2,
+                "source": 3,
+                "ridge": 1.0,
+                "rank": 1,
+                "left": 1,
+                "right": 1,
+                "strength": 1.0,
+                "decay": 1.0,
+                "edge": 1.0,
+                "secondary": 1.0,
+                "profile_mix": 1.0,
+            }
+        ),
+    )
+    mod.modify_model(ctx, p)
+    for i, expected in enumerate([0.0, 0.03, 0.38, 0.19, 0.0]):
+        assert float(
+            (ctx.projections[i].weight.detach() - torch.eye(2)).norm()
+            / torch.eye(2).norm()
+        ) == pytest.approx(expected, abs=1e-6)
+    weights = [m.weight.detach().clone() for m in ctx.projections]
+    mod.modify_model(ctx, mod.parameters_class.from_dict(p.to_dict()))
+    assert all(
+        torch.equal(m.weight, w) for m, w in zip(ctx.projections, weights, strict=True)
+    )
+    mod.reset_model(ctx)
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)

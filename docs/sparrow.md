@@ -48,3 +48,13 @@ Supported projections are independent resident floating-point linear modules at 
 The fitting labels describe prompt groups. They can capture language, subject matter or formatting as easily as refusal behavior. Use matched prompts where possible. Inspect stock outputs first, check whether a shared opening prefix hides the behavior, and keep an independent final test set separate from layer selection and Optuna. Read full responses and benchmark ordinary tasks. A higher probe score alone cannot establish the desired behavior.
 
 Run the offline unit tests with `PYTHONPATH=src python -m pytest -q tests/test_sparrow.py`. They check the dual solution against direct regression, identify a known causal layer in a synthetic hybrid model, and exercise replay, restoration and interrupted edits.
+
+## Searching more than one fit
+
+The optional plugin `heretic.modifiers.sparrow_search.SparrowSearch` uses the same writer selection, activation capture, residual basis, balanced regression and weight restoration as Sparrow. Set the modifier table name to `SparrowSearch`. Its additional settings are `extra_sources` (zero-based layers), `extra_ridges` (positive values), `calibration_batch_size`, `max_radius` and an optional odd-length `norm_profile` of relative Frobenius norms centered on the proposed peak layer.
+
+During calibration it concatenates the targets from all source layers and solves once per writer and ridge value. The resulting coefficients stay on the CPU across trials. The primary source and ridge determine the isolated probe ordering. Calibration memory scales with the number of sources and ridge values. Each trial picks a source, ridge, rank, actual center layer, left and right extents, strength, decay, terminal gain and multiplier for components after the first. Using fixed sampling ranges keeps these dimensions available for joint TPE sampling. Extents are clipped at the model boundaries.
+
+When a profile is provided, `profile_mix` interpolates geometrically between the fitted relative norm and the corresponding profile entry. Outside the profile, the nearest endpoint is used. Strength, decay and terminal gain apply after interpolation, followed by the usual norm cap. With mix, strength, decay and terminal gain all set to one, a nonzero fitted edit follows the specified relative norms up to the cap and rounding. Matching norms does not establish agreement in direction or behavior. Leave the profile empty to search from stock data alone.
+
+Use a new study when changing the search settings. Serialized parameters contain the actual layer and ridge choices. Replaying requires the same model, calibration data and settings.
