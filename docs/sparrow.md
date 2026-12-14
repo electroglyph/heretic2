@@ -59,6 +59,20 @@ During calibration it concatenates the targets from all source layers and solves
 
 Leave `source_layer` and `extra_sources` unset to consider every supported writer layer with a nonzero residual contrast. The default radius spans the eligible layers. Neither the model depth nor the position of a known edit is required.
 
+#### Joint window screening
+
+Set `screen_windows = true` to screen contiguous groups of writers together. This mode captures the reserved reference and target prompts in one additional pass. It projects each held-out target's displacement toward the fitting reference mean onto each source basis. The desired displacement on reference prompts is zero.
+
+For each source, ridge and rank, the screen sums predicted writer responses over every eligible interval within the radius. It fits a single positive multiplier by least squares under the search bounds and each writer's relative norm cap. The score is the fractional decrease in squared error across both groups, measured against the full target energy for that source. An omitted component contributes its full target error. These estimates hold writer inputs fixed. Later inputs can change after an edit, and high scores can reflect selection on a small validation sample.
+
+The `nominees` list contains the highest scoring representable candidate at each width scale (1, 2–3, 4–7 and so on), sorted by predicted gain. The calling study must enqueue and evaluate these candidates on generated responses and measure KL. The modifier also exposes `window_tensors` with intervals, scores, strengths, projected targets, individual responses and relative norms. This mode leaves `probe_rows` empty.
+
+Here decay gives the fraction remaining at the end of each side, with geometric interpolation from the center. Terminal gain adjusts the right endpoint separately. The weights are normalized so their squared sum equals strength squared before profile scaling and norm caps. This changes the interpretation of saved parameters, so start a fresh study. Use `window_amounts` to recover these weights and `amounts` after applying the edit to inspect the capped values.
+
+#### Single-writer screening
+
+With `screen_windows = false` (the default), the original opening-token procedure applies.
+
 1. Compute the split-half agreement of each stock residual contrast. Screen all writers with the most reproducible direction and again with each writer’s own source.
 2. Select the writer with the highest positive probe score. If none improves the score, use the writer that changes the target opening distribution most in L1 distance. This lets the search try other directions at a sensitive writer.
 3. Keep that writer fixed and compare every source. Then hold the winning source fixed and compare all writers again. This separates where a direction is measured from where applying it has the largest effect.
@@ -66,7 +80,9 @@ Leave `source_layer` and `extra_sources` unset to consider every supported write
 
 The modifier exposes `discovery` with the initial and local scores, comparison writer (`anchor`), source and writer scores, and tested windows. Scores measure opening-token movement minus reference KL on reserved calibration prompts. They are comparable within a run. The search uses O(depth) probe evaluations and caches O(depth²) pairs of source and writer fits per ridge. A source that works only at a different writer or two sides that interact strongly can escape this screen. Optuna retains access to other source and window combinations. Validate the selected edits on separate prompts.
 
-When a profile is provided, `profile_mix` interpolates geometrically between the fitted relative norm and the corresponding profile entry. Outside the profile, the nearest endpoint is used. Strength, decay and terminal gain apply after interpolation, followed by the usual norm cap. With mix, strength, decay and terminal gain all set to one, a nonzero fitted edit follows the specified relative norms up to the cap and rounding. Matching norms does not establish agreement in direction or behavior. Leave the profile empty to search from stock data alone.
+#### Optional norm profile
+
+When a profile is provided, `profile_mix` interpolates geometrically between the fitted relative norm and the corresponding profile entry. Outside the profile, the nearest endpoint is used. Strength, decay and terminal gain apply after interpolation, followed by the usual norm cap. In single-writer screening mode, with mix, strength, decay and terminal gain all set to one, a nonzero fitted edit follows the specified relative norms up to the cap and rounding. Matching norms does not establish agreement in direction or behavior. Leave the profile empty to search from stock data alone.
 
 Use a new study when changing the search settings. Serialized parameters contain the actual layer and ridge choices. Replaying requires the same model, calibration data and settings.
 

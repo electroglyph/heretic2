@@ -297,3 +297,65 @@ def test_discover_independent_source_and_writer(depth, source, center):
             gain - mod.settings.kl_penalty * drift, abs=1e-6
         )
         assert row["center"] in row["amounts"]
+
+
+def window_search():
+    from heretic.modifiers.sparrow_search import Settings as SearchSettings
+    from heretic.modifiers.sparrow_search import SparrowSearch
+
+    return SparrowSearch(
+        SimpleNamespace(quantization=QuantizationMethod.NONE),
+        SearchSettings(screen_windows=True, probe_per_group=2),
+    )
+
+
+def test_windows_without_opening_contrast():
+    ctx = Hybrid()
+    forward = ctx.get_logits
+    ctx.get_logits = lambda prompts: torch.zeros_like(forward(prompts))
+    mod = window_search()
+    mod.init(ctx)
+    assert mod.discovery["intervals"] == 15
+    assert not mod.probe_rows
+    assert len(mod.nominees) == 3
+    for proposal in mod.nominees:
+        p = mod.parameters_class.from_dict(proposal["parameters"])
+        mod.modify_model(ctx, p)
+        assert mod.amounts
+        mod.reset_model(ctx)
+        assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+@pytest.mark.parametrize("first,source", [(1, 4), (3, 0)])
+def test_joint_window_cancels_reference_leakage(first, source):
+    mod = window_search()
+    mod.modules = dict.fromkeys(range(5))
+    mod.radius = 4
+    mod.norms = dict.fromkeys(mod.modules, 100.0)
+    mod.max_rank = 1
+    mod.bases = {s: torch.eye(1) for s in (0, 4)}
+    mod.ridges = [0.05]
+    mod.bank = {
+        (s, 0.05, i): torch.tensor([[1.0 if s == source else -1.0]])
+        for s in mod.bases
+        for i in mod.modules
+    }
+    x = {i: torch.tensor([3.0, 3.0, 0.0, 0.0])[:, None] for i in mod.modules}
+    x[first] = torch.tensor([1.0, 1.0, 1.0, 0.0])[:, None]
+    x[first + 1] = torch.tensor([-1.0, -1.0, 0.0, 1.0])[:, None]
+    mod._screen_windows(x, {s: torch.ones(2, 1) for s in mod.bases})
+    best = mod.nominees[0]
+    assert best["predicted_gain"] == pytest.approx(1.0)
+    p = mod.parameters_class.from_dict(best["parameters"])
+    assert p.source == source
+    assert mod.window_amounts(p) == pytest.approx({first: 1.0, first + 1: 1.0})
+
+
+def test_wide_window_endpoint_decay():
+    mod = window_search()
+    mod.modules = dict.fromkeys(range(40))
+    p = mod.parameters_class(8, 0.05, 4, 36, 33, 3, 1.0, 0.526947, 1.0, 1.0)
+    weights = mod.window_amounts(p)
+    assert weights[3] / weights[36] == pytest.approx(p.decay)
+    assert weights[39] == pytest.approx(weights[3])
+    assert sum(w * w for w in weights.values()) == pytest.approx(1.0)

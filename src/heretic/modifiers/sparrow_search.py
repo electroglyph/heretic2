@@ -23,6 +23,7 @@ from heretic.utils import print
 
 
 class Settings(SparrowSettings):
+    screen_windows: bool = False
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
     extra_ridges: list[PositiveFloat] = Field(default_factory=list)
     calibration_batch_size: PositiveInt = 4
@@ -138,6 +139,17 @@ class SparrowSearch(Sparrow):
                 if i not in self.bases:
                     self.bases[i] = basis
                     targets.append(target)
+            self.radius = min(
+                cfg.max_radius or len(model.get_layers()),
+                max(self.modules) - min(self.modules),
+            )
+            if cfg.screen_windows:
+                validation, residuals, _ = capture(model, self.modules, probes)
+                goals = {
+                    i: (rg[i].mean(0) - residuals[i][n:]) @ u
+                    for i, u in self.bases.items()
+                }
+                del residuals
             del groups, rg, rb
             self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.max_rank = min(u.shape[1] for u in self.bases.values())
@@ -156,19 +168,153 @@ class SparrowSearch(Sparrow):
                         self.bases, fit.split(widths), strict=True
                     ):
                         self.bank[source, ridge, i] = block
+            if cfg.screen_windows:
+                self._screen_windows(validation, goals)
+                return
             contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
             if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
                 raise ValueError("No usable Sparrow opening contrast")
             base = ctx.get_logits(probes).float().log_softmax(-1).cpu()
             if not torch.isfinite(base).all():
                 raise ValueError("Nonfinite stock probe logits")
-            self.radius = min(
-                cfg.max_radius or len(model.get_layers()),
-                max(self.modules) - min(self.modules),
-            )
             self._discover(ctx, probes, base, contrast)
         finally:
             model.settings.batch_size = old
+
+    def _screen_windows(self, inputs, goals):
+        """Predict joint residual displacements on prompts excluded from fitting.
+
+        The frozen-input sum is a proposal model. Generated replies and measured
+        KL must decide between proposals because later inputs change after edits.
+        """
+        cfg = self.settings
+        layers = sorted(self.modules)
+        sources = sorted(self.bases)
+        rank = self.max_rank
+        n = cfg.probe_per_group
+        shape = (len(sources), len(self.ridges), rank)
+        targets = torch.stack([goals[s][:, :rank] for s in sources]).double()
+        # Equal loss for leakage on references and error on target prompts.
+        # Compare all ranks to the same full target energy for a given source.
+        baseline = targets.square().sum((1, 2)).clamp_min(1e-12)
+        responses, ratios = [], []
+        for i in layers:
+            bank = torch.stack(
+                [self.bank[s, r, i][:rank] for s in sources for r in self.ridges]
+            )
+            if not torch.isfinite(inputs[i]).all():
+                raise ValueError(f"Nonfinite validation inputs at writer {i}")
+            pred = bank.flatten(0, 1) @ inputs[i].T
+            responses.append(pred.view(*shape, 2 * n).transpose(-1, -2))
+            ratios.append(
+                bank.square().sum(-1).view(shape).cumsum(-1).sqrt() / self.norms[i]
+            )
+        responses = torch.stack(responses).double()
+        ratios = torch.stack(ratios).double()
+        if not all(torch.isfinite(v).all() for v in (responses, ratios, targets)):
+            raise ValueError("Nonfinite Sparrow window predictions")
+        prefix = torch.cat((torch.zeros_like(responses[:1]), responses.cumsum(0)))
+        intervals, scores, strengths = [], [], []
+        for width in range(1, len(layers) + 1):
+            # Every contiguous interval of eligible writers, even if neither
+            # endpoint has a useful isolated effect. The midpoint must be eligible.
+            pairs = []
+            for j in range(len(layers) - width + 1):
+                lo, hi = layers[j], layers[j + width - 1]
+                center = min(layers[j : j + width], key=lambda i: abs(2 * i - lo - hi))
+                if max(center - lo, hi - center) <= self.radius:
+                    pairs.append((j, lo, center, hi))
+            if not pairs:
+                continue
+            idx = [p[0] for p in pairs]
+            intervals.extend(p[1:] for p in pairs)
+            pred = (prefix[width:] - prefix[:-width])[idx]
+            dot = (pred[..., n:, :] * targets[None, :, None]).sum(-2).cumsum(-1)
+            energy = pred.square().sum(-2).cumsum(-1)
+            peak = ratios.unfold(0, width, 1).amax(-1)[idx]
+            # Solve for a common per-writer coefficient, bounded by the
+            # searchable strength range and the strictest writer norm cap.
+            scale = width**0.5
+            minimum = 0.0625 / scale
+            upper = (cfg.max_relative_norm / peak.clamp_min(1e-12)).clamp_max(
+                8.0 / scale
+            )
+            alpha = torch.minimum(
+                (dot / energy.clamp_min(1e-12)).clamp_min(minimum), upper
+            )
+            gain = (2 * alpha * dot - alpha.square() * energy) / baseline[
+                None, :, None, None
+            ]
+            # Reject unrepresentable common scales rather than scoring an edit
+            # different from the one replayed by the optimizer.
+            gain[(upper < minimum) | (energy <= 1e-12)] = -torch.inf
+            scores.append(gain)
+            strengths.append((alpha * scale).clamp(0.0625, 8.0))
+        scores = torch.cat(scores)
+        strengths = torch.cat(strengths)
+        if not torch.isfinite(scores).any():
+            raise ValueError("No representable Sparrow window fit")
+        self.window_tensors = {
+            "intervals": torch.tensor(intervals),
+            "scores": scores.float(),
+            "strengths": strengths.float(),
+            "targets": targets.float(),
+            "responses": responses.float(),
+            "relative_norms": ratios.float(),
+        }
+        # Keep independent nominees at each width scale. Each must face the
+        # same generation scorer as every other trial.
+        best, config = scores.flatten(1).max(1)
+        proposals = []
+        buckets = set()
+        for j in best.argsort(descending=True, stable=True).tolist():
+            if not torch.isfinite(best[j]):
+                continue
+            lo, center, hi = intervals[j]
+            width = layers.index(hi) - layers.index(lo) + 1
+            bucket = width.bit_length()
+            if bucket in buckets:
+                continue
+            buckets.add(bucket)
+            sr, k = divmod(int(config[j]), rank)
+            si, ri = divmod(sr, len(self.ridges))
+            p = Parameters(
+                sources[si],
+                self.ridges[ri],
+                k + 1,
+                center,
+                center - lo,
+                hi - center,
+                float(strengths[j, si, ri, k]),
+                1.0,
+                1.0,
+                1.0,
+            )
+            proposals.append(
+                {"parameters": p.to_dict(), "predicted_gain": float(best[j])}
+            )
+        self.nominees = proposals
+        seed = Parameters.from_dict(proposals[0]["parameters"])
+        self.window = (seed.left, seed.right)
+        self.order = [seed.center] + [i for i in layers if i != seed.center]
+        self.source_order = [
+            sources[j]
+            for j in scores.amax((0, 2, 3))
+            .argsort(descending=True, stable=True)
+            .tolist()
+        ]
+        self.discovery = {
+            "method": "held_out_windows",
+            "sources": sources,
+            "writers": layers,
+            "intervals": len(intervals),
+            "candidates": int(torch.isfinite(scores).sum()),
+            "nominees": proposals,
+            **seed.to_dict(),
+        }
+        print(
+            f"* Sparrow screened {len(intervals)} windows. Testing {len(proposals)} width ranges on generated replies."
+        )
 
     def _discover(self, ctx, probes, base, contrast):
         """Screen isolated writers, compare sources on a common writer, then test windows."""
@@ -314,6 +460,23 @@ class SparrowSearch(Sparrow):
             else 0.0,
         )
 
+    def window_amounts(self, p):
+        indices = [
+            i for i in self.modules if p.center - p.left <= i <= p.center + p.right
+        ]
+        if not self.settings.screen_windows:
+            return {i: p.amplitude(i) for i in indices}
+        # Decay denotes the endpoint fraction, independent of window width.
+        # Normalize the squared coefficient budget across all selected writers.
+        weights = {}
+        for i in indices:
+            span = p.left if i < p.center else p.right
+            fraction = abs(i - p.center) / max(1, span)
+            edge = p.edge if p.right and i == p.center + p.right else 1.0
+            weights[i] = p.decay**fraction * edge
+        norm = sum(w * w for w in weights.values()) ** 0.5
+        return {i: p.strength * w / norm for i, w in weights.items()}
+
     @torch.no_grad()
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
@@ -324,15 +487,12 @@ class SparrowSearch(Sparrow):
         self.factors.clear()
         self.amounts = {}
         try:
-            for i in range(p.center - p.left, p.center + p.right + 1):
-                if i not in self.modules:
-                    continue
+            for i, amount in self.window_amounts(p).items():
                 coeff = self.bank[p.source, p.ridge, i][: p.rank].clone()
                 coeff[1:] *= p.secondary
                 ratio = float(coeff.norm()) / self.norms[i]
                 if ratio:
                     self.factors[i] = coeff, ratio
-                    amount = p.amplitude(i)
                     if p.profile_mix:
                         profile = self.settings.norm_profile
                         k = i - p.center + len(profile) // 2
