@@ -97,3 +97,15 @@ Each entry in `probe_rows` describes one distinct intervention. Reference rows p
 With `screen_windows = true`, set `guard_offset` to an earlier token index from the end of each rendered prompt (at most −2). Omit it to keep boundary-only calibration. Check the tokenizer and response prefix before choosing an offset. For Qwen4 with reasoning off and no response prefix, −8 selected the last user token in the position study.
 
 The same forward pass captures writer inputs at the answer boundary and the earlier token. Each fitting prompt contributes two equally weighted rows. The target group's opening has label one and all other rows have label zero. This softly penalizes earlier writes while preserving the original class balance and ridge scaling. It doubles the regression row count. Probe responses at the earlier position are saved separately and excluded from fitting. Screening still uses opening targets, followed by actual joint forward verification. The number of retained stream directions controls the output basis. One scalar gate per writer still gives an edit of rank at most one.
+
+### Endpoint proposals on parallel streams
+
+When joint verification has two slots in a width bucket, the best ordinary proposal keeps its slot. The second can test a window ending at the source with the largest normalized contrast. The score divides the Frobenius norm of the difference between group means by the root mean square residual norm, weighting both groups equally. Fitting rows alone determine this score. The lower layer wins a tie. Only a finite candidate with that source and endpoint can replace the second proposal. A duplicate or missing candidate leaves the original list intact. The existing forward budget and final scoring rules remain unchanged.
+
+The discovery record stores `normalized_sources`, `original_shortlist`, the pre-reranking `verified_shortlist` and the final `nominees`. Actual probe results are in `probe_rows`. Compare the final answers and KL before drawing conclusions about changes in proposal quality.
+
+### Paired opening experiment
+
+The offline helpers in `heretic.modifiers.sparrow_pairs` compare ordinary, paired, combined and shuffled output bases at equal retained dimension. For each fitting prompt, subtract the two post-opening residuals, then subtract the benign group's average difference from the target group's. The combined basis uses both contrasts normalized to equal Frobenius norm. All variants project the same stock displacement into their basis and use identical guarded gates and allocation. Reference weights enter only after the candidates are frozen.
+
+Screen rows come from different prompts and different opening pairs. The error tensor ends in reference energy, projection error, direct prediction error and predicted energy. For each condition, resample whole prompts and require a positive lower 95% paired bootstrap bound on both improvements with no increase in benign write energy. The shuffled control cannot advance. A passing score justifies forward evaluation. The production search remains independent of the archived reference and experimental bases.

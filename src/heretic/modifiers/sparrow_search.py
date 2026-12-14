@@ -23,6 +23,47 @@ from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
 from heretic.utils import print
 
 
+def normalized_sources(good, bad, sources):
+    """Equal group weights, independent of residual scale or group sizes."""
+    scores = {}
+    for i in sorted(sources):
+        g, b = good[i], bad[i]
+        energy = (g.square().sum() / len(g) + b.square().sum() / len(b)) / 2
+        if energy > 0:
+            score = (g.mean(0) - b.mean(0)).norm() / energy.sqrt()
+            if torch.isfinite(score):
+                scores[i] = float(score)
+    return scores
+
+
+def window_shortlist(scores, intervals, layers, sources, limit, source_scores):
+    """Keep the ordinary winner and use an existing second slot for an endpoint."""
+    best, config = scores.flatten(1).max(1)
+    anchor = max(sorted(source_scores), key=source_scores.get, default=None)
+    buckets = {}
+    alternatives = {}
+    for j in best.argsort(descending=True, stable=True).tolist():
+        if not torch.isfinite(best[j]):
+            continue
+        lo, _, hi = intervals[j]
+        bucket = (layers.index(hi) - layers.index(lo) + 1).bit_length()
+        rows = buckets.setdefault(bucket, [])
+        if len(rows) < limit:
+            rows.append((j, int(config[j])))
+        if hi == anchor and limit > 1:
+            s = sources.index(anchor)
+            value, idx = scores[j, s].flatten().max(0)
+            if torch.isfinite(value) and (
+                bucket not in alternatives or value > alternatives[bucket][0]
+            ):
+                alternatives[bucket] = (value, (j, s * scores[j, s].numel() + int(idx)))
+    original = {b: rows.copy() for b, rows in buckets.items()}
+    for b, (_, choice) in alternatives.items():
+        if len(buckets[b]) >= 2 and choice not in buckets[b]:
+            buckets[b][1] = choice
+    return original, buckets
+
+
 def capture(model, modules, prompts, *, guard_offset=None):
     layers = model.get_layers()
     streams = all(
@@ -180,6 +221,9 @@ class SparrowSearch(Sparrow):
                     if i not in self.bases:
                         self.bases[i] = basis
                         targets.append(target)
+            self.normalized_sources = (
+                normalized_sources(rg, rb, self.bases) if streams else {}
+            )
             self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.radius = min(
                 cfg.max_radius or len(model.get_layers()),
@@ -344,19 +388,14 @@ class SparrowSearch(Sparrow):
         }
         # Keep independent nominees at each width scale. Each must face the
         # same generation scorer as every other trial.
-        best, config = scores.flatten(1).max(1)
-        proposals = []
-        buckets = {}
-        for j in best.argsort(descending=True, stable=True).tolist():
-            if not torch.isfinite(best[j]):
-                continue
+        source_scores = getattr(self, "normalized_sources", {})
+        original, buckets = window_shortlist(
+            scores, intervals, layers, sources, shortlist, source_scores
+        )
+
+        def proposal(bucket, j, index):
             lo, center, hi = intervals[j]
-            width = layers.index(hi) - layers.index(lo) + 1
-            bucket = width.bit_length()
-            if buckets.get(bucket, 0) >= shortlist:
-                continue
-            buckets[bucket] = buckets.get(bucket, 0) + 1
-            sr, k = divmod(int(config[j]), rank)
+            sr, k = divmod(index, rank)
             si, ri = divmod(sr, len(self.ridges))
             p = Parameters(
                 sources[si],
@@ -370,13 +409,17 @@ class SparrowSearch(Sparrow):
                 1.0,
                 1.0,
             )
-            proposals.append(
-                {
-                    "parameters": p.to_dict(),
-                    "predicted_gain": float(best[j]),
-                    "bucket": bucket,
-                }
-            )
+            return {
+                "parameters": p.to_dict(),
+                "predicted_gain": float(scores[j, si, ri, k]),
+                "bucket": bucket,
+            }
+
+        def unpack(groups):
+            rows = [proposal(b, *pair) for b, group in groups.items() for pair in group]
+            return sorted(rows, key=lambda r: -r["predicted_gain"])
+
+        proposals = unpack(buckets)
         self.nominees = proposals
         seed = Parameters.from_dict(proposals[0]["parameters"])
         self.window = (seed.left, seed.right)
@@ -393,6 +436,9 @@ class SparrowSearch(Sparrow):
             "writers": layers,
             "intervals": len(intervals),
             "candidates": int(torch.isfinite(scores).sum()),
+            "normalized_sources": source_scores,
+            "original_shortlist": unpack(original),
+            "verified_shortlist": unpack(buckets),
             "nominees": proposals,
             **seed.to_dict(),
         }

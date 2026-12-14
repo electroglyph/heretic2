@@ -513,3 +513,92 @@ def test_guard_rejects_padding_and_restores_hooks():
     assert not ctx.model._forward_pre_hooks
     assert all(not m._forward_pre_hooks for m in ctx.projections)
     assert ctx.settings.batch_size == 3
+
+
+def test_endpoint_source_balance_and_scale():
+    from heretic.modifiers.sparrow_search import normalized_sources
+
+    g, b = torch.ones(2, 4, 3), torch.zeros(5, 4, 3)
+    scores = normalized_sources({3: g, 7: g * 9, 9: b}, {3: b, 7: b, 9: b}, [9, 7, 3])
+    assert list(scores) == [3, 7]
+    assert scores[3] == pytest.approx(2**0.5)
+    assert scores[7] == pytest.approx(scores[3])
+
+
+def test_endpoint_shortlist():
+    from heretic.modifiers.sparrow_search import window_shortlist
+
+    intervals = [(0, 0, 0), (3, 3, 3), (7, 7, 7)]
+    layers = [0, 3, 7]
+    scores = torch.tensor([[9.0, 1.0], [8.0, 2.0], [6.0, 4.0]])[:, :, None, None]
+
+    def run(limit=2):
+        return window_shortlist(
+            scores, intervals, layers, [3, 7], limit, {7: 1.0, 3: 1.0}
+        )
+
+    old, new = run()
+    assert new == old == {1: [(0, 0), (1, 0)]}
+    scores[1, 0] = 3
+    old, new = run()
+    assert old == {1: [(0, 0), (2, 0)]}
+    assert new == {1: [(0, 0), (1, 0)]}
+    assert run(1)[0] == run(1)[1]
+    scores[1, 0] = -torch.inf
+    assert run()[0] == run()[1]
+    scores[1, 0] = 10
+    assert run()[0] == run()[1]
+
+
+def test_pair_directions_cancel_shared_prefix_and_use_identical_gates():
+    from heretic.modifiers.sparrow_pairs import fit_maps
+
+    rng = torch.Generator().manual_seed(71)
+
+    def sample(*shape):
+        return torch.randn(*shape, generator=rng, dtype=torch.double)
+
+    target = torch.arange(16) % 2 == 0
+    rows = sample(16, 2, 4, 12)
+    inputs = sample(16, 2, 2, 8)
+    injection = sample(16, 2, 4)
+    pairs = sample(16, 2, 2, 4, 12)
+
+    def fit(p):
+        return fit_maps(rows, injection, inputs, p, target, [3, 4], 0.05, 4, 11)
+
+    bank = fit(pairs)
+    shifted = fit(pairs + sample(1, 2, 2, 4, 12))
+    for name in ("baseline", "paired", "union", "shuffled"):
+        assert bank[name + ".basis"].shape == (12, 4)
+        for i in (3, 4):
+            assert torch.equal(bank[f"{name}.{i}.v"], bank[f"baseline.{i}.v"])
+            torch.testing.assert_close(bank[f"{name}.{i}.u"], shifted[f"{name}.{i}.u"])
+
+
+def test_paired_screen_requires_transfer_and_benign_preservation():
+    from heretic.modifiers.sparrow_pairs import screen
+
+    y = torch.arange(12) < 6
+    x = torch.zeros(12, 3, 2, 1, 2)
+    x[y, ..., 0] = 1
+    x[~y, ..., 1] = 1
+    h = torch.ones(12, 3, 2, 1, 1)
+    bank = {}
+    for name in ("reference", "baseline", "paired", "union", "shuffled"):
+        axis = torch.eye(2)[int(name == "baseline")].view(1, 2)
+        bank[name + ".basis"] = axis.T
+        bank[name + ".3.u"] = axis
+        bank[name + ".3.v"] = torch.tensor([[1.0, float(name == "union")]])
+
+    def run():
+        return screen(bank, [3], x, h, y, 19)[0]
+
+    result = run()
+    assert result["paired"]["passed"]
+    assert not result["union"]["passed"]
+    assert not result["shuffled"]["passed"]
+    bank["paired.3.v"][0, 1] = 1
+    x[y, 2, ..., 1] = 3
+    x[~y, ..., 1] = 0
+    assert not run()["paired"]["passed"]
