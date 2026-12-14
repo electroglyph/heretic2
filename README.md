@@ -179,8 +179,8 @@ when passed to the modifier, minimize or maximize a set of configurable scores o
 
 Available modifiers include the following.
 
-* **[Sparrow](docs/sparrow.md)** learns a rank-one edit for each attention
-  output and tests it on held-out prompts to locate influential layers.
+* **[Sparrow](docs/sparrow.md)** learns shared directions across attention
+  outputs and tests each edit on held-out prompts to locate influential layers.
   See [config.sparrow.toml](config.sparrow.toml) for an experimental configuration.
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was

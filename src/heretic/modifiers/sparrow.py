@@ -25,6 +25,8 @@ class Settings(BaseModel):
         dataset="mlabonne/harmful_behaviors", split="train[:128]", column="text"
     )
     probe_per_group: PositiveInt = 8
+    rank: int = Field(default=4, ge=1, le=4)
+    source_layer: int | None = Field(default=None, ge=0)
     ridge: float = Field(default=0.05, gt=0, allow_inf_nan=False)
     kl_penalty: float = Field(default=0.5, ge=0, allow_inf_nan=False)
     max_relative_norm: float = Field(default=0.4, gt=0, allow_inf_nan=False)
@@ -37,33 +39,70 @@ class Parameters:
     right: int
     strength: float
     decay: float
+    version: int = 2
 
     def to_dict(self):
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data):
+        if data.get("version") != 2:
+            raise ValueError("Incompatible Sparrow trial. Start a fresh study.")
         return cls(**data)
 
     def to_presentation_dict(self):
         return {k: f"{v:.5g}" for k, v in self.to_dict().items()}
 
 
-def fit_gate(x, n_good, ridge):
-    """Dual ridge regression with equal total weight for each prompt group."""
+def shared_targets(good, bad, rank, source=None):
+    """Estimate a common residual basis and per-prompt displacement coordinates."""
+    directions = {}
+    scores = {}
+    for i, g in good.items():
+        b = bad[i]
+        delta = g.mean(0) - b.mean(0)
+        # Cross-half agreement discounts directions specific to a few examples.
+        a = g[::2].mean(0) - b[::2].mean(0)
+        c = g[1::2].mean(0) - b[1::2].mean(0)
+        if not torch.isfinite(delta).all():
+            raise ValueError(f"Nonfinite Sparrow residual at layer {i}")
+        if delta.norm() > 1e-10:
+            directions[i] = delta / delta.norm()
+            scores[i] = float(torch.nn.functional.cosine_similarity(a, c, dim=0))
+    if not scores:
+        raise ValueError("No residual contrast for Sparrow")
+    if source is None:
+        source = max(scores, key=scores.get)
+    if source not in directions:
+        raise ValueError(f"No usable residual contrast at source layer {source}")
+    first = directions[source]
+    basis = first[:, None]
+    if rank > 1:
+        contrasts = torch.stack(list(directions.values())).double()
+        axis = first.double()
+        axis /= axis.norm()
+        rest = contrasts - (contrasts @ axis)[:, None] * axis
+        _, values, vh = torch.linalg.svd(rest, full_matrices=False)
+        extra = vh[values > 1e-6][: rank - 1].T
+        basis = torch.cat((basis, extra.to(first)), dim=1)
+    # Each target example can request a different mixture of the shared axes.
+    g, b = good[source], bad[source]
+    targets = g.new_zeros(len(g) + len(b), basis.shape[1])
+    targets[len(g) :] = (g.mean(0) - b) @ basis
+    return source, basis, targets
+
+
+def fit_coefficients(x, targets, n_good, ridge):
+    """Balanced multi-output dual ridge. Return one row per shared axis."""
     dtype = x.dtype
-    x = x.double()  # Small CPU Gram solve, including nearly duplicate prompts.
-    n_bad = len(x) - n_good
-    y = x.new_ones(len(x))
-    y[:n_good] = 0
-    scale = y.new_full(y.shape, 0.5 / n_bad)
+    x = x.double()
+    scale = x.new_full((len(x), 1), 0.5 / (len(x) - n_good))
     scale[:n_good] = 0.5 / n_good
     scale.sqrt_()
-    design = x * scale[:, None]
+    design = x * scale
     gram = design @ design.T
-    # Scale regularization with the average squared feature magnitude.
     gram.diagonal().add_(ridge * gram.trace().clamp_min(1e-12) / x.shape[1])
-    return (design.T @ torch.linalg.solve(gram, scale * y)).to(dtype)
+    return (torch.linalg.solve(gram, scale * targets).T @ design).to(dtype)
 
 
 def opening_score(base, edited, contrast, n, penalty):
@@ -105,6 +144,8 @@ def writers(model):
 def capture(model, modules, prompts):
     """Use Heretic's normal chat template, prefix and left-padded generation."""
     rows = {i: [] for i in modules}
+    layers = model.get_layers()
+    residuals = {i: [] for i in modules}
     totals = []
     batch_size = model.settings.batch_size
     for start in range(0, len(prompts), batch_size):
@@ -130,15 +171,33 @@ def capture(model, modules, prompts):
                     )
 
                 handles.append(module.register_forward_pre_hook(hook))
+
+                def residual_hook(layer, args, output, i=i, width=module.out_features):
+                    h = output[0] if isinstance(output, tuple) else output
+                    # Average explicit or flattened parallel residual streams.
+                    if (
+                        h.ndim not in (3, 4)
+                        or len(h) != len(batch)
+                        or h[0, -1].numel() % width
+                    ):
+                        raise ValueError(
+                            f"Unsupported residual at layer {i}: {h.shape}"
+                        )
+                    last = h[:, -1].detach().reshape(len(batch), -1, width)
+                    residuals[i].append(last.float().mean(1).cpu())
+
+                handles.append(layers[i].register_forward_hook(residual_hook))
             logits = model.get_logits(batch)
             totals.append(logits.float().softmax(-1).sum(0).cpu())
         finally:
             for handle in handles:
                 handle.remove()
-        if any(len(x) != len(totals) for x in rows.values()):
+        if any(len(x) != len(totals) for x in (*rows.values(), *residuals.values())):
             raise ValueError("Expected one prefill per attention projection per batch")
-    return {i: torch.cat(x) for i, x in rows.items()}, torch.stack(totals).sum(0) / len(
-        prompts
+    return (
+        {i: torch.cat(x) for i, x in rows.items()},
+        {i: torch.cat(x) for i, x in residuals.items()},
+        torch.stack(totals).sum(0) / len(prompts),
     )
 
 
@@ -181,7 +240,16 @@ class Sparrow(Modifier[Parameters]):
             probes.extend(prompts[:n])
             groups.append(capture(model, self.modules, prompts[n:]))
 
-        (good, pg), (bad, pb) = groups
+        (good, rg, pg), (bad, rb, pb) = groups
+        if len({m.out_features for m in self.modules.values()}) != 1:
+            raise ValueError("Sparrow requires a common residual width")
+        self.source, self.basis, targets = shared_targets(
+            rg, rb, self.settings.rank, self.settings.source_layer
+        )
+        del groups, rg, rb
+        print(
+            f"* Sparrow shared rank {self.basis.shape[1]} from residual layer {self.source}"
+        )
         contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
         if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
             raise ValueError(
@@ -196,15 +264,18 @@ class Sparrow(Modifier[Parameters]):
         for i, module in self.modules.items():
             w = module.weight
             xg, xb = good.pop(i), bad.pop(i)
-            gate = fit_gate(torch.cat((xg, xb)), len(xg), self.settings.ridge)
-            shift = w.float() @ (xg.mean(0) - xb.mean(0)).to(w.device)
-            # ||shift @ gate.T||_F = ||shift||_2 ||gate||_2.
-            ratio = float(shift.norm() / w.float().norm().clamp_min(1e-12)) * float(
-                gate.norm()
+            coefficients = fit_coefficients(
+                torch.cat((xg, xb)), targets, len(xg), self.settings.ridge
             )
-            if not 0 < ratio < float("inf"):
+            # Orthonormal basis preserves the Frobenius norm.
+            ratio = float(coefficients.norm()) / float(
+                w.float().norm().clamp_min(1e-12)
+            )
+            if not torch.isfinite(coefficients).all():
+                raise ValueError(f"Nonfinite Sparrow fit at layer {i}")
+            if ratio == 0:
                 continue
-            self.factors[i] = (shift.cpu(), gate, ratio)
+            self.factors[i] = (coefficients, ratio)
             try:
                 self._apply(i, 1.0)
                 edited = ctx.get_logits(probes).float().log_softmax(-1).cpu()
@@ -245,11 +316,11 @@ class Sparrow(Modifier[Parameters]):
     @torch.no_grad()
     def _apply(self, i, strength):
         w = self.modules[i].weight
-        shift, gate, ratio = self.factors[i]
+        coefficients, ratio = self.factors[i]
         amount = min(strength, self.settings.max_relative_norm / ratio)
         self.snapshots[w] = w.detach().to("cpu", copy=True)
-        updated = torch.addr(
-            w.float(), shift.to(w.device), gate.to(w.device), alpha=amount
+        updated = torch.addmm(
+            w.float(), self.basis.to(w.device), coefficients.to(w.device), alpha=amount
         ).to(w.dtype)
         if not torch.isfinite(updated).all():
             raise ValueError(f"Nonfinite Sparrow weight at layer {i}")

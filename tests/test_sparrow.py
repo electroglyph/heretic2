@@ -6,7 +6,13 @@ import torch
 from optuna.trial import FixedTrial
 
 from heretic.config import QuantizationMethod
-from heretic.modifiers.sparrow import Parameters, Settings, Sparrow, fit_gate
+from heretic.modifiers.sparrow import (
+    Parameters,
+    Settings,
+    Sparrow,
+    fit_coefficients,
+    shared_targets,
+)
 from heretic.utils import Prompt
 
 
@@ -22,10 +28,11 @@ class Hybrid:
             m = torch.nn.Linear(2, 2, bias=False)
             m.weight.data.copy_(torch.eye(2))
             self.projections.append(m)
+            layer = torch.nn.Identity()
             if i == 2:
-                layer = SimpleNamespace(linear_attn=SimpleNamespace(out_proj=m))
+                layer.linear_attn = SimpleNamespace(out_proj=m)
             else:
-                layer = SimpleNamespace(self_attn=SimpleNamespace(o_proj=m))
+                layer.self_attn = SimpleNamespace(o_proj=m)
             self.layers.append(layer)
 
     def get_layers(self):
@@ -45,6 +52,7 @@ class Hybrid:
                 logits = m(torch.stack([1 - x, x], dim=1))[:, -1]
             else:
                 m(x)
+            self.layers[i](x[:, None])
         return logits * 3
 
 
@@ -57,13 +65,13 @@ def make_modifier():
 
 def test_dual_matches_primal():
     x = torch.randn(11, 6, generator=torch.Generator().manual_seed(0))
-    y = torch.arange(11) >= 3
-    weights = torch.where(y, 0.5 / 8, 0.5 / 3)
+    y = torch.randn(11, 3, generator=torch.Generator().manual_seed(1))
+    weights = torch.where(torch.arange(11) >= 3, 0.5 / 8, 0.5 / 3)
     cov = x.T @ (weights[:, None] * x)
     expected = torch.linalg.solve(
-        cov + 0.05 * cov.trace() / 6 * torch.eye(6), x.T @ (weights * y)
+        cov + 0.05 * cov.trace() / 6 * torch.eye(6), x.T @ (weights[:, None] * y)
     )
-    torch.testing.assert_close(fit_gate(x, 3, 0.05), expected)
+    torch.testing.assert_close(fit_coefficients(x, y, 3, 0.05), expected.T)
 
 
 def test_localization_replay_and_reset():
@@ -130,3 +138,58 @@ def test_failed_probe_restores_weights(monkeypatch):
         torch.equal(m.weight, torch.eye(2)) and not m._forward_pre_hooks
         for m in ctx.projections
     )
+
+
+def test_shared_geometry_and_independent_coefficients():
+    good = {i: torch.zeros(4, 5) for i in range(4)}
+    bad = {i: -torch.eye(5)[i].repeat(4, 1) for i in good}
+    bad[0] -= torch.eye(5)[:4]
+    source, basis, targets = shared_targets(good, bad, 4, source=0)
+    assert source == 0
+    torch.testing.assert_close(basis.T @ basis, torch.eye(4))
+    assert targets[:4].count_nonzero() == 0
+    torch.testing.assert_close(targets[4:] @ basis.T, -bad[0])
+    for width in (4, 7):
+        x = torch.zeros(8, width)
+        x[4:, :4] = torch.eye(4)
+        delta = basis @ fit_coefficients(x, targets, 4, 1e-6)
+        assert torch.linalg.matrix_rank(delta) == 4
+        torch.testing.assert_close(x @ delta.T, targets @ basis.T)
+    assert shared_targets(good, bad, 2)[1].shape == (5, 2)
+
+
+def test_source_selection_and_rank_collapse():
+    good = {i: torch.zeros(4, 2) for i in (0, 1)}
+    bad = {
+        0: torch.tensor([[1.0, 0.0], [-2.0, 0.0]] * 2),
+        1: torch.tensor([[1.0, 0.0]] * 4),
+    }
+    source, basis, _ = shared_targets(good, bad, 4)
+    assert source == 1 and basis.shape == (2, 1)
+    with pytest.raises(ValueError, match="source layer"):
+        shared_targets(good, bad, 4, 42)
+    with pytest.raises(ValueError, match="Incompatible"):
+        Parameters.from_dict(
+            {"center": 2, "left": 1, "right": 0, "strength": 1.0, "decay": 0.5}
+        )
+
+
+@pytest.mark.parametrize("flatten", [False, True])
+def test_parallel_residual_streams_and_cleanup(flatten):
+    from heretic.modifiers.sparrow import capture, writers
+
+    ctx = Hybrid()
+
+    def streams(layer, args, output):
+        pair = torch.stack((output, 3 * output), dim=2)
+        return (pair.flatten(2) if flatten else pair, None)
+
+    handle = ctx.layers[2].register_forward_hook(streams)
+    try:
+        x, residuals, _ = capture(
+            ctx, writers(ctx), ctx.load_prompts(Settings().good_prompts)
+        )
+        torch.testing.assert_close(residuals[2], 2 * x[2])
+    finally:
+        handle.remove()
+    assert all(not layer._forward_hooks for layer in ctx.layers)

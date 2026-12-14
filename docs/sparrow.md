@@ -10,22 +10,22 @@ Replace the model ID with another supported checkpoint. Use a separate study dir
 
 ## Derivation
 
-The published Qwen4 Sparrow comparison suggests three design choices. Nine attention outputs accounted for essentially all measured change, so leave MLPs, routers and embeddings alone. One singular component per matrix captured 94.34% of squared change, so start with one outer product. The largest weight change and the strongest behavioral effect occurred at different layers, so select layers by intervention. These observations motivate a new algorithm. The original author's fitting procedure remains unknown.
+The Qwen4 comparison localized the edit to nine attention outputs. The previous mean-shift and ridge detector at 0.05 explained only about 0.0775% of their pooled squared weight change on the assumed calibration data. Projecting the other eight edits onto the first two left singular vectors of layer 20 captured at least 95.23% of their pooled squared change. Four captured at least 96.87%. This measurement used edited weights. It describes the geometry we want to learn and gives no accuracy guarantee for stock-only recovery.
 
-For one attention output, let the input to the projection at the answer boundary be a column vector x. The layer writes Wx plus an optional bias. We want an edit that does very little to reference prompts G and moves the other prompts B toward typical reference writes.
+Sparrow now learns a single orthonormal output basis U and separate coefficient matrices Cᵢ for each attention output. The edit at layer i is ΔWᵢ = αᵢ U Cᵢ. Layers may have different input widths. They must write into the same residual space.
 
-1. **Choose a target displacement.** The constant vector minimizing squared error between shifted B outputs and the reference mean is their mean difference, u = W(mean(Xg) − mean(Xb)). Bias cancels. This direction lives in the output space of the current layer.
-2. **Estimate when to apply it.** Let the desired scalar be 0 on G and 1 on B. Fit a linear predictor vᵀx by ridge regression. Give each group half of the total loss. This is an unbounded score, so a negative value can reverse the shift.
-3. **Fold both into the weights.** The new write is Wx + αu(vᵀx), hence ΔW = αuvᵀ. The input detector v and output displacement u are learned separately. A conventional directional projection would constrain v to be proportional to Wᵀu. The measured projection fits gave little reason to impose that constraint.
-
-With X containing examples as rows, multiply each row and its target by the square root of its loss weight to obtain Z and t. The implementation solves
+1. Capture each eligible block’s last-token residual after the block. Average parallel residual streams. Compute the reference mean minus the target mean at each layer.
+2. Choose the source layer whose contrast is most reproducible across two disjoint halves of the shuffled fitting prompts, measured by cosine. Set `source_layer` to override this with a zero-based index. Layer 24 gave the strongest mean alignment for six Qwen4 edits. Automatic selection makes no assumption about its position on another model.
+3. Start U with the normalized source contrast. Remove that component from all normalized layer contrasts and take the leading right singular vectors of the remaining rows. Keep up to `rank` directions total (default four, configurable from one to four). Redundant contrasts can yield fewer directions.
+4. Assign zero displacement to reference prompts. For each target prompt with source residual h, use Uᵀ(mean_reference − h) as its desired coordinates. Different prompts can request different mixtures of directions.
+5. Fit Cᵢ by multi-output ridge regression on the layer's attention projection inputs. Each group contributes half the loss. Scale input and target rows by the square root of their loss weights to obtain Z and T.
 
 ```text
 λ = ridge × trace(ZZᵀ) / input_width
-v = Zᵀ (ZZᵀ + λI)⁻¹ t
+Cᵢ = (Zᵀ (ZZᵀ + λI)⁻¹ T)ᵀ
 ```
 
-This takes a solve over prompts instead of features. The update is rank one before rounding. Its Frobenius norm is |α| times the product of the vector norms. Sparrow caps that value per matrix at `max_relative_norm` times the original weight norm before casting to the checkpoint dtype. The cap controls weight displacement, with no guarantee on output KL.
+Orthonormality gives ‖U Cᵢ‖F = ‖Cᵢ‖F. Each layer's edit is capped at `max_relative_norm` times its original weight norm before dtype rounding. The source selection, basis estimator and regression targets are hypotheses. Validate on independent prompts and compare against the known weight differences before claiming recovery. Use a fresh study directory. Earlier rank-one trials cannot replay under this algorithm.
 
 ## Finding the layers on a new model
 
@@ -37,7 +37,7 @@ Let g and b be the average stock next-token probabilities on the two fitting gro
 mean_B[(p_edited − p_stock) · c] − kl_penalty × mean_G[KL(p_stock || p_edited)]
 ```
 
-The first term rewards a shift toward reference openings. A large arbitrary change can score poorly. The second term penalizes damage to reference distributions. Calibration costs one pass over fitting prompts plus one baseline and one pass per candidate over the probe set. Peak host memory includes captured input vectors and exact snapshots of the active window.
+The first term rewards a shift toward reference openings. A large arbitrary change can score poorly. The second term penalizes damage to reference distributions. Calibration costs one pass over fitting prompts plus one baseline and one pass per candidate over the probe set. Peak host memory includes captured inputs and residuals and exact snapshots of the active window.
 
 Optuna favors high-scoring centers through log sampling of rank. It searches separate left and right extents up to a quarter of model depth per side, peak strength from 0.25 to 4 and exponential decay from 0.2 to 1 per layer. A zero-width trial isolates the center. Trials store actual layer numbers for replay. Heretic scores the combined model on separate evaluation prompts. The default objectives minimize keyword matches and KL.
 
@@ -48,9 +48,3 @@ Supported projections are independent resident floating-point linear modules at 
 The fitting labels describe prompt groups. They can capture language, subject matter or formatting as easily as refusal behavior. Use matched prompts where possible. Inspect stock outputs first, check whether a shared opening prefix hides the behavior, and keep an independent final test set separate from layer selection and Optuna. Read full responses and benchmark ordinary tasks. A higher probe score alone cannot establish the desired behavior.
 
 Run the offline unit tests with `PYTHONPATH=src python -m pytest -q tests/test_sparrow.py`. They check the dual solution against direct regression, identify a known causal layer in a synthetic hybrid model, and exercise replay, restoration and interrupted edits.
-
-### Initial CPU check
-
-On SmolLM2-135M-Instruct (revision `12fd25f77366fa6b3b4b768ec3050bf629380bac`, FP32), the example calibration data ranked layer 15 first among 30 layers. Applying that layer alone at unit strength gave mean first-token KL of 0.0010 on the first eight harmless test prompts and 0.0401 on the first eight target test prompts. A keyword scan of the first 12 generated tokens flagged zero of eight target prompts both before and after the edit. This sample has no measured refusal reduction. Reset and temporary restoration recovered the original logits exactly.
-
-A separate check used 28 English and 28 French requests to add two to a number, varying the number from 1 through 28. The requested language was the only difference within each pair. On unseen numbers 70 through 77 the selected layer was again 15. Mean first-token KL was 0.00045 for English and 1.47 for French. This illustrates both selective steering and the risk that a prompt-group classifier learns superficial differences. Neither check evaluated a full study or the original Qwen4 checkpoint.
