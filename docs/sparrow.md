@@ -69,3 +69,9 @@ The modifier exposes `discovery` with the initial and local scores, comparison w
 When a profile is provided, `profile_mix` interpolates geometrically between the fitted relative norm and the corresponding profile entry. Outside the profile, the nearest endpoint is used. Strength, decay and terminal gain apply after interpolation, followed by the usual norm cap. With mix, strength, decay and terminal gain all set to one, a nonzero fitted edit follows the specified relative norms up to the cap and rounding. Matching norms does not establish agreement in direction or behavior. Leave the profile empty to search from stock data alone.
 
 Use a new study when changing the search settings. Serialized parameters contain the actual layer and ridge choices. Replaying requires the same model, calibration data and settings.
+
+### Auditing discovery
+
+After initialization, `prompt_hashes` identifies the shuffled reference and target rows in that order. Each hash covers the UTF-8 encoding of Python's `json.dumps([system, user], ensure_ascii=False)`. The first `probe_per_group` rows in each group are held out. The `split_agreement` mapping records each residual contrast's cosine across the two fitting halves.
+
+Each entry in `probe_rows` describes one distinct intervention. Reference rows precede target rows in the gain and KL arrays. Recover the probe score by subtracting the KL penalty times the nonnegative mean reference KL from the mean target gain. The `amounts` mapping gives the actual per-layer coefficients after the norm cap. To reconstruct a trial's pre-rounding weight change, take the selected basis columns and corresponding rows of the cached regression matrix, scale rows after the first by the secondary multiplier, multiply the two factors, then apply the recorded amount. Direct measurements of rounded weight changes remain preferable for comparisons with BF16 checkpoints.

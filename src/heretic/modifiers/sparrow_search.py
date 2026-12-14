@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Multi-source Sparrow with cached fits and independently shaped windows."""
 
+import hashlib
+import json
 from dataclasses import asdict, dataclass
 from random import Random
 
@@ -82,6 +84,8 @@ class SparrowSearch(Sparrow):
             raise ValueError("Sparrow norm_profile must have an odd number of entries")
         n = cfg.probe_per_group
         groups, probes, seen = [], [], set()
+        self.prompt_hashes = []
+        self.probe_rows = []
         rng = Random(0)
         # Keep scoring batches unchanged outside calibration.
         old = model.settings.batch_size
@@ -99,9 +103,25 @@ class SparrowSearch(Sparrow):
                         f"Need at least {n + 2} distinct prompts per group"
                     )
                 rng.shuffle(prompts)
+                self.prompt_hashes.append(
+                    [
+                        hashlib.sha256(
+                            json.dumps([p.system, p.user], ensure_ascii=False).encode()
+                        ).hexdigest()
+                        for p in prompts
+                    ]
+                )
                 probes.extend(prompts[:n])
                 groups.append(capture(model, self.modules, prompts[n:]))
             (good, rg, pg), (bad, rb, pb) = groups
+            self.split_agreement = {}
+            for i, g in rg.items():
+                b = rb[i]
+                a = g[::2].mean(0) - b[::2].mean(0)
+                c = g[1::2].mean(0) - b[1::2].mean(0)
+                self.split_agreement[i] = float(
+                    torch.nn.functional.cosine_similarity(a, c, dim=0)
+                )
             self.bases = {}
             targets = []
             # The most reproducible split-half contrast is the initial direction.
@@ -193,6 +213,19 @@ class SparrowSearch(Sparrow):
                     .mean()
                 )
                 sensitivity[center] = max(sensitivity.get(center, 0.0), float(movement))
+                self.probe_rows.append(
+                    {
+                        "source": source,
+                        "center": center,
+                        "left": left,
+                        "right": right,
+                        "score": score,
+                        "target_l1": float(movement),
+                        "gain": ((edited.exp() - base.exp()) @ contrast).tolist(),
+                        "kl": (base.exp() * (base - edited)).sum(-1).tolist(),
+                        "amounts": self.amounts.copy(),
+                    }
+                )
                 cache[key] = score
                 return score
             finally:
@@ -289,6 +322,7 @@ class SparrowSearch(Sparrow):
             raise ValueError("Incompatible Sparrow search parameters")
         self.basis = self.bases[p.source][:, : p.rank]
         self.factors.clear()
+        self.amounts = {}
         try:
             for i in range(p.center - p.left, p.center + p.right + 1):
                 if i not in self.modules:
@@ -305,6 +339,9 @@ class SparrowSearch(Sparrow):
                         target = profile[max(0, min(k, len(profile) - 1))]
                         # Interpolate in log norm before the inherited safety cap.
                         amount *= (target / ratio) ** p.profile_mix
+                    self.amounts[i] = min(
+                        amount, self.settings.max_relative_norm / ratio
+                    )
                     self._apply(i, amount)
         except BaseException:
             self.reset_model(ctx)

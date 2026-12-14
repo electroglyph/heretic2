@@ -286,3 +286,14 @@ def test_discover_independent_source_and_writer(depth, source, center):
     assert mod.order[0] == center
     assert mod.window == (1, 1)
     assert not mod.snapshots
+    # Reconstruct the selection objective using the exported per-prompt terms.
+    n = mod.settings.probe_per_group
+    assert len(mod.prompt_hashes) == 2
+    assert set(mod.split_agreement) == set(mod.modules)
+    for row in mod.probe_rows:
+        gain = sum(row["gain"][n:]) / n
+        drift = max(0, sum(row["kl"][:n]) / n)
+        assert row["score"] == pytest.approx(
+            gain - mod.settings.kl_penalty * drift, abs=1e-6
+        )
+        assert row["center"] in row["amounts"]
