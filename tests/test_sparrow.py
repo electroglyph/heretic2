@@ -359,3 +359,73 @@ def test_wide_window_endpoint_decay():
     assert weights[3] / weights[36] == pytest.approx(p.decay)
     assert weights[39] == pytest.approx(weights[3])
     assert sum(w * w for w in weights.values()) == pytest.approx(1.0)
+
+
+class ParallelHybrid(Hybrid):
+    """Opposing residuals cancel if streams are averaged."""
+
+    def __init__(self):
+        super().__init__()
+        for layer in self.layers:
+            layer.attn_hyper_connection = torch.nn.Identity()
+
+    def get_logits(self, prompts):
+        x = torch.eye(2)[[int("harmful" in p.user) for p in prompts], :][:, None]
+        for i, m in enumerate(self.projections):
+            h = x.new_tensor([1.5, 0.5, 1.0, 1.0]).expand(len(x), 1, 4)
+            self.layers[i].attn_hyper_connection((x, x, h))
+            out = m(x)
+            if i == 2:
+                logits = out[:, -1] * 3
+            self.layers[i](torch.cat((x, -x, x, -x), -1))
+        return logits
+
+
+def test_stream_screen_and_forward_verification():
+    ctx = ParallelHybrid()
+    mod = window_search()
+    mod.init(ctx)
+    assert mod.window_tensors["targets"].shape == (5, 2, 4, 1)
+    assert mod.window_tensors["injection"].shape == (5, 4, 4)
+    assert len(mod.probe_rows) == 6
+    assert len(mod.nominees) == 3
+    assert mod.discovery["method"] == "verified_windows"
+    assert mod.discovery["nominees"] == mod.nominees
+    assert mod.nominees[0]["probe_score"] > 0
+    assert mod.nominees[0]["probe_score"] == max(r["score"] for r in mod.probe_rows)
+    assert all(len(r["reference_kl"]) == 2 for r in mod.probe_rows)
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+    assert all(not layer.attn_hyper_connection._forward_hooks for layer in ctx.layers)
+    # Recompute the nominated window's gain from actual injection weights.
+    t = mod.window_tensors
+    p = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    amplitudes = mod.window_amounts(p)
+    pred = sum(
+        amount
+        * t["responses"][i, p.source, 0, :, None, :]
+        * t["injection"][i, :, :, None]
+        for i, amount in amplitudes.items()
+    )
+    goal = t["targets"][p.source]
+    error = pred[:2].square().sum() + (pred[2:] - goal).square().sum()
+    assert mod.nominees[0]["predicted_gain"] == pytest.approx(
+        float(1 - error / goal.square().sum()), abs=1e-6
+    )
+
+
+def test_failed_window_forward_restores_weights_and_batch_size(monkeypatch):
+    ctx = ParallelHybrid()
+    forward = ctx.get_logits
+
+    def fail_when_edited(prompts):
+        if any(not torch.equal(m.weight, torch.eye(2)) for m in ctx.projections):
+            raise RuntimeError("interrupted verification")
+        return forward(prompts)
+
+    monkeypatch.setattr(ctx, "get_logits", fail_when_edited)
+    mod = window_search()
+    mod.settings.calibration_batch_size = 1
+    with pytest.raises(RuntimeError, match="interrupted verification"):
+        mod.init(ctx)
+    assert ctx.settings.batch_size == 3
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)

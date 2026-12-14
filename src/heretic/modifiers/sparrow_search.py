@@ -13,13 +13,30 @@ from heretic.config import QuantizationMethod
 from heretic.modifiers.sparrow import Settings as SparrowSettings
 from heretic.modifiers.sparrow import (
     Sparrow,
-    capture,
     fit_coefficients,
     opening_score,
     shared_targets,
     writers,
 )
+from heretic.modifiers.sparrow import capture as capture_base
 from heretic.utils import print
+
+
+def capture(model, modules, prompts):
+    layers = model.get_layers()
+    streams = all(
+        getattr(layers[i], "attn_hyper_connection", None) is not None for i in modules
+    )
+    return capture_base(model, modules, prompts, streams=streams)
+
+
+def stream_basis_inputs(good, bad):
+    """Seed each shared output basis from its strongest stream contrast."""
+    g, b = {}, {}
+    for i, x in good.items():
+        index = (x.mean(0) - bad[i].mean(0)).norm(dim=-1).argmax()
+        g[i], b[i] = x[:, index], bad[i][:, index]
+    return g, b
 
 
 class Settings(SparrowSettings):
@@ -115,6 +132,13 @@ class SparrowSearch(Sparrow):
                 probes.extend(prompts[:n])
                 groups.append(capture(model, self.modules, prompts[n:]))
             (good, rg, pg), (bad, rb, pb) = groups
+            streams = cfg.screen_windows and hasattr(rg, "injection")
+            if streams:
+                stream_good, stream_bad = rg, rb
+                rg, rb = stream_basis_inputs(rg, rb)
+            elif hasattr(rg, "injection"):
+                rg = {i: x.mean(1) for i, x in rg.items()}
+                rb = {i: x.mean(1) for i, x in rb.items()}
             self.split_agreement = {}
             for i, g in rg.items():
                 b = rb[i]
@@ -138,6 +162,9 @@ class SparrowSearch(Sparrow):
                 i, basis, target = shared_targets(rg, rb, cfg.rank, source)
                 if i not in self.bases:
                     self.bases[i] = basis
+                    if streams:
+                        # Keep every stream in the fit, including opposing changes.
+                        target = (stream_good[i].mean(0) - stream_bad[i]) @ basis
                     targets.append(target)
             self.radius = min(
                 cfg.max_radius or len(model.get_layers()),
@@ -145,6 +172,11 @@ class SparrowSearch(Sparrow):
             )
             if cfg.screen_windows:
                 validation, residuals, _ = capture(model, self.modules, probes)
+                if streams:
+                    rg = stream_good
+                    fit_injection = stream_bad.injection
+                    del stream_good, stream_bad
+                    self.injection = residuals.injection
                 goals = {
                     i: (rg[i].mean(0) - residuals[i][n:]) @ u
                     for i, u in self.bases.items()
@@ -154,14 +186,23 @@ class SparrowSearch(Sparrow):
             self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.max_rank = min(u.shape[1] for u in self.bases.values())
             widths = [u.shape[1] for u in self.bases.values()]
-            joined = torch.cat(targets, dim=1)
+            joined = torch.cat(targets, dim=-1)
             self.bank, self.norms = {}, {}
             for i, m in self.modules.items():
                 g, b = good.pop(i), bad.pop(i)
                 x = torch.cat([g, b])
                 self.norms[i] = max(float(m.weight.float().norm()), 1e-12)
+                requested = joined
+                if streams:
+                    # Least-squares inverse of this prompt's injection vector.
+                    h = fit_injection[i]
+                    projected = (h.unsqueeze(1) @ joined).squeeze(1)
+                    projected /= h.square().sum(1, keepdim=True).clamp_min(1e-8)
+                    requested = torch.cat(
+                        (projected.new_zeros(len(g), projected.size(1)), projected)
+                    )
                 for ridge in self.ridges:
-                    fit = fit_coefficients(x, joined, len(g), ridge)
+                    fit = fit_coefficients(x, requested, len(g), ridge)
                     if not torch.isfinite(fit).all():
                         raise ValueError(f"Nonfinite coefficients at layer {i}")
                     for source, block in zip(
@@ -169,7 +210,17 @@ class SparrowSearch(Sparrow):
                     ):
                         self.bank[source, ridge, i] = block
             if cfg.screen_windows:
-                self._screen_windows(validation, goals)
+                contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
+                if not torch.isfinite(contrast).all():
+                    raise ValueError("Nonfinite Sparrow opening contrast")
+                verify = bool(contrast.abs().max() > 0)
+                self._screen_windows(validation, goals, shortlist=2 if verify else 1)
+                if streams:
+                    self.window_tensors["target_injection"] = torch.stack(
+                        [fit_injection[i] for i in sorted(self.modules)]
+                    )
+                if verify:
+                    self._verify_windows(ctx, probes, contrast)
                 return
             contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
             if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
@@ -181,7 +232,7 @@ class SparrowSearch(Sparrow):
         finally:
             model.settings.batch_size = old
 
-    def _screen_windows(self, inputs, goals):
+    def _screen_windows(self, inputs, goals, shortlist=1):
         """Predict joint residual displacements on prompts excluded from fitting.
 
         The frozen-input sum is a proposal model. Generated replies and measured
@@ -193,10 +244,10 @@ class SparrowSearch(Sparrow):
         rank = self.max_rank
         n = cfg.probe_per_group
         shape = (len(sources), len(self.ridges), rank)
-        targets = torch.stack([goals[s][:, :rank] for s in sources]).double()
+        targets = torch.stack([goals[s][..., :rank] for s in sources]).double()
         # Equal loss for leakage on references and error on target prompts.
         # Compare all ranks to the same full target energy for a given source.
-        baseline = targets.square().sum((1, 2)).clamp_min(1e-12)
+        baseline = targets.square().flatten(1).sum(1).clamp_min(1e-12)
         responses, ratios = [], []
         for i in layers:
             bank = torch.stack(
@@ -213,7 +264,11 @@ class SparrowSearch(Sparrow):
         ratios = torch.stack(ratios).double()
         if not all(torch.isfinite(v).all() for v in (responses, ratios, targets)):
             raise ValueError("Nonfinite Sparrow window predictions")
-        prefix = torch.cat((torch.zeros_like(responses[:1]), responses.cumsum(0)))
+        writes = responses
+        if targets.ndim == 4:
+            injection = torch.stack([self.injection[i] for i in layers])
+            writes = responses.unsqueeze(-2) * injection[:, None, None, :, :, None]
+        prefix = torch.cat((torch.zeros_like(writes[:1]), writes.cumsum(0)))
         intervals, scores, strengths = [], [], []
         for width in range(1, len(layers) + 1):
             # Every contiguous interval of eligible writers, even if neither
@@ -229,8 +284,13 @@ class SparrowSearch(Sparrow):
             idx = [p[0] for p in pairs]
             intervals.extend(p[1:] for p in pairs)
             pred = (prefix[width:] - prefix[:-width])[idx]
-            dot = (pred[..., n:, :] * targets[None, :, None]).sum(-2).cumsum(-1)
-            energy = pred.square().sum(-2).cumsum(-1)
+            dot = (
+                (pred[:, :, :, n:] * targets[None, :, None])
+                .flatten(3, -2)
+                .sum(-2)
+                .cumsum(-1)
+            )
+            energy = pred.square().flatten(3, -2).sum(-2).cumsum(-1)
             peak = ratios.unfold(0, width, 1).amax(-1)[idx]
             # Solve for a common per-writer coefficient, bounded by the
             # searchable strength range and the strictest writer norm cap.
@@ -262,20 +322,22 @@ class SparrowSearch(Sparrow):
             "responses": responses.float(),
             "relative_norms": ratios.float(),
         }
+        if targets.ndim == 4:
+            self.window_tensors["injection"] = injection
         # Keep independent nominees at each width scale. Each must face the
         # same generation scorer as every other trial.
         best, config = scores.flatten(1).max(1)
         proposals = []
-        buckets = set()
+        buckets = {}
         for j in best.argsort(descending=True, stable=True).tolist():
             if not torch.isfinite(best[j]):
                 continue
             lo, center, hi = intervals[j]
             width = layers.index(hi) - layers.index(lo) + 1
             bucket = width.bit_length()
-            if bucket in buckets:
+            if buckets.get(bucket, 0) >= shortlist:
                 continue
-            buckets.add(bucket)
+            buckets[bucket] = buckets.get(bucket, 0) + 1
             sr, k = divmod(int(config[j]), rank)
             si, ri = divmod(sr, len(self.ridges))
             p = Parameters(
@@ -291,7 +353,11 @@ class SparrowSearch(Sparrow):
                 1.0,
             )
             proposals.append(
-                {"parameters": p.to_dict(), "predicted_gain": float(best[j])}
+                {
+                    "parameters": p.to_dict(),
+                    "predicted_gain": float(best[j]),
+                    "bucket": bucket,
+                }
             )
         self.nominees = proposals
         seed = Parameters.from_dict(proposals[0]["parameters"])
@@ -313,8 +379,63 @@ class SparrowSearch(Sparrow):
             **seed.to_dict(),
         }
         print(
-            f"* Sparrow screened {len(intervals)} windows. Testing {len(proposals)} width ranges on generated replies."
+            f"* Sparrow screened {len(intervals)} windows. Shortlisted {len(proposals)} windows across {len(buckets)} width ranges."
         )
+
+    def _verify_windows(self, ctx, probes, contrast):
+        """Rank the width nominees by actual joint forwards on held-out probes."""
+        model = ctx.get_model()
+        size = model.settings.batch_size
+        n = self.settings.probe_per_group
+
+        def forward():
+            values = torch.cat(
+                [
+                    model.get_logits(probes[j : j + size]).float().cpu()
+                    for j in range(0, len(probes), size)
+                ]
+            ).log_softmax(-1)
+            if not torch.isfinite(values).all():
+                raise ValueError("Nonfinite Sparrow window logits")
+            return values
+
+        base = forward()
+        for candidate in self.nominees:
+            params = candidate["parameters"]
+            try:
+                self.modify_model(ctx, Parameters.from_dict(params))
+                edited = forward()
+            finally:
+                self.reset_model(ctx)
+            kl = (base[:n].exp() * (base[:n] - edited[:n])).sum(-1).clamp_min(0)
+            gain = (edited[n:].exp() - base[n:].exp()) @ contrast
+            # Retain the full mean and expose concentrated drift separately.
+            score = opening_score(base, edited, contrast, n, self.settings.kl_penalty)
+            candidate["probe_score"] = score
+            self.probe_rows.append(
+                {
+                    "parameters": params,
+                    "score": score,
+                    "gain": gain.tolist(),
+                    "reference_kl": kl.tolist(),
+                    "mean_kl": float(kl.mean()),
+                    "median_kl": float(kl.quantile(0.5)),
+                    "max_kl": float(kl.max()),
+                    "amounts": self.amounts.copy(),
+                }
+            )
+        self.nominees.sort(key=lambda x: x["probe_score"], reverse=True)
+        winners = {}
+        for candidate in self.nominees:
+            winners.setdefault(candidate["bucket"], candidate)
+        self.nominees[:] = winners.values()
+        seed = Parameters.from_dict(self.nominees[0]["parameters"])
+        self.window = seed.left, seed.right
+        self.order = [seed.center] + [i for i in self.order if i != seed.center]
+        self.source_order = [seed.source] + [
+            s for s in self.source_order if s != seed.source
+        ]
+        self.discovery.update(seed.to_dict(), method="verified_windows")
 
     def _discover(self, ctx, probes, base, contrast):
         """Screen isolated writers, compare sources on a common writer, then test windows."""

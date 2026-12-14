@@ -141,11 +141,20 @@ def writers(model):
     return found
 
 
-def capture(model, modules, prompts):
+class StreamResiduals(dict):
+    """Post-block streams and corresponding attention injection weights."""
+
+    def __init__(self, residuals, injection):
+        super().__init__(residuals)
+        self.injection = injection
+
+
+def capture(model, modules, prompts, *, streams=False):
     """Use Heretic's normal chat template, prefix and left-padded generation."""
     rows = {i: [] for i in modules}
     layers = model.get_layers()
     residuals = {i: [] for i in modules}
+    injection = {i: [] for i in modules}
     totals = []
     batch_size = model.settings.batch_size
     for start in range(0, len(prompts), batch_size):
@@ -174,7 +183,7 @@ def capture(model, modules, prompts):
 
                 def residual_hook(layer, args, output, i=i, width=module.out_features):
                     h = output[0] if isinstance(output, tuple) else output
-                    # Average explicit or flattened parallel residual streams.
+                    # Accept explicit or flattened parallel residual streams.
                     if (
                         h.ndim not in (3, 4)
                         or len(h) != len(batch)
@@ -184,9 +193,24 @@ def capture(model, modules, prompts):
                             f"Unsupported residual at layer {i}: {h.shape}"
                         )
                     last = h[:, -1].detach().reshape(len(batch), -1, width)
-                    residuals[i].append(last.float().mean(1).cpu())
+                    value = last if streams else last.float().mean(1)
+                    residuals[i].append(value.to("cpu", dtype=torch.float32, copy=True))
 
                 handles.append(layers[i].register_forward_hook(residual_hook))
+                if streams:
+                    hc = layers[i].attn_hyper_connection
+
+                    def inject(module, args, output, i=i):
+                        weights = (
+                            output[2]
+                            .detach()
+                            .reshape(len(batch), -1, output[2].shape[-1])
+                        )
+                        injection[i].append(
+                            weights[:, -1].to("cpu", dtype=torch.float32, copy=True)
+                        )
+
+                    handles.append(hc.register_forward_hook(inject))
             logits = model.get_logits(batch)
             totals.append(logits.float().softmax(-1).sum(0).cpu())
         finally:
@@ -194,9 +218,22 @@ def capture(model, modules, prompts):
                 handle.remove()
         if any(len(x) != len(totals) for x in (*rows.values(), *residuals.values())):
             raise ValueError("Expected one prefill per attention projection per batch")
+    states = {i: torch.cat(x) for i, x in residuals.items()}
+    if streams:
+        weights = {
+            i: torch.cat(x) for i, x in injection.items() if len(x) == len(totals)
+        }
+        for i, state in states.items():
+            if (
+                i not in weights
+                or weights[i].shape != state.shape[:2]
+                or not torch.isfinite(weights[i]).all()
+            ):
+                raise ValueError(f"Invalid Sparrow stream injection at layer {i}")
+        states = StreamResiduals(states, weights)
     return (
         {i: torch.cat(x) for i, x in rows.items()},
-        {i: torch.cat(x) for i, x in residuals.items()},
+        states,
         torch.stack(totals).sum(0) / len(prompts),
     )
 
