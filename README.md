@@ -177,7 +177,11 @@ Heretic combines a pluggable modifier (interface in
 powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
 when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
 
-Heretic ships with two modifiers:
+Available modifiers include the following.
+
+* **[Sparrow](docs/sparrow.md)** learns a rank-one edit for each attention
+  output and tests it on held-out prompts to locate influential layers.
+  See [config.sparrow.toml](config.sparrow.toml) for an experimental configuration.
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA

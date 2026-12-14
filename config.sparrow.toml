@@ -1,0 +1,21 @@
+# HERETIC_CONFIG_FILE=config.sparrow.toml heretic --model MODEL
+quantization = "none"
+study_checkpoint_dir = "checkpoints-sparrow"
+modifiers = [{ plugin = "heretic.modifiers.sparrow.Sparrow" }]
+
+# Default scorers measure keyword rate and KL on separate test splits.
+[modifier.Sparrow]
+probe_per_group = 8
+ridge = 0.05
+kl_penalty = 0.5
+max_relative_norm = 0.4
+
+[modifier.Sparrow.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:128]"
+column = "text"
+
+[modifier.Sparrow.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:128]"
+column = "text"
