@@ -24,7 +24,7 @@ class Settings(SparrowSettings):
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
     extra_ridges: list[PositiveFloat] = Field(default_factory=list)
     calibration_batch_size: PositiveInt = 4
-    max_radius: PositiveInt = 10
+    max_radius: PositiveInt | None = None
     # Relative Frobenius norms in offset order, centered on the middle entry.
     norm_profile: list[PositiveFloat] = Field(default_factory=list)
 
@@ -104,7 +104,16 @@ class SparrowSearch(Sparrow):
             (good, rg, pg), (bad, rb, pb) = groups
             self.bases = {}
             targets = []
-            for source in [cfg.source_layer, *cfg.extra_sources]:
+            # The most reproducible split-half contrast is the initial direction.
+            # Keep every other nondegenerate source available for interventions.
+            sources = [cfg.source_layer, *cfg.extra_sources]
+            if cfg.source_layer is None and not cfg.extra_sources:
+                sources.extend(
+                    i for i in rg if (rg[i].mean(0) - rb[i].mean(0)).norm() > 1e-10
+                )
+            for source in sources:
+                if source in self.bases:
+                    continue
                 i, basis, target = shared_targets(rg, rb, cfg.rank, source)
                 if i not in self.bases:
                     self.bases[i] = basis
@@ -131,47 +140,133 @@ class SparrowSearch(Sparrow):
             if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
                 raise ValueError("No usable Sparrow opening contrast")
             base = ctx.get_logits(probes).float().log_softmax(-1).cpu()
-            for i in self.modules:
-                try:
-                    self.modify_model(
-                        ctx,
-                        Parameters(
-                            next(iter(self.bases)),
-                            cfg.ridge,
-                            self.max_rank,
-                            i,
-                            0,
-                            0,
-                            1.0,
-                            1.0,
-                            1.0,
-                            1.0,
-                        ),
-                    )
-                    edited = ctx.get_logits(probes).float().log_softmax(-1).cpu()
-                    if (
-                        not torch.isfinite(edited).all()
-                        or not torch.isfinite(base).all()
-                    ):
-                        raise ValueError(f"Nonfinite probe logits at layer {i}")
-                    self.scores[i] = opening_score(
-                        base, edited, contrast, n, cfg.kl_penalty
-                    )
-                finally:
-                    self.reset_model(ctx)
+            if not torch.isfinite(base).all():
+                raise ValueError("Nonfinite stock probe logits")
+            self.radius = min(
+                cfg.max_radius or len(model.get_layers()),
+                max(self.modules) - min(self.modules),
+            )
+            self._discover(ctx, probes, base, contrast)
         finally:
             model.settings.batch_size = old
-        self.order = sorted(self.scores, key=self.scores.get, reverse=True)
+
+    def _discover(self, ctx, probes, base, contrast):
+        """Screen isolated writers, compare sources on a common writer, then test windows."""
+        cfg = self.settings
+        cache = {}
+        sensitivity = {}
+
+        def probe(source, center, left=0, right=0):
+            key = (source, center, left, right)
+            if key in cache:
+                return cache[key]
+            try:
+                self.modify_model(
+                    ctx,
+                    Parameters(
+                        source,
+                        cfg.ridge,
+                        self.max_rank,
+                        center,
+                        left,
+                        right,
+                        1.0,
+                        1.0,
+                        1.0,
+                        1.0,
+                    ),
+                )
+                edited = ctx.get_logits(probes).float().log_softmax(-1).cpu()
+                if not torch.isfinite(edited).all():
+                    raise ValueError(f"Nonfinite Sparrow probe {key}")
+                score = opening_score(
+                    base, edited, contrast, cfg.probe_per_group, cfg.kl_penalty
+                )
+                # A direction can have the wrong sign at a sensitive site.
+                movement = (
+                    (
+                        edited[cfg.probe_per_group :].exp()
+                        - base[cfg.probe_per_group :].exp()
+                    )
+                    .abs()
+                    .sum(-1)
+                    .mean()
+                )
+                sensitivity[center] = max(sensitivity.get(center, 0.0), float(movement))
+                cache[key] = score
+                return score
+            finally:
+                self.reset_model(ctx)
+
+        initial = next(iter(self.bases))
         print(
-            f"* Sparrow sources {list(self.bases)}, ranks 1–{self.max_rank}, ridges {self.ridges}, probe order {self.order}"
+            f"* Sparrow screening {len(self.modules)} writers with residual source {initial}"
         )
+        first = {i: probe(initial, i) for i in self.modules}
+        # A second pass with each writer's local direction avoids relying solely
+        # on a single global contrast when choosing where to compare sources.
+        local = {i: probe(i, i) for i in self.modules if i in self.bases}
+        gains = {i: max(first[i], local.get(i, first[i])) for i in first}
+        anchor = (
+            max(gains, key=gains.get)
+            if max(gains.values()) > 0
+            else max(sensitivity, key=sensitivity.get)
+        )
+        print(
+            f"* Sparrow comparing {len(self.bases)} residual sources at writer {anchor}"
+        )
+        self.source_scores = {s: probe(s, anchor) for s in self.bases}
+        self.source_order = sorted(self.bases, key=self.source_scores.get, reverse=True)
+        source = self.source_order[0]
+        self.scores = {i: probe(source, i) for i in self.modules}
+        self.order = sorted(self.scores, key=self.scores.get, reverse=True)
+        center = self.order[0]
+
+        # Grow each side separately, including weak intervening writers. Verify
+        # their combination directly because effects need not add across layers.
+        windows = {(0, 0): self.scores[center]}
+        for i in self.modules:
+            if i == center or abs(center - i) > self.radius:
+                continue
+            left, right = max(center - i, 0), max(i - center, 0)
+            windows[left, right] = probe(source, center, left, right)
+
+        def best(items):
+            return max(items, key=lambda w: (windows[w], -sum(w)))
+
+        left, _ = best(w for w in windows if w[1] == 0)
+        _, right = best(w for w in windows if w[0] == 0)
+        windows[left, right] = probe(source, center, left, right)
+        self.window = best(windows)
+        self.discovery = {
+            "initial_source": initial,
+            "initial_scores": first,
+            "local_scores": local,
+            "anchor": anchor,
+            "source_scores": self.source_scores,
+            "writer_scores": self.scores,
+            "source": source,
+            "center": center,
+            "left": self.window[0],
+            "right": self.window[1],
+            "windows": [
+                {"left": l, "right": r, "score": v} for (l, r), v in windows.items()
+            ],
+        }
+        print(
+            f"* Sparrow source {source}, center {center}, window {center - self.window[0]}–{center + self.window[1]}, probe score {windows[self.window]:.5g}"
+        )
+        if windows[self.window] <= 0:
+            print(
+                "[yellow]No positive intervention on the held-out probes. Layer selection is uncertain.[/]"
+            )
 
     def suggest_parameters(self, ctx, trial):
         # Fixed distributions keep all parameters in multivariate TPE's intersection.
         center = trial.suggest_categorical("center", sorted(self.modules))
-        radius = min(self.settings.max_radius, max(self.modules) - min(self.modules))
+        radius = self.radius
         return Parameters(
-            trial.suggest_categorical("source", list(self.bases)),
+            trial.suggest_categorical("source", sorted(self.bases)),
             trial.suggest_categorical("ridge", self.ridges),
             trial.suggest_int("rank", 1, self.max_rank),
             center,

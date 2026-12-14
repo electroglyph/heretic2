@@ -245,3 +245,44 @@ def test_search_cached_replay_and_relative_profile():
     )
     mod.reset_model(ctx)
     assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+@pytest.mark.parametrize(("depth", "source", "center"), [(7, 5, 2), (11, 1, 8)])
+def test_discover_independent_source_and_writer(depth, source, center):
+    from heretic.modifiers.sparrow_search import Settings as SearchSettings
+    from heretic.modifiers.sparrow_search import SparrowSearch
+
+    class Relocated(Hybrid):
+        def __init__(self):
+            super().__init__()
+            self.layers = []
+            for _ in range(depth):
+                layer = torch.nn.Identity()
+                writer = torch.nn.Linear(2, 2, bias=False)
+                writer.weight.data.copy_(torch.eye(2))
+                layer.self_attn = SimpleNamespace(o_proj=writer)
+                self.layers.append(layer)
+
+        def get_logits(self, prompts):
+            x = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
+            logits = x.clone()
+            for i, layer in enumerate(self.layers):
+                y = layer.self_attn.o_proj(x)
+                # Distractors point the wrong way. The source is independent
+                # of the three writers that influence the response.
+                layer((x if i == source else -x)[:, None])
+                if abs(i - center) <= 1:
+                    logits = logits + (y - x) * (1.0 if i == center else 0.35)
+            return 2 * logits
+
+    ctx = Relocated()
+    mod = SparrowSearch(
+        SimpleNamespace(quantization=QuantizationMethod.NONE),
+        SearchSettings(probe_per_group=2),
+    )
+    mod.init(ctx)
+    assert set(mod.bases) == set(range(depth))
+    assert mod.source_order[0] == source
+    assert mod.order[0] == center
+    assert mod.window == (1, 1)
+    assert not mod.snapshots
