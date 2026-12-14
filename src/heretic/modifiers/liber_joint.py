@@ -30,7 +30,7 @@ def qwen4_positions(tokenizer, batch):
 
 
 class JointResiduals:
-    """Cache all layer exits once. Each trial measures only its last edited layer."""
+    """Cache all layer exits once. Profile the proposal once and verify candidates at the exit."""
 
     def __init__(self, model, prompts, system, batch_size):
         if not prompts:
@@ -49,26 +49,40 @@ class JointResiduals:
         device = self.raw.get_input_embeddings().weight.device
         values = {i: [] for i in indices}
 
+        indices_by_device = {}
+
         def capture(i):
             def hook(module, args, output):
                 # Use the true decoder exit before any next-layer input injection.
                 x = output[0] if isinstance(output, tuple) else output
-                values[i].append(x[rows.to(x.device), positions.to(x.device)].detach().cpu())
+                if x.device not in indices_by_device:
+                    indices_by_device[x.device] = rows.to(x.device), positions.to(x.device)
+                # Advanced indexing owns only the selected rows. Delay host
+                # transfers so profiling does not synchronize every layer.
+                values[i].append(x[indices_by_device[x.device]].detach())
             return hook
 
         with ExitStack() as stack:
             for i in indices:
                 stack.callback(self.layers[i].register_forward_hook(capture(i)).remove)
             for batch, (rows, positions) in self.batches:
+                indices_by_device.clear()
                 self.raw(input_ids=batch["input_ids"].to(device),
                          attention_mask=batch["attention_mask"].to(device),
                          use_cache=False, logits_to_keep=1)
+                for parts in values.values():
+                    parts[-1] = parts[-1].cpu()
         return {i: torch.cat(parts).float() for i, parts in values.items()}
 
     def drift(self, end):
-        i = end - 1
-        ref = self.base[i]
-        now = self._capture([i])[i]
+        return self.profile(end - 1, end)[0]
+
+    def profile(self, start, end):
+        exits = self._capture(range(start, end))
+        return [self._relative(now, self.base[i]) for i, now in exits.items()]
+
+    @staticmethod
+    def _relative(now, ref):
         # Keep all residual streams. Averaging streams can hide opposing changes.
         relative = (now - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-12)
         value = relative.mean().item()
@@ -80,7 +94,8 @@ class JointResiduals:
 class JointSlice:
     """Every candidate starts from the same proposal, including after rounding."""
 
-    def __init__(self, weight, original, columns, proposal, info):
+    def __init__(self, weight, original, columns, proposal, info, *, layer=None):
+        self.layer = layer
         self.weight = weight
         self.columns = columns
         self.base = original.index_select(1, columns).float()
@@ -119,33 +134,78 @@ class JointSlice:
         )
 
 
-def preserve_window(slices, params, reference, target):
-    """Select a common scale by measured drift. The target is soft for nonlinear MoE."""
+def _selective_scales(slices, start, profile, onset):
+    # Growth is a proposal heuristic. Later layers can cancel earlier edits.
+    growth = {}
+    for item in slices:
+        i = item.layer - start
+        previous = profile[i - 1] if i else 0.
+        growth[str(item.layer)] = max(0., profile[i] - previous)
+    peak = max(growth.values())
+    if peak == 0:
+        return 1.
+    reduction = 1 - onset / profile[-1]
+    return {key: 1 - reduction * (value / peak) for key, value in growth.items()}
+
+
+def _layer_scale(scale, item):
+    # Window controls can move either endpoint. New layers start at full strength.
+    return scale.get(str(item.layer), 1.) if isinstance(scale, dict) else scale
+
+
+def preserve_window(slices, params, reference, target, selective_target=None):
+    """Verify rounded proposals against the same unedited window exit."""
     scale = params.joint_scale
     measurements = []
+    current = 1.
+    diagnostics = {"target": target, "measurements": measurements}
+
+    def apply(candidate):
+        for item in slices:
+            item.apply(_layer_scale(candidate, item))
+
     if scale is None:
         if reference is None or not slices:
             raise ValueError("Joint preservation needs calibration and dense slice edits")
-        best = reference.drift(params.end_layer_index)
-        scale = current = 1.
+        start, end = params.start_layer_index, params.end_layer_index
+        scale = 1.
+        if selective_target is None:
+            best = reference.drift(end)
+        else:
+            onset = min(selective_target, target)
+            profile = reference.profile(start, end)
+            diagnostics.update(layer_drift=profile, selective_target=onset)
+            best = profile[-1]
         measurements.append([scale, best])
-        for _ in range(2):
-            if best <= target:
-                break
-            current *= min(.9, target / best)
-            for item in slices:
-                item.apply(current)
-            drift = reference.drift(params.end_layer_index)
+        if selective_target is not None and best > onset:
+            current = _selective_scales(slices, start, profile, onset)
+            if current != 1.:
+                apply(current)
+                drift = reference.drift(end)
+                measurements.append([current, drift])
+                if drift < best:
+                    best, scale = drift, current
+
+        # Retain the common-scale safeguard for large remaining drift. Always
+        # scale from the original proposal, never compound a selective update.
+        uniform = 1.
+        uniform_drift = measurements[0][1]
+        while best > target and len(measurements) < 3:
+            uniform *= min(.9, target / uniform_drift)
+            current = uniform
+            apply(current)
+            drift = reference.drift(end)
             measurements.append([current, drift])
+            uniform_drift = min(uniform_drift, drift)
             if drift < best:
                 best, scale = drift, current
         params.joint_scale = scale
     else:
-        if not 0 <= scale <= 1:
+        values = scale.values() if isinstance(scale, dict) else [scale]
+        if not all(0 <= value <= 1 for value in values):
             raise ValueError("Joint scale must be in [0, 1]")
-        current = 1.
+    if current != scale:
+        apply(scale)
     for item in slices:
-        if current != scale:
-            item.apply(scale)
-        item.report(scale)
-    return {"scale": scale, "target": target, "measurements": measurements}
+        item.report(_layer_scale(scale, item))
+    return {**diagnostics, "scale": scale}

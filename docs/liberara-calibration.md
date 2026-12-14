@@ -36,14 +36,31 @@ the effect of the extra positions.
 Set `joint_prompts` to a separate benign calibration split to enable this
 experiment. The Qwen4 notebook uses eight prompts from `train[1000:1008]`.
 It caches unedited decoder outputs at the user midpoint, final user token and
-answer start. Each trial measures the combined edits at the last edited layer
-using all four residual streams together. Drift is the mean of per-position
+answer start. Each trial profiles every exit in the edited window in one forward pass
+per batch, keeping all four residual streams. Drift is the mean of per-position
 L2 changes divided by the matching unedited activation norms.
 
-Above the soft target (default 0.35), try up to two smaller common scales
-for dense edits. Preserve the selected row norms before rounding. Keep the
-lowest measured drift, including the full update as a candidate. The trial
-stores `joint_scale` for replay. Older records default to full scale.
+When exit drift exceeds the smaller of `selective_target` (default 0.18)
+and `joint_target` (default 0.35), try a selective edit. Measure positive
+increases in drift between adjacent exits, starting from zero at window
+entry. The dense layer with the largest increase gets a scale of onset
+divided by exit drift. Other dense layers interpolate linearly toward 1
+in proportion to how much smaller their increase was. Layers with flat or
+falling drift keep the full proposal. Both dense writers share a layer scale.
+Growth is a heuristic because later layers can compensate for earlier edits.
+
+Recheck the rounded result on the same prompts. If the best exit drift
+still exceeds `joint_target`, try a common scale. Allow at most two extra
+passes per batch. Keep the lowest measured exit drift, favoring the original
+proposal on ties. Set `selective_target=None` in Python for the previous
+uniform-only calibration. Both thresholds measure residual drift independently
+of the evaluation KLD limit.
+
+Diagnostics store the original `layer_drift` in window order and each
+candidate's scale and measured exit drift. For replay, `joint_scale` is
+either a scalar or a mapping from absolute layer numbers (JSON strings)
+to dense scales. Newly included layers in shifted-window controls default
+to full strength. Older records without a scale also use full strength.
 
 Compare against the unattenuated edit and a fixed scale of 0.85 on held-out
 prefixes. These checks measure distribution drift. Establishing task quality

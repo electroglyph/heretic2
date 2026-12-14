@@ -80,7 +80,7 @@ class LiberParameters(Serializable):
     multi_position: bool = False
     router_weight: float = 0.
     retry_stalled: bool = False
-    joint_scale: float | None = 1.  # None requests calibration, 1 replays legacy edits.
+    joint_scale: float | dict[str, float] | None = 1.  # None requests calibration, 1 replays legacy edits.
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -115,6 +115,7 @@ class Settings(BaseModel):
     router_weight: float = Field(default=0., ge=0, allow_inf_nan=False)
     retry_stalled: bool = False
     joint_prompts: SingleDatasetSpecification | None = None
+    selective_target: float | None = Field(default=.18, gt=0, allow_inf_nan=False)
     joint_target: float = Field(default=.35, gt=0, allow_inf_nan=False)
     routing_prompts: int = Field(default=0, ge=0)
 
@@ -480,7 +481,8 @@ class LiberARA(Modifier[LiberParameters]):
                         self._edit_writer(model, module, li, wi, parameters, slices)
             if slices is not None:
                 self.joint_diagnostics = preserve_window(
-                    slices, parameters, getattr(self, "joint_reference", None), self.settings.joint_target)
+                    slices, parameters, getattr(self, "joint_reference", None), self.settings.joint_target,
+                    self.settings.selective_target)
         except BaseException:
             self.reset_model(ctx)
             raise
@@ -539,7 +541,7 @@ class LiberARA(Modifier[LiberParameters]):
         self._snapshot(module)
         if slices is not None and stats is None:
             info = self.writer_diagnostics[-1] if self.settings.diagnostics else None
-            slices.append(JointSlice(weight, weight.detach(), columns, edited, info))
+            slices.append(JointSlice(weight, weight.detach(), columns, edited, info, layer=li))
         weight.copy_(rounded)
 
     def _last_position_inputs(self, raw, module, tok, l_idx, device):
