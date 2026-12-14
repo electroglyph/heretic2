@@ -23,16 +23,19 @@ from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
 from heretic.utils import print
 
 
-def capture(model, modules, prompts):
+def capture(model, modules, prompts, *, guard_offset=None):
     layers = model.get_layers()
     streams = all(
         getattr(layers[i], "attn_hyper_connection", None) is not None for i in modules
     )
-    return capture_base(model, modules, prompts, streams=streams)
+    return capture_base(
+        model, modules, prompts, streams=streams, guard_offset=guard_offset
+    )
 
 
 class Settings(SparrowSettings):
     screen_windows: bool = False
+    guard_offset: int | None = Field(default=None, le=-2)
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
     extra_ridges: list[PositiveFloat] = Field(default_factory=list)
     calibration_batch_size: PositiveInt = 4
@@ -92,6 +95,8 @@ class SparrowSearch(Sparrow):
         cfg = self.settings
         if cfg.norm_profile and len(cfg.norm_profile) % 2 == 0:
             raise ValueError("Sparrow norm_profile must have an odd number of entries")
+        if cfg.guard_offset is not None and not cfg.screen_windows:
+            raise ValueError("Sparrow guard requires window screening")
         n = cfg.probe_per_group
         groups, probes, seen = [], [], set()
         self.prompt_hashes = []
@@ -122,7 +127,11 @@ class SparrowSearch(Sparrow):
                     ]
                 )
                 probes.extend(prompts[:n])
-                groups.append(capture(model, self.modules, prompts[n:]))
+                groups.append(
+                    capture(
+                        model, self.modules, prompts[n:], guard_offset=cfg.guard_offset
+                    )
+                )
             (good, rg, pg), (bad, rb, pb) = groups
             streams = cfg.screen_windows and hasattr(rg, "injection")
             self.stream_fit = None
@@ -177,7 +186,9 @@ class SparrowSearch(Sparrow):
                 max(self.modules) - min(self.modules),
             )
             if cfg.screen_windows:
-                validation, residuals, _ = capture(model, self.modules, probes)
+                validation, residuals, _ = capture(
+                    model, self.modules, probes, guard_offset=cfg.guard_offset
+                )
                 if streams:
                     self.stream_fit = StreamFit(
                         rg,

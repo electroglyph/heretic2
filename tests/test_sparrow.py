@@ -453,3 +453,63 @@ def test_joint_allocation_matches_primal_and_tracks_writer_changes():
     assert axes.shape == (3, 2)
     torch.testing.assert_close(contrast @ axes @ axes.T, contrast)
     torch.testing.assert_close(axes.T @ axes, torch.eye(2))
+
+
+class MaskedInput(torch.nn.Module):
+    def forward(self, x, attention_mask):
+        return x
+
+
+class GuardedHybrid(ParallelHybrid):
+    def __init__(self):
+        super().__init__()
+        self.model = MaskedInput()
+        self.padded = False
+
+    def get_logits(self, prompts):
+        n = len(prompts)
+        mask = torch.ones(n, 8)
+        if self.padded:
+            mask[0, 0] = 0
+        # Trigger the same prefill mask check as generate().
+        self.model(torch.zeros(n, 8), attention_mask=mask)
+        x = torch.zeros(n, 8, 2)
+        x[:, 0, 1] = 1
+        x[:, -1] = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
+        for i, m in enumerate(self.projections):
+            h = x.new_ones(n, 8, 4)
+            h[:, :, 0] = 1.5
+            self.layers[i].attn_hyper_connection((x, x, h))
+            out = m(x.reshape(-1, 2)).view_as(x)
+            if i == 2:
+                logits = out[:, -1] * 3
+            self.layers[i](torch.cat((x, -x, x, -x), -1))
+        return logits
+
+
+def test_guard_fit_and_held_out_responses():
+    ctx = GuardedHybrid()
+    mod = window_search()
+    mod.settings.guard_offset = -8
+    mod.init(ctx)
+    t = mod.window_tensors
+    # One positive opening and two identical guard inputs per pair of prompts.
+    expected = 5 / (15 + mod.settings.ridge)
+    assert t["guard_responses"].shape == (5, 1, 4)
+    torch.testing.assert_close(
+        t["guard_responses"], torch.full_like(t["guard_responses"], expected)
+    )
+    assert t["gate_responses"][:, :, :2].count_nonzero() == 0
+    assert not ctx.model._forward_pre_hooks
+
+
+def test_guard_rejects_padding_and_restores_hooks():
+    ctx = GuardedHybrid()
+    ctx.padded = True
+    mod = window_search()
+    mod.settings.guard_offset = -8
+    with pytest.raises(ValueError, match="outside the prompt"):
+        mod.init(ctx)
+    assert not ctx.model._forward_pre_hooks
+    assert all(not m._forward_pre_hooks for m in ctx.projections)
+    assert ctx.settings.batch_size == 3

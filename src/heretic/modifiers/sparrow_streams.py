@@ -55,8 +55,13 @@ class StreamFit:
         self.gates = {}
 
     def fit_gate(self, i, x, n_good, ridge):
+        # Each prompt contributes an opening and optionally one earlier
+        # position where both groups request zero change. Keep groups balanced.
+        sites = x.size(1) if x.ndim == 3 else 1
+        x = x.reshape(-1, x.size(-1))
+        n_good *= sites
         labels = x.new_zeros(len(x), 1)
-        labels[n_good:] = 1
+        labels[n_good::sites] = 1
         # fit_coefficients scales by feature width. Normalize the ridge by
         # sample count here so it acts on the mean diagonal of the dual Gram.
         gate = fit_coefficients(x, labels, n_good, ridge * x.shape[1] / len(x))
@@ -68,6 +73,16 @@ class StreamFit:
         gates = [
             torch.cat([self.gates[i, r] for r in self.ridges]) for i in self.layers
         ]
+        if self.validation[self.layers[0]].ndim == 3:
+            self.guard_responses = torch.stack(
+                [
+                    g @ self.validation[i][:, 1].T
+                    for i, g in zip(self.layers, gates, strict=True)
+                ]
+            )
+            if not torch.isfinite(self.guard_responses).all():
+                raise ValueError("Nonfinite held-out Sparrow guard responses")
+            self.validation = {i: x[:, 0] for i, x in self.validation.items()}
         self.responses = torch.stack(
             [g @ self.validation[i].T for i, g in zip(self.layers, gates, strict=True)]
         ).double()
@@ -111,6 +126,11 @@ class StreamFit:
             "target_injection": self.training,
             "stream_steps": self.steps,
             "stream_coordinates": self.coords,
+            **(
+                {"guard_responses": self.guard_responses}
+                if hasattr(self, "guard_responses")
+                else {}
+            ),
             "gate_responses": self.responses,
             "gate_relative_norms": self.ratios,
         }
