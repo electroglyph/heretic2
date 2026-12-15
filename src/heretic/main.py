@@ -685,6 +685,12 @@ def run():
     # This should free up memory from temporary objects created while initializing modifiers.
     empty_cache()
 
+    def started_trials():
+        # Enqueued candidates only consume the budget once Optuna starts them.
+        return sum(
+            t.state != TrialState.WAITING for t in study.get_trials(deepcopy=False)
+        )
+
     trial_index = 0
     start_index = 0
     start_time = time.perf_counter()
@@ -763,7 +769,10 @@ def run():
         study.set_user_attr("settings", settings.model_dump_json())
         study.set_user_attr("finished", False)
 
-        start_index = trial_index = len(study.trials)
+        enqueue = getattr(modifier, "enqueue_startup_windows", None)
+        if enqueue is not None:
+            enqueue(study, min(settings.n_trials, settings.n_startup_trials))
+        start_index = trial_index = started_trials()
         if start_index > 0:
             print()
             print("Resuming existing study.")
@@ -771,7 +780,7 @@ def run():
         try:
             study.optimize(
                 objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
+                n_trials=settings.n_trials - started_trials(),
             )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
@@ -779,7 +788,7 @@ def run():
             # defined in objective_wrapper above.
             pass
 
-        if len(study.trials) == settings.n_trials:
+        if started_trials() == settings.n_trials:
             study.set_user_attr("finished", True)
 
     trial_loop_active = True
@@ -919,7 +928,7 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    settings.n_trials = len(study.trials) + n_additional_trials
+                    settings.n_trials = started_trials() + n_additional_trials
                     write_plugin_settings_to_config()
                     study.set_user_attr("settings", settings.model_dump_json())
                     study.set_user_attr("finished", False)
@@ -927,12 +936,12 @@ def run():
                     try:
                         study.optimize(
                             objective_wrapper,
-                            n_trials=settings.n_trials - len(study.trials),
+                            n_trials=settings.n_trials - started_trials(),
                         )
                     except KeyboardInterrupt:
                         pass
 
-                    if len(study.trials) == settings.n_trials:
+                    if started_trials() == settings.n_trials:
                         study.set_user_attr("finished", True)
 
                     break
@@ -1356,7 +1365,7 @@ def run():
                                 # These updates are deliberately *not* written to the journal,
                                 # because the purpose of the journal is continuing the study with
                                 # more trials, and potentially choosing a different export strategy.
-                                settings.n_trials = len(study.trials)
+                                settings.n_trials = started_trials()
                                 current_export_strategy = settings.export_strategy
                                 settings.export_strategy = strategy
 

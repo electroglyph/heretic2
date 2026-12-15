@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from random import Random
 
@@ -76,6 +77,8 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 class Settings(SparrowSettings):
     screen_windows: bool = False
+    scan_contrast_peak: bool = True
+    probe_neighbors: bool = True
     guard_offset: int | None = Field(default=None, le=-2)
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
     extra_ridges: list[PositiveFloat] = Field(default_factory=list)
@@ -222,7 +225,7 @@ class SparrowSearch(Sparrow):
                         self.bases[i] = basis
                         targets.append(target)
             self.normalized_sources = (
-                normalized_sources(rg, rb, self.bases) if streams else {}
+                normalized_sources(rg, rb, self.bases) if cfg.screen_windows else {}
             )
             self.ridges = list(dict.fromkeys([cfg.ridge, *cfg.extra_ridges]))
             self.radius = min(
@@ -624,6 +627,111 @@ class SparrowSearch(Sparrow):
             print(
                 "[yellow]No positive intervention on the held-out probes. Layer selection is uncertain.[/]"
             )
+
+    def plan_startup_windows(self, budget, *, reserve_coverage=False):
+        """Extend the width winners with a stock-only scan over the start layer."""
+        nominees = list(self.nominees)
+        tensors = self.window_tensors
+        sources = self.discovery["sources"]
+        intervals = tensors["intervals"].tolist()
+        levels = {
+            int(i): float(v)
+            for i, v in self.discovery.get("normalized_sources", {}).items()
+            if math.isfinite(v) and v > 0 and int(i) in sources
+        }
+        peak = (
+            max(sorted(levels), key=levels.__getitem__)
+            if levels and self.settings.scan_contrast_peak
+            else None
+        )
+        first = nominees[0]["parameters"]
+        lo, hi = first["center"] - first["left"], first["center"] + first["right"]
+        neighbors = (
+            {(lo + d, hi + d) for d in (-1, 1)}
+            if self.settings.probe_neighbors
+            else set()
+        )
+        scan, nearby = [], []
+        for j, (left, center, right) in enumerate(intervals):
+            if right != peak and (left, right) not in neighbors:
+                continue
+            scores = tensors["scores"][j]
+            if right == peak:
+                # Separate choice of location from fitting the edit. Keep the peak
+                # source fixed and fit rank, ridge and scale inside each window.
+                source = sources.index(peak)
+                value, flat = scores[source].flatten().max(0)
+                ridge, rank = divmod(int(flat), scores.shape[2])
+            else:
+                value, flat = scores.flatten().max(0)
+                pair, rank = divmod(int(flat), scores.shape[2])
+                source, ridge = divmod(pair, scores.shape[1])
+            if not math.isfinite(float(value)):
+                continue
+            params = Parameters(
+                sources[source],
+                self.ridges[ridge],
+                rank + 1,
+                center,
+                center - left,
+                right - center,
+                float(tensors["strengths"][j, source, ridge, rank]),
+                1.0,
+                1.0,
+                1.0,
+            ).to_dict()
+            if any(
+                all(
+                    row["parameters"][k] == params[k]
+                    for k in ("center", "left", "right", "source", "rank", "ridge")
+                )
+                for row in nominees
+            ):
+                continue
+            target = scan if right == peak else nearby
+            target.append(
+                {
+                    "parameters": params,
+                    "predicted_gain": float(value),
+                    "origin": "contrast" if right == peak else "neighbor",
+                }
+            )
+
+        # Leave room for independent source and center coverage. For deep models
+        # spread a limited number of trials across the full feasible length range.
+        reserve = (
+            max(
+                len(set(options) - {r["parameters"][key] for r in nominees})
+                for key, options in (("center", self.modules), ("source", sources))
+            )
+            if reserve_coverage
+            else 0
+        )
+        room = max(0, budget - len(nominees) - reserve)
+        scan.sort(
+            key=lambda row: row["parameters"]["left"] + row["parameters"]["right"]
+        )
+        if len(scan) > room:
+            scan = [scan[((2 * j + 1) * len(scan)) // (2 * room)] for j in range(room)]
+        return nominees[:budget] + scan + nearby[: room - len(scan)]
+
+    def enqueue_startup_windows(self, study, budget):
+        """Persist the initial screen once and finish any interrupted enqueue."""
+        if not self.settings.screen_windows or budget <= 0:
+            return
+        key = "sparrow_startup_windows"
+        windows = study.user_attrs.get(key)
+        existing = len(study.trials)
+        if windows is None:
+            if existing:
+                return  # Preserve studies started before window planning.
+            windows = self.plan_startup_windows(budget)
+            study.set_user_attr(key, windows)
+        for row in windows[existing:budget]:
+            params = row["parameters"].copy()
+            if not self.settings.norm_profile:
+                params.pop("profile_mix", None)
+            study.enqueue_trial(params)
 
     def suggest_parameters(self, ctx, trial):
         # Fixed distributions keep all parameters in multivariate TPE's intersection.

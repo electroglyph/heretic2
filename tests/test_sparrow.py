@@ -602,3 +602,60 @@ def test_paired_screen_requires_transfer_and_benign_preservation():
     x[y, 2, ..., 1] = 3
     x[~y, ..., 1] = 0
     assert not run()["paired"]["passed"]
+
+
+@pytest.mark.parametrize("depth,peak", [(7, 2), (13, 10), (31, 17), (51, 43)])
+def test_stock_endpoint_moves_with_signal(depth, peak):
+    mod = window_search()
+    mod.settings.probe_neighbors = False
+    mod.modules = dict.fromkeys(range(depth))
+    mod.discovery = {
+        "sources": list(range(depth)),
+        "normalized_sources": {str(i): 1 / (1 + abs(i - peak)) for i in range(depth)},
+    }
+    mod.ridges = [0.05, 1.0]
+    intervals = [(a, (a + b) // 2, b) for a in range(depth) for b in range(a, depth)]
+    scores = torch.zeros(len(intervals), depth, 2, 4)
+    scores[:, 0] = 1.0
+    scores[:, peak, 1, 3] = 0.9
+    mod.window_tensors = {
+        "intervals": torch.tensor(intervals),
+        "scores": scores,
+        "strengths": scores * 2,
+    }
+    mod.nominees = [
+        {
+            "parameters": mod.parameters_class(
+                0, 0.05, 1, 0, 0, 0, 2.0, 1.0, 1.0, 1.0
+            ).to_dict()
+        }
+    ]
+    plan = mod.plan_startup_windows(3 * depth)
+    assert len(plan) == peak + 2
+    for start, row in enumerate(reversed(plan[1:])):
+        p = mod.parameters_class.from_dict(row["parameters"])
+        assert (p.center - p.left, p.center + p.right) == (start, peak)
+        assert (p.source, p.ridge, p.rank) == (peak, 1.0, 4)
+        assert p.strength == pytest.approx(1.8)
+    mod.settings.scan_contrast_peak = False
+    assert mod.plan_startup_windows(depth) == mod.nominees
+
+
+def test_native_sparrow_startup_resume():
+    import optuna
+
+    mod = window_search()
+    mod.init(Hybrid())
+    study = optuna.create_study()
+    mod.enqueue_startup_windows(study, 2)
+    expected = study.user_attrs["sparrow_startup_windows"]
+    assert len(expected) == 2
+    for i in range(2):
+        mod.enqueue_startup_windows(study, 2)
+        assert len(study.trials) == 2
+        trial = study.ask()
+        assert (
+            mod.suggest_parameters(None, trial).to_dict() == expected[i]["parameters"]
+        )
+        study.tell(trial, 0.0)
+    assert all(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
