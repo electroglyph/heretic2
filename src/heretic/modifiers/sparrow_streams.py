@@ -56,6 +56,51 @@ class StreamFit:
         ).double()
         self.validation = validation
         self.gates = {}
+        self.scaled = {}
+        self.peak = None
+
+    def enable_input_fits(self, good, bad, bases, peak):
+        """Project training targets once. Probes never enter this fit."""
+        self.peak = peak
+        self.displacements = (good[peak].mean(0) - bad[peak]).double() @ bases[
+            peak
+        ].double()
+
+    def fit_scaled_inputs(self, i, x, n_good, ridge):
+        """One balanced solve for the binary gate and all peak displacements."""
+        sites = x.size(1) if x.ndim == 3 else 1
+        x = x.reshape(-1, x.shape[-1]).double()
+        rms = x.square().mean(0).sqrt()
+        rms.clamp_min_(0.1 * rms.square().mean().sqrt().clamp_min(1e-12))
+        normalized = x / rms
+        n = n_good * sites
+        # Opening targets only. All guard sites and reference rows stay zero.
+        y = x.new_zeros(len(x), 1 + self.displacements[0].numel())
+        y[n::sites, 0] = 1
+        y[n::sites, 1:] = self.displacements.flatten(1)
+        coef = fit_coefficients(normalized, y, n, ridge * x.shape[1] / len(x)) / rms
+        # Cache the small regularized cross-product for reduced-rank regression.
+        z = y[n::sites, 1:]
+        gram = z.T @ (x[n::sites] @ coef[1:].T)
+        if not torch.isfinite(coef).all() or not torch.isfinite(gram).all():
+            raise ValueError(f"Nonfinite scaled Sparrow fit at layer {i}")
+        self.scaled[i, ridge] = coef, (gram + gram.T) / 2
+
+    def displaced(self, i, p, mix):
+        coef, gram = self.scaled[i, p.ridge]
+        axes = self.displacements.shape[-1]
+        # Collapse streams with the same window allocation used by the gate.
+        combine = torch.kron(
+            mix.contiguous()[None],
+            torch.eye(axes, dtype=mix.dtype, device=mix.device)[: p.rank].contiguous(),
+        )
+        fit = combine @ coef[1:]
+        if p.rank > 1:
+            direction = torch.linalg.eigh(combine @ gram @ combine.T).eigenvectors[
+                :, -1:
+            ]
+            fit = direction @ (direction.T @ fit)
+        return fit.float()
 
     def fit_gate(self, i, x, n_good, ridge):
         # Each prompt contributes an opening and optionally one earlier
@@ -122,14 +167,34 @@ class StreamFit:
         """
         rows = [self.layers.index(i) for i in indices]
         transform = allocation(self.mix[rows], self.steps[rows])
+        mode = getattr(p, "input_fit", 0)
+        if mode == 2:
+            if p.source != self.peak:
+                raise ValueError("Displacement fitting requires the discovered peak")
+            return {
+                i: self.displaced(i, p, mix)
+                for i, mix in zip(indices, transform, strict=True)
+            }
         coords = transform @ self.coords[self.sources.index(p.source), :, : p.rank]
         return {
-            i: v.float()[:, None] * self.gates[i, p.ridge]
+            i: v.float()[:, None]
+            * (
+                self.scaled[i, p.ridge][0][:1].float()
+                if mode == 1
+                else self.gates[i, p.ridge]
+            )
             for i, v in zip(indices, coords, strict=True)
         }
 
     def evidence(self):
         return {
+            **{
+                f"{name}.{self.ridges.index(r)}.{i}": tensor.contiguous()
+                for (i, r), pair in self.scaled.items()
+                for name, tensor in zip(
+                    ("scaled_inputs", "scaled_gram"), pair, strict=True
+                )
+            },
             "injection": self.injection,
             "target_injection": self.training,
             "stream_steps": self.steps,

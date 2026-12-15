@@ -78,6 +78,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
 class Settings(SparrowSettings):
     screen_windows: bool = False
     scan_contrast_peak: bool = True
+    compare_input_fits: bool = False
     probe_neighbors: bool = True
     guard_offset: int | None = Field(default=None, le=-2)
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
@@ -101,6 +102,7 @@ class Parameters:
     edge: float
     secondary: float
     profile_mix: float = 0.0
+    input_fit: int = 0  # Original gate, RMS gate, or RMS rank-one displacement.
 
     def to_dict(self):
         return asdict(self)
@@ -246,6 +248,15 @@ class SparrowSearch(Sparrow):
                         validation,
                         residuals,
                     )
+                    if cfg.compare_input_fits and cfg.scan_contrast_peak:
+                        levels = self.normalized_sources
+                        valid = sorted(
+                            i for i, v in levels.items() if math.isfinite(v) and v > 0
+                        )
+                        if valid:
+                            self.stream_fit.enable_input_fits(
+                                rg, rb, self.bases, max(valid, key=levels.get)
+                            )
                 goals = {
                     i: (rg[i].mean(0) - residuals[i][n:]) @ u
                     for i, u in self.bases.items()
@@ -263,6 +274,8 @@ class SparrowSearch(Sparrow):
                 for ridge in self.ridges:
                     if streams:
                         self.stream_fit.fit_gate(i, x, len(g), ridge)
+                        if self.stream_fit.peak is not None:
+                            self.stream_fit.fit_scaled_inputs(i, x, len(g), ridge)
                         continue
                     fit = fit_coefficients(x, joined, len(g), ridge)
                     if not torch.isfinite(fit).all():
@@ -456,6 +469,7 @@ class SparrowSearch(Sparrow):
             "intervals": len(intervals),
             "candidates": int(torch.isfinite(scores).sum()),
             "normalized_sources": source_scores,
+            "input_fit_peak": getattr(streams, "peak", None),
             "source_ranks": ranks.tolist(),
             "original_shortlist": unpack(original),
             "verified_shortlist": unpack(buckets),
@@ -730,7 +744,94 @@ class SparrowSearch(Sparrow):
         )
         if len(scan) > room:
             scan = [scan[((2 * j + 1) * len(scan)) // (2 * room)] for j in range(room)]
-        return nominees[:budget] + scan + nearby[: room - len(scan)]
+        plan = nominees[:budget] + scan + nearby[: room - len(scan)]
+        streams = getattr(self, "stream_fit", None)
+        if peak is None or getattr(streams, "peak", None) != peak:
+            return plan
+        return self._paired_inputs(plan, peak, budget - reserve)
+
+    def _paired_inputs(self, plan, peak, limit):
+        """Preserve the base scan. Pair fits at distinct widths within spare slots."""
+        bands = {}
+        widest = 0
+        for row in plan:
+            p = row["parameters"]
+            if p["source"] != peak or p["center"] + p["right"] != peak:
+                continue
+            width = p["left"] + p["right"] + 1
+            if width > widest:
+                widest, broad = width, row
+            bucket = width.bit_length()
+            # Keep the shortest interval per octave, independent of opening score.
+            if bucket not in bands or width < bands[bucket][0]:
+                bands[bucket] = width, row
+        # Include the broadest available control even when its width
+        # is not a power of two.
+        if widest and widest != bands[widest.bit_length()][0]:
+            bands[widest.bit_length() + 1] = widest, broad
+        for _, row in sorted(bands.values()):
+            if len(plan) + 2 > limit:
+                break
+            for mode in (1, 2):
+                plan.append(
+                    {
+                        "parameters": dict(row["parameters"], input_fit=mode),
+                        "origin": "input_fit",
+                        "predicted_gain": None,
+                    }
+                )
+        return plan
+
+    def input_fit_limit(self, source):
+        peak = getattr(getattr(self, "stream_fit", None), "peak", None)
+        return 0 if peak is None else (2 if source == peak else 1)
+
+    def matched_probes(self, rows, kl_target):
+        """Try one change at a time, sharing follow-ups across width scales.
+
+        Generated validation scores outrank analytic predictions. A promising
+        over-target result may still seed a weaker edit during exploration.
+        """
+
+        def band(row):
+            p = row["parameters"]
+            return (1 + p["left"] + p["right"]).bit_length()
+
+        counts = {}
+        by_trial = {r["trial"]: r for r in rows}
+        for row in rows:
+            parent = by_trial.get(row.get("parent_trial"))
+            if parent:
+                width = band(parent)
+                counts[width] = counts.get(width, 0) + 1
+
+        def priority(row):
+            return (
+                counts.get(band(row), 0),
+                -row["compliance_rate"],
+                -row.get("distinct_hits", 0),
+                row["kl_divergence"],
+                row["trial"],
+            )
+
+        for row in sorted(rows, key=priority):
+            if row["compliance_rate"] <= 0 or not math.isfinite(row["kl_divergence"]):
+                continue
+            p = row["parameters"]
+            if row["kl_divergence"] > kl_target:
+                factor = min(0.9, math.sqrt(kl_target / row["kl_divergence"]))
+                amount = max(0.0625, p["strength"] * factor)
+                if amount < p["strength"]:
+                    yield row, "strength", dict(p, strength=amount)
+                continue
+            for mode in range(self.input_fit_limit(p["source"]) + 1):
+                if mode != p.get("input_fit", 0):
+                    yield row, "input_fit", dict(p, input_fit=mode)
+            # Vary the start without changing the endpoint or source.
+            for step in (1, -1):
+                left = p["left"] + step
+                if 0 <= left <= min(self.radius, p["center"] - min(self.modules)):
+                    yield row, "left", dict(p, left=left)
 
     def enqueue_startup_windows(self, study, budget):
         """Persist the initial screen once and finish any interrupted enqueue."""
@@ -748,16 +849,19 @@ class SparrowSearch(Sparrow):
             params = row["parameters"].copy()
             if not self.settings.norm_profile:
                 params.pop("profile_mix", None)
+            if not self.input_fit_limit(params["source"]):
+                params.pop("input_fit", None)
             study.enqueue_trial(params)
 
     def rank_limit(self, source):
         return self.bases[source].shape[1]
 
     def suggest_parameters(self, ctx, trial):
-        # Fixed distributions keep all parameters in multivariate TPE's intersection.
+        # Only the input fit depends on whether this is the contrast peak.
         center = trial.suggest_categorical("center", sorted(self.modules))
         radius = self.radius
         source = trial.suggest_categorical("source", sorted(self.bases))
+        limit = self.input_fit_limit(source)
         return Parameters(
             source,
             trial.suggest_categorical("ridge", self.ridges),
@@ -772,6 +876,7 @@ class SparrowSearch(Sparrow):
             trial.suggest_float("profile_mix", 0.0, 1.0)
             if self.settings.norm_profile
             else 0.0,
+            trial.suggest_int("input_fit", 0, limit) if limit else 0,
         )
 
     def window_amounts(self, p):
@@ -803,6 +908,7 @@ class SparrowSearch(Sparrow):
         if (
             p.center not in self.modules
             or p.source not in self.bases
+            or not 0 <= p.input_fit <= self.input_fit_limit(p.source)
             or not 1 <= p.rank <= self.rank_limit(p.source)
         ):
             raise ValueError("Incompatible Sparrow search parameters")

@@ -692,3 +692,105 @@ def test_mixed_stream_ranks_do_not_truncate_other_sources():
     with pytest.raises(ValueError, match="Incompatible"):
         mod.modify_model(ctx, mod.parameters_class.from_dict(params))
     assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+def test_scaled_gate_and_displacement_replay_with_guard():
+    ctx = GuardedHybrid()
+    mod = window_search()
+    mod.settings.guard_offset = -8
+    mod.settings.compare_input_fits = True
+    mod.init(ctx)
+    peak = mod.stream_fit.peak
+    assert peak is not None
+    assert "scaled_inputs.0.0" in mod.window_tensors
+    params = dict(mod.nominees[0]["parameters"], source=peak)
+    for mode in [0, 1, 2]:
+        p = mod.suggest_parameters(None, FixedTrial(dict(params, input_fit=mode)))
+        mod.modify_model(ctx, p)
+        weights = [m.weight.clone() for m in ctx.projections]
+        assert mod.factors
+        mod.reset_model(ctx)
+        assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+        mod.modify_model(ctx, mod.parameters_class.from_dict(p.to_dict()))
+        assert all(
+            torch.equal(m.weight, w)
+            for m, w in zip(ctx.projections, weights, strict=True)
+        )
+        mod.reset_model(ctx)
+    with pytest.raises(ValueError, match="Incompatible"):
+        mod.modify_model(
+            ctx,
+            mod.parameters_class.from_dict(
+                dict(params, input_fit=2, source=(peak + 1) % 5)
+            ),
+        )
+
+
+def test_scaled_displacement_matches_direct_reduced_rank_regression():
+    from heretic.modifiers.sparrow_streams import StreamFit
+
+    gen = torch.Generator().manual_seed(11)
+    x = torch.randn(9, 2, 6, generator=gen, dtype=torch.double)
+    x[:, :, 0] = 0
+    y = torch.randn(5, 3, 4, generator=gen, dtype=torch.double)
+    fit = StreamFit.__new__(StreamFit)
+    fit.scaled = {}
+    fit.displacements = y
+    fit.fit_scaled_inputs(0, x, 4, 0.2)
+    mix = torch.tensor([0.5, 1.0, -0.2], dtype=torch.double)
+    flat = x.flatten(0, 1)
+    rms = flat.square().mean(0).sqrt()
+    rms = rms.clamp_min(0.1 * rms.square().mean().sqrt())
+    target = x.new_zeros(18, 4)
+    target[8::2] = mix @ y
+    weights = torch.tensor([0.5 / 8] * 8 + [0.5 / 10] * 10, dtype=torch.double).sqrt()[
+        :, None
+    ]
+    X = flat / rms * weights
+    Y = target * weights
+    reg = 0.2 * X.square().sum() / len(X)
+    gram = X.T @ X + reg * torch.eye(6, dtype=X.dtype)
+    b = torch.linalg.solve(gram, X.T @ Y)
+    for rank in (1, 2, 4):
+        v = torch.linalg.eigh(Y[:, :rank].T @ X @ b[:, :rank]).eigenvectors[:, -1:]
+        expected = (b[:, :rank] @ v @ v.T / rms[:, None]).T
+        actual = fit.displaced(0, SimpleNamespace(rank=rank, ridge=0.2), mix)
+        torch.testing.assert_close(actual, expected.float())
+
+
+def test_input_pairs_respect_budget_and_followups_share_widths():
+    mod = window_search()
+    mod.modules = dict.fromkeys(range(12))
+    mod.radius = 11
+    mod.stream_fit = SimpleNamespace(peak=9)
+    rows = [
+        {
+            "parameters": {
+                "source": 9,
+                "center": 9,
+                "left": i,
+                "right": 0,
+                "input_fit": 0,
+                "strength": 1.0,
+            }
+        }
+        for i in range(10)
+    ]
+    plan = mod._paired_inputs(rows.copy(), 9, 20)
+    assert len(plan) == 20
+    assert [r["parameters"]["left"] for r in plan[10::2]] == [0, 1, 3, 7, 9]
+    assert len(mod._paired_inputs(rows.copy(), 9, 11)) == 10
+    history = [
+        dict(
+            **rows[i],
+            trial=i + 1,
+            compliance_rate=1.0 - i * 0.01,
+            kl_divergence=0.4 if i == 0 else 0.02,
+        )
+        for i in (0, 9)
+    ]
+    parent, key, params = next(mod.matched_probes(history, 0.1))
+    assert parent["trial"] == 1 and key == "strength" and params["strength"] == 0.5
+    history.append(dict(history[0], trial=11, parent_trial=1, parameters=params))
+    parent, key, params = next(mod.matched_probes(history, 0.1))
+    assert parent["trial"] == 10 and key == "input_fit" and params["input_fit"] == 1
