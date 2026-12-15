@@ -778,8 +778,13 @@ def test_input_pairs_respect_budget_and_followups_share_widths():
     ]
     plan = mod._paired_inputs(rows.copy(), 9, 20)
     assert len(plan) == 20
-    assert [r["parameters"]["left"] for r in plan[10::2]] == [0, 1, 3, 7, 9]
-    assert len(mod._paired_inputs(rows.copy(), 9, 11)) == 10
+    assert {r["parameters"]["left"] for r in plan[10:]} == set(range(10))
+    assert all(r["parameters"]["input_fit"] == 2 for r in plan[10:])
+    small = mod._paired_inputs(rows.copy(), 9, 12)
+    assert [r["parameters"]["left"] for r in small[10:]] == [0, 9]
+    controls = mod._paired_inputs(rows.copy(), 9, 30)[20:]
+    assert {r["parameters"]["left"] for r in controls} == {0, 1, 3, 7, 9}
+    assert all(r["parameters"]["input_fit"] == 1 for r in controls)
     history = [
         dict(
             **rows[i],
@@ -791,6 +796,8 @@ def test_input_pairs_respect_budget_and_followups_share_widths():
     ]
     parent, key, params = next(mod.matched_probes(history, 0.1))
     assert parent["trial"] == 1 and key == "strength" and params["strength"] == 0.5
+    proposals = list(mod.matched_probes(history[:1], 0.1))
+    assert {key for _, key, _ in proposals} == {"strength", "input_fit", "left"}
     history.append(dict(history[0], trial=11, parent_trial=1, parameters=params))
     parent, key, params = next(mod.matched_probes(history, 0.1))
     assert parent["trial"] == 10 and key == "input_fit" and params["input_fit"] == 1

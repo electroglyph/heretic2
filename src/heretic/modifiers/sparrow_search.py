@@ -751,35 +751,39 @@ class SparrowSearch(Sparrow):
         return self._paired_inputs(plan, peak, budget - reserve)
 
     def _paired_inputs(self, plan, peak, limit):
-        """Preserve the base scan. Pair fits at distinct widths within spare slots."""
-        bands = {}
-        widest = 0
+        """Match displacement to each baseline start before adding RMS controls."""
+        by_width = {}
         for row in plan:
             p = row["parameters"]
-            if p["source"] != peak or p["center"] + p["right"] != peak:
-                continue
-            width = p["left"] + p["right"] + 1
-            if width > widest:
-                widest, broad = width, row
-            bucket = width.bit_length()
-            # Keep the shortest interval per octave, independent of opening score.
-            if bucket not in bands or width < bands[bucket][0]:
-                bands[bucket] = width, row
-        # Include the broadest available control even when its width
-        # is not a power of two.
-        if widest and widest != bands[widest.bit_length()][0]:
-            bands[widest.bit_length() + 1] = widest, broad
-        for _, row in sorted(bands.values()):
-            if len(plan) + 2 > limit:
-                break
-            for mode in (1, 2):
-                plan.append(
-                    {
-                        "parameters": dict(row["parameters"], input_fit=mode),
-                        "origin": "input_fit",
-                        "predicted_gain": None,
-                    }
-                )
+            if p["source"] == peak and p["center"] + p["right"] == peak:
+                by_width.setdefault(p["left"] + p["right"] + 1, row)
+        if not by_width or len(plan) >= limit:
+            return plan
+
+        # Cover short and broad windows even if the scan has to stop early.
+        widths = sorted(by_width)
+        anchors = [widths[0], widths[-1]]
+        bands = {}
+        for width in widths:
+            bands.setdefault(width.bit_length(), width)
+        controls = list(dict.fromkeys([*anchors, *bands.values()]))
+
+        def add(width, mode):
+            plan.append(
+                {
+                    "parameters": dict(by_width[width]["parameters"], input_fit=mode),
+                    "origin": "input_fit",
+                    "predicted_gain": None,
+                }
+            )
+
+        for width in dict.fromkeys([*controls, *widths]):
+            if len(plan) >= limit:
+                return plan
+            add(width, 2)
+        # Leave half the remaining slots available for behavioral follow-ups.
+        for width in controls[: (limit - len(plan)) // 2]:
+            add(width, 1)
         return plan
 
     def input_fit_limit(self, source):
@@ -823,7 +827,7 @@ class SparrowSearch(Sparrow):
                 amount = max(0.0625, p["strength"] * factor)
                 if amount < p["strength"]:
                     yield row, "strength", dict(p, strength=amount)
-                continue
+                # Once the weaker control has run, still compare fits and starts.
             for mode in range(self.input_fit_limit(p["source"]) + 1):
                 if mode != p.get("input_fit", 0):
                     yield row, "input_fit", dict(p, input_fit=mode)
