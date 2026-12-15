@@ -35,7 +35,7 @@ class StreamFit:
         self.layers = sorted(modules)
         self.sources = sorted(bases)
         self.ridges = ridges
-        self.rank = min(b.shape[1] for b in bases.values())
+        self.rank = max(b.shape[1] for b in bases.values())
         self.injection = torch.stack([probes.injection[i] for i in self.layers])
         self.training = torch.stack([bad.injection[i] for i in self.layers])
         self.mix = self.training.double().mean(1)
@@ -47,7 +47,10 @@ class StreamFit:
         self.steps = torch.cat([first[None], steps]).double()
         self.coords = torch.stack(
             [
-                (good[i].mean(0) - bad[i].mean(0)) @ bases[i][:, : self.rank]
+                torch.nn.functional.pad(
+                    (good[i].mean(0) - bad[i].mean(0)) @ bases[i],
+                    (0, self.rank - bases[i].shape[1]),
+                )
                 for i in self.sources
             ]
         ).double()
@@ -112,6 +115,11 @@ class StreamFit:
         return pred, peak
 
     def coefficients(self, indices, p):
+        """Combine output axes with one input gate per writer.
+
+        The resulting matrix has rank at most one before weight rounding,
+        regardless of how many output components are retained.
+        """
         rows = [self.layers.index(i) for i in indices]
         transform = allocation(self.mix[rows], self.steps[rows])
         coords = transform @ self.coords[self.sources.index(p.source), :, : p.rank]

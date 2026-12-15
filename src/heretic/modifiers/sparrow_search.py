@@ -252,7 +252,7 @@ class SparrowSearch(Sparrow):
                 }
                 del residuals
             del groups, rg, rb
-            self.max_rank = min(u.shape[1] for u in self.bases.values())
+            self.max_rank = max(u.shape[1] for u in self.bases.values())
             widths = [u.shape[1] for u in self.bases.values()]
             joined = None if streams else torch.cat(targets, dim=-1)
             self.bank, self.norms = {}, {}
@@ -302,7 +302,16 @@ class SparrowSearch(Sparrow):
         rank = self.max_rank
         n = cfg.probe_per_group
         shape = (len(sources), len(self.ridges), rank)
-        targets = torch.stack([goals[s][..., :rank] for s in sources]).double()
+        # Pad only for batched algebra. A collapsed source must neither
+        # truncate the other sources nor acquire duplicate rank proposals.
+        ranks = torch.tensor([self.rank_limit(s) for s in sources])
+        unavailable = torch.arange(rank)[None, :] >= ranks[:, None]
+        targets = torch.stack(
+            [
+                torch.nn.functional.pad(goals[s], (0, rank - self.rank_limit(s)))
+                for s in sources
+            ]
+        ).double()
         # Equal loss for leakage on references and error on target prompts.
         # Compare all ranks to the same full target energy for a given source.
         baseline = targets.square().flatten(1).sum(1).clamp_min(1e-12)
@@ -316,7 +325,13 @@ class SparrowSearch(Sparrow):
             responses, ratios = [], []
             for i in layers:
                 bank = torch.stack(
-                    [self.bank[s, r, i][:rank] for s in sources for r in self.ridges]
+                    [
+                        torch.nn.functional.pad(
+                            self.bank[s, r, i], (0, 0, 0, rank - self.rank_limit(s))
+                        )
+                        for s in sources
+                        for r in self.ridges
+                    ]
                 )
                 if not torch.isfinite(inputs[i]).all():
                     raise ValueError(f"Nonfinite validation inputs at writer {i}")
@@ -376,6 +391,7 @@ class SparrowSearch(Sparrow):
             # Reject unrepresentable common scales rather than scoring an edit
             # different from the one replayed by the optimizer.
             gain[(upper < minimum) | (energy <= 1e-12)] = -torch.inf
+            gain.masked_fill_(unavailable[None, :, None, :], -torch.inf)
             scores.append(gain)
             strengths.append((alpha * scale).clamp(0.0625, 8.0))
         scores = torch.cat(scores)
@@ -440,6 +456,7 @@ class SparrowSearch(Sparrow):
             "intervals": len(intervals),
             "candidates": int(torch.isfinite(scores).sum()),
             "normalized_sources": source_scores,
+            "source_ranks": ranks.tolist(),
             "original_shortlist": unpack(original),
             "verified_shortlist": unpack(buckets),
             "nominees": proposals,
@@ -520,7 +537,7 @@ class SparrowSearch(Sparrow):
                     Parameters(
                         source,
                         cfg.ridge,
-                        self.max_rank,
+                        self.rank_limit(source),
                         center,
                         left,
                         right,
@@ -733,14 +750,18 @@ class SparrowSearch(Sparrow):
                 params.pop("profile_mix", None)
             study.enqueue_trial(params)
 
+    def rank_limit(self, source):
+        return self.bases[source].shape[1]
+
     def suggest_parameters(self, ctx, trial):
         # Fixed distributions keep all parameters in multivariate TPE's intersection.
         center = trial.suggest_categorical("center", sorted(self.modules))
         radius = self.radius
+        source = trial.suggest_categorical("source", sorted(self.bases))
         return Parameters(
-            trial.suggest_categorical("source", sorted(self.bases)),
+            source,
             trial.suggest_categorical("ridge", self.ridges),
-            trial.suggest_int("rank", 1, self.max_rank),
+            min(self.rank_limit(source), trial.suggest_int("rank", 1, self.max_rank)),
             center,
             min(center - min(self.modules), trial.suggest_int("left", 0, radius)),
             min(max(self.modules) - center, trial.suggest_int("right", 0, radius)),
@@ -779,7 +800,11 @@ class SparrowSearch(Sparrow):
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
         p = parameters
-        if p.center not in self.modules or not 1 <= p.rank <= self.max_rank:
+        if (
+            p.center not in self.modules
+            or p.source not in self.bases
+            or not 1 <= p.rank <= self.rank_limit(p.source)
+        ):
             raise ValueError("Incompatible Sparrow search parameters")
         self.basis = self.bases[p.source][:, : p.rank]
         self.factors.clear()

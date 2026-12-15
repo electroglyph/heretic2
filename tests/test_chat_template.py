@@ -129,3 +129,22 @@ class ApplySystemRoleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_generate_respects_explicit_sampling_and_defaults_to_greedy():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    model = Model.__new__(Model)
+    model.supports_system_role = True
+    model.settings = SimpleNamespace(response_prefix="")
+    model.tokenizer = _tokenizer(SYSTEM_TEMPLATE)
+    model.tokenizer.pad_token = "[UNK]"
+    model.model = SimpleNamespace(device="cpu", generate=Mock())
+    prompts = [SimpleNamespace(system="Answer briefly.", user="Hello")]
+    model.generate(prompts, do_sample=True, temperature=0.7, top_p=0.95)
+    options = model.model.generate.call_args.kwargs
+    assert options["do_sample"] and options["temperature"] == 0.7
+    assert options["top_p"] == 0.95
+    model.generate(prompts, max_new_tokens=1)
+    assert model.model.generate.call_args.kwargs["do_sample"] is False

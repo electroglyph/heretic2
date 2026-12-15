@@ -659,3 +659,36 @@ def test_native_sparrow_startup_resume():
         )
         study.tell(trial, 0.0)
     assert all(t.state == optuna.trial.TrialState.COMPLETE for t in study.trials)
+
+
+def test_mixed_stream_ranks_do_not_truncate_other_sources():
+    ctx = ParallelHybrid()
+    mod = window_search()
+
+    def split_streams(layer, args, output):
+        x = output[..., :2]
+        return torch.cat((x, x * x.new_tensor([1, 0]), x, -x), -1)
+
+    with ctx.layers[2].register_forward_hook(split_streams):
+        mod.init(ctx)
+    assert mod.discovery["source_ranks"] == [1, 1, 2, 1, 1]
+    assert mod.max_rank == mod.stream_fit.rank == 2
+    scores = mod.window_tensors["scores"]
+    assert scores[:, 2, :, 1].isfinite().any()
+    assert scores[:, [0, 1, 3, 4], :, 1].isneginf().all()
+    assert mod.window_tensors["targets"][[0, 1, 3, 4], ..., 1].count_nonzero() == 0
+    for row in mod.plan_startup_windows(30):
+        p = mod.parameters_class.from_dict(row["parameters"])
+        assert p.rank <= mod.rank_limit(p.source)
+    params = dict(mod.nominees[0]["parameters"], rank=2, source=2)
+    p = mod.suggest_parameters(ctx, FixedTrial(params))
+    assert p.rank == 2
+    mod.modify_model(ctx, p)
+    for coeff, _ in mod.factors.values():
+        assert coeff.shape[0] == 2
+        assert torch.linalg.matrix_rank(coeff) == 1
+    params["source"] = 0
+    assert mod.suggest_parameters(ctx, FixedTrial(params)).rank == 1
+    with pytest.raises(ValueError, match="Incompatible"):
+        mod.modify_model(ctx, mod.parameters_class.from_dict(params))
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
