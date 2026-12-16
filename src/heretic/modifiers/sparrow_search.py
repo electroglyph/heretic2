@@ -78,6 +78,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 
 class Settings(SparrowSettings):
+    local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
     scan_contrast_peak: bool = True
     compare_input_fits: bool = False
@@ -105,6 +106,7 @@ class Parameters:
     secondary: float
     profile_mix: float = 0.0
     input_fit: int = 0  # Original gate, RMS gate, or RMS rank-one displacement.
+    local_fraction: float = 0.0
 
     def to_dict(self):
         return asdict(self)
@@ -121,6 +123,36 @@ class Parameters:
         # Independently boost or suppress the terminal writer.
         gain = self.edge if self.right and i == self.center + self.right else 1.0
         return self.strength * self.decay**distance * gain
+
+
+def local_displacement(good, bad):
+    """One axis of target variation per writer, independent of the shared source."""
+    centered = (bad - bad.mean(0)).double()
+    values, vectors = torch.linalg.eigh(centered @ centered.T)
+    if values[-1] <= 0:
+        raise ValueError("Local fit needs nonconstant target residuals")
+    axis = (centered.T @ vectors[:, -1:] / values[-1].sqrt()).to(bad)
+    # Canonicalize the sign so calibration caches replay deterministically.
+    if axis[axis.abs().argmax(), 0] < 0:
+        axis.neg_()
+    target = bad.new_zeros(len(good) + len(bad), 1)
+    target[len(good) :] = (good.mean(0) - bad) @ axis
+    return axis, target
+
+
+def mix_local(basis, coefficients, axis, local, fraction):
+    """Allocate squared Frobenius energy between orthogonal output spaces."""
+    if not 0 < fraction <= 1:
+        raise ValueError("Local fraction must be in (0, 1]")
+    orthogonal = axis - basis @ (basis.T @ axis)
+    length = orthogonal.norm()
+    size = local.norm()
+    if length <= 1e-6 or size <= 1e-12:
+        raise ValueError("Local fit has no independent component")
+    scaled = local * (coefficients.norm() * math.sqrt(fraction) / size)
+    return torch.cat([basis, orthogonal / length], 1), torch.cat(
+        [coefficients * math.sqrt(1 - fraction), scaled], 0
+    )
 
 
 class SparrowSearch(Sparrow):
@@ -142,6 +174,12 @@ class SparrowSearch(Sparrow):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        self.local_axes = {}
+        self.local_bank = {}
+        if any(not x <= 1 for x in cfg.local_fractions) or len(
+            set(cfg.local_fractions)
+        ) != len(cfg.local_fractions):
+            raise ValueError("Local fractions must be distinct and at most one")
         if cfg.norm_profile and len(cfg.norm_profile) % 2 == 0:
             raise ValueError("Sparrow norm_profile must have an odd number of entries")
         if cfg.guard_offset is not None and not cfg.screen_windows:
@@ -248,6 +286,16 @@ class SparrowSearch(Sparrow):
                     for i, u in self.bases.items()
                 }
                 del residuals
+            local_targets = {}
+            if cfg.local_fractions:
+                if streams:
+                    raise ValueError(
+                        "Local displacement currently requires a single residual stream"
+                    )
+                for i in self.modules:
+                    self.local_axes[i], local_targets[i] = local_displacement(
+                        rg[i], rb[i]
+                    )
             del groups, rg, rb
             self.max_rank = max(u.shape[1] for u in self.bases.values())
             widths = [u.shape[1] for u in self.bases.values()]
@@ -257,15 +305,23 @@ class SparrowSearch(Sparrow):
                 g, b = good.pop(i), bad.pop(i)
                 x = torch.cat([g, b])
                 self.norms[i] = max(float(m.weight.float().norm()), 1e-12)
+                design_targets = (
+                    torch.cat([joined, local_targets[i]], 1)
+                    if local_targets
+                    else joined
+                )
                 for ridge in self.ridges:
                     if streams:
                         self.stream_fit.fit_gate(i, x, len(g), ridge)
                         if self.stream_fit.peak is not None:
                             self.stream_fit.fit_scaled_inputs(i, x, len(g), ridge)
                         continue
-                    fit = fit_coefficients(x, joined, len(g), ridge)
+                    fit = fit_coefficients(x, design_targets, len(g), ridge)
                     if not torch.isfinite(fit).all():
                         raise ValueError(f"Nonfinite coefficients at layer {i}")
+                    if local_targets:
+                        self.local_bank[ridge, i] = fit[-1:]
+                        fit = fit[:-1]
                     for source, block in zip(
                         self.bases, fit.split(widths), strict=True
                     ):
@@ -872,6 +928,11 @@ class SparrowSearch(Sparrow):
             if self.settings.norm_profile
             else 0.0,
             trial.suggest_int("input_fit", 0, limit) if limit else 0,
+            trial.suggest_categorical(
+                "local_fraction", [0.0, *self.settings.local_fractions]
+            )
+            if self.settings.local_fractions
+            else 0.0,
         )
 
     def window_amounts(self, p):
@@ -907,7 +968,10 @@ class SparrowSearch(Sparrow):
             or not 1 <= p.rank <= self.rank_limit(p.source)
         ):
             raise ValueError("Incompatible Sparrow search parameters")
-        self.basis = self.bases[p.source][:, : p.rank]
+        if p.local_fraction and p.local_fraction not in self.settings.local_fractions:
+            raise ValueError("Local fraction was not configured for this fit")
+        shared = self.bases[p.source][:, : p.rank]
+        self.basis = shared
         self.factors.clear()
         self.amounts = {}
         try:
@@ -922,6 +986,15 @@ class SparrowSearch(Sparrow):
                     else self.bank[p.source, p.ridge, i][: p.rank].clone()
                 )
                 coeff[1:] *= p.secondary
+                self.basis = shared
+                if p.local_fraction:
+                    self.basis, coeff = mix_local(
+                        shared,
+                        coeff,
+                        self.local_axes[i],
+                        self.local_bank[p.ridge, i],
+                        p.local_fraction,
+                    )
                 ratio = float(coeff.norm()) / self.norms[i]
                 if ratio:
                     self.factors[i] = coeff, ratio

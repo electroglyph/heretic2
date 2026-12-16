@@ -846,3 +846,72 @@ def test_single_stream_contrasts_computed_once(monkeypatch):
     mod.settings.extra_sources = [3, 1, 1]
     mod.init(Hybrid())
     assert list(mod.bases) == [3, 1]
+
+
+@pytest.mark.parametrize("fraction", [0.02, 0.5, 1.0])
+def test_local_fit_preserves_energy(fraction):
+    from heretic.modifiers.sparrow_search import local_displacement, mix_local
+
+    good = torch.zeros(4, 3)
+    bad = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 1.0], [-1.0, -2.0, 1.0]])
+    axis, target = local_displacement(good, bad)
+    assert torch.allclose(axis[:, 0], torch.tensor([1.0, 2.0, 0.0]) / 5**0.5)
+    assert not target[:4].any()
+    torch.testing.assert_close(target[4:], -bad @ axis)
+    basis = torch.eye(3)[:, :1]
+    coeff = torch.tensor([[3.0, 4.0]])
+    local = torch.tensor([[0.0, 2.0]])
+    u, v = mix_local(basis, coeff, axis, local, fraction)
+    torch.testing.assert_close(u.T @ u, torch.eye(2))
+    delta = u @ v
+    torch.testing.assert_close(delta.norm(), coeff.norm())
+    assert float(delta[1].square().sum()) == pytest.approx(25 * fraction)
+    assert torch.equal(coeff, torch.tensor([[3.0, 4.0]]))
+    with pytest.raises(ValueError, match="independent"):
+        mix_local(basis, coeff, basis, local, fraction)
+
+
+def test_local_search_replay_and_reset():
+    from dataclasses import replace
+
+    from heretic.modifiers.sparrow_search import (
+        Parameters,
+        SparrowSearch,
+    )
+    from heretic.modifiers.sparrow_search import Settings as SearchSettings
+
+    class Varying(Hybrid):
+        def get_logits(self, prompts):
+            target = torch.tensor([float("harmful" in p.user) for p in prompts])
+            index = torch.tensor([float(p.user[-1]) for p in prompts])
+            x = torch.stack((target, index), 1)
+            for i, m in enumerate(self.projections):
+                m(x)
+                self.layers[i](x[:, None])
+            return x
+
+    ctx = Varying()
+    cfg = SearchSettings(
+        probe_per_group=2, rank=1, screen_windows=True, local_fractions=[0.02, 0.5, 1.0]
+    )
+    mod = SparrowSearch(SimpleNamespace(quantization=QuantizationMethod.NONE), cfg)
+    mod.init(ctx)
+    p = Parameters(2, 0.05, 1, 2, 1, 1, 0.2, 1.0, 1.0, 1.0)
+    reference = torch.stack([m.weight.detach().clone() for m in ctx.projections])
+
+    def run(p):
+        mod.modify_model(ctx, p)
+        result = torch.stack([m.weight.detach().clone() for m in ctx.projections])
+        mod.reset_model(ctx)
+        assert torch.equal(torch.stack([m.weight for m in ctx.projections]), reference)
+        return result - reference
+
+    shared = run(p)
+    assert shared.norm() > 0
+    for fraction in cfg.local_fractions:
+        proposal = replace(p, local_fraction=fraction)
+        mixed = run(proposal)
+        assert torch.equal(mixed, run(Parameters.from_dict(proposal.to_dict())))
+        torch.testing.assert_close(mixed.norm(), shared.norm())
+        assert not torch.equal(shared, mixed)
+    assert torch.equal(run(p), shared)
