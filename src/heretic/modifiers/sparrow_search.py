@@ -1298,6 +1298,9 @@ class SparrowSearch(Sparrow):
                 if side:
                     source = min(side, key=lambda s: abs(s - p.source))
                     yield "source", trial, replace(p, source=source)
+        # Re-rank after each distinct edit. Rotate fits so a high-scoring
+        # native edit does not starve lower-drift fits of comparisons.
+        yield from self._refine_windows(rows, order)
         # Spend spare slots on the current leader in each fit family.
         for mode in sorted({r["parameters"]["input_fit"] for r in pool}):
             family = [r for r in pool if r["parameters"]["input_fit"] == mode]
@@ -1308,6 +1311,84 @@ class SparrowSearch(Sparrow):
                         parent["trial"],
                         replace(p, strength=min(8.0, max(0.0625, p.strength * factor))),
                     )
+
+    def _window_variants(self, p):
+        """Match total requests for flat spans, then vary the fit and profile."""
+        layers = sorted(self.modules)
+        window = sorted(self.window_amounts(p))
+        n = len(window)
+        start = layers.index(window[0])
+        stop = start + n
+        step = max(1, n // 4)
+        spans = [
+            (0, stop),
+            (start + step, stop),
+            (start, stop - step),
+            (start - step, stop),
+            (start, stop + step),
+            (start + step, stop - step),
+        ]
+        # The discovery ridge was chosen before strength and fit changed.
+        # Retest the configured primary ridge before varying window width.
+        if p.ridge != self.ridges[0]:
+            yield "ridge", replace(p, ridge=self.ridges[0])
+        for lo, hi in spans:
+            if not 0 <= lo < hi <= len(layers) or (lo, hi) == (start, stop):
+                continue
+            center = layers[(lo + hi - 1) // 2]
+            left, right = center - layers[lo], layers[hi - 1] - center
+            strength = p.strength * math.sqrt(n / (hi - lo))
+            if max(left, right) <= self.radius and 0.0625 <= strength <= 8:
+                yield (
+                    "span",
+                    replace(
+                        p, center=center, left=left, right=right, strength=strength
+                    ),
+                )
+        for ridge in self.ridges[1:]:
+            if ridge != p.ridge:
+                yield "ridge", replace(p, ridge=ridge)
+        for factor in (0.875, 1.125):
+            strength = p.strength * factor
+            if 0.0625 <= strength <= 8:
+                yield "strength", replace(p, strength=strength)
+        for rank in (1, self.rank_limit(p.source)):
+            if rank != p.rank:
+                yield "axes", replace(p, rank=rank)
+        for decay in (0.5, 0.25, 1.0):
+            if n > 1 and decay != p.decay:
+                yield "decay", replace(p, decay=decay)
+        for source in sorted(self.bases, key=lambda s: (abs(s - p.source), s)):
+            if source != p.source and self.rank_limit(source) >= p.rank:
+                yield "basis", replace(p, source=source)
+
+    def _refine_windows(self, rows, order):
+        """Rotate fit families and re-rank after every completed comparison."""
+        tried = {tuple(sorted(r["parameters"].items())) for r in rows}
+
+        def proposals():
+            ranked = sorted(rows, key=order)
+            modes = sorted({r["parameters"]["input_fit"] for r in ranked})
+            offset = sum(r["phase"].startswith("refine_") for r in rows) % len(modes)
+            for mode in modes[offset:] + modes[:offset]:
+                for parent in ranked:
+                    if parent["parameters"]["input_fit"] != mode:
+                        continue
+                    p = Parameters.from_dict(parent["parameters"])
+                    for label, candidate in self._window_variants(p):
+                        key = tuple(sorted(candidate.to_dict().items()))
+                        if key not in tried:
+                            tried.add(key)
+                            yield "refine_" + label, parent["trial"], candidate
+
+        while rows:
+            before = len(rows)
+            for candidate in proposals():
+                yield candidate
+                if len(rows) != before:
+                    break
+            else:
+                return
 
     def _applied_digest(self):
         """Identify actual rounded writes, independent of parameterization."""

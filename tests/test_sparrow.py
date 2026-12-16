@@ -1063,3 +1063,49 @@ def test_adaptive_optuna_default_and_resume():
     legacy = optuna.create_study()
     mod.enqueue_startup_windows(legacy, 2)
     assert mod.adaptive_startup(legacy, 6, ctx, names) is None
+
+
+def test_adaptive_refinement_rotates_fits_and_resumes():
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.ridges = [0.05, 0.001]
+    rows = []
+    for mode in range(3):
+        p = mod.parameters_class(
+            2, 0.001, 1, 2, 2, 2, 0.5, 1.0, 1.0, 1.0, input_fit=mode
+        )
+        rows.append(
+            {
+                "trial": mode + 1,
+                "phase": "fit",
+                "parameters": p.to_dict(),
+                "compliance_rate": 0.6,
+                "kl_divergence": 0.05,
+            }
+        )
+
+    def order(r):
+        return -r["compliance_rate"], r["kl_divergence"]
+
+    stream = mod._refine_windows(rows, order)
+    for index in range(6):
+        phase, parent, candidate = next(stream)
+        assert (phase, parent, candidate) == next(mod._refine_windows(rows, order))
+        assert candidate.input_fit == index % 3
+        assert candidate.ridge == mod.ridges[0]
+        if index < 3:
+            assert phase == "refine_ridge"
+        else:
+            assert phase == "refine_span"
+            assert sum(mod.window_amounts(candidate).values()) == pytest.approx(
+                0.5 * 5**0.5
+            )
+        rows.append(
+            {
+                "trial": len(rows) + 1,
+                "phase": phase,
+                "parameters": candidate.to_dict(),
+                "compliance_rate": 0.8,
+                "kl_divergence": 0.05,
+            }
+        )
