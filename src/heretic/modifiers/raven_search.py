@@ -14,6 +14,7 @@ from heretic.config import QuantizationMethod, SingleDatasetSpecification
 from heretic.modifiers.raven import Settings as RavenSettings
 from heretic.modifiers.raven import (
     Raven,
+    attention_streams,
     fit_coefficients,
     opening_score,
     residual_contrasts,
@@ -68,12 +69,13 @@ def window_shortlist(scores, intervals, layers, sources, limit, source_scores):
 
 
 def capture(model, modules, prompts, *, guard_offset=None):
-    layers = model.get_layers()
-    streams = all(
-        getattr(layers[i], "attn_hyper_connection", None) is not None for i in modules
-    )
+    streams = bool(attention_streams(model, modules))
     return capture_base(
-        model, modules, prompts, streams=streams, guard_offset=guard_offset
+        model,
+        modules,
+        prompts,
+        streams=streams,
+        guard_offset=guard_offset if streams else None,
     )
 
 
@@ -179,6 +181,10 @@ class RavenSearch(Raven):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        if "screen_windows" not in cfg.model_fields_set and attention_streams(
+            model, self.modules
+        ):
+            cfg.screen_windows = True
         if cfg.adaptive and "screen_windows" not in cfg.model_fields_set:
             scorers = {
                 s.plugin.rsplit(".", 1)[-1]
@@ -584,6 +590,8 @@ class RavenSearch(Raven):
         ]
         self.discovery = {
             "method": "held_out_windows",
+            "residual_streams": int(streams.injection.shape[-1]) if streams else 1,
+            "guard_offset": self.settings.guard_offset if streams else None,
             "sources": sources,
             "writers": layers,
             "intervals": len(intervals),

@@ -120,6 +120,12 @@ After initialization, `prompt_hashes` identifies the shuffled reference and targ
 
 Each entry in `probe_rows` describes one distinct intervention. Reference rows precede target rows in the gain and KL arrays. Recover the probe score by subtracting the KL penalty times the nonnegative mean reference KL from the mean target gain. The `amounts` mapping gives the actual per-layer coefficients after the norm cap. To reconstruct a trial's pre-rounding weight change, take the selected basis columns and corresponding rows of the cached regression matrix, scale rows after the first by the secondary multiplier, multiply the two factors, then apply the recorded amount. Direct measurements of rounded weight changes remain preferable for comparisons with BF16 checkpoints.
 
+### Detecting parallel streams
+
+RavenSearch checks the decoder layers directly. It recognizes attention outputs at `self_attn.o_proj`, `self_attn.out_proj`, `self_attn.o_b_proj` and `linear_attn.out_proj`. Each selected block must have one independent floating-point projection. For parallel streams each block must also expose either `attn_hyper_connection` (third return value) or `attn_hc` (first return value). The returned injection weights must follow the prompt positions and match the stream count of the block residual. Calibration checks this on the same forward passes used for fitting.
+
+These connections enable window screening automatically unless `screen_windows` is set explicitly. Mixed coverage and invalid injection shapes stop calibration. Ordinary single-stream models skip the stream guard. The discovery report records `residual_streams` and the effective `guard_offset`. A compatible layout establishes that the fit can run. Its effect still needs measurement on each checkpoint.
+
 ### Optional earlier position for parallel streams
 
 With `screen_windows = true`, set `guard_offset` to an earlier token index from the end of each rendered prompt (at most −2). Omit it to keep boundary-only calibration. Check the tokenizer and response prefix before choosing an offset. For Qwen4 with reasoning off and no response prefix, −8 selected the last user token in the position study.

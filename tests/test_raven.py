@@ -381,6 +381,72 @@ class ParallelHybrid(Hybrid):
         return logits
 
 
+@pytest.mark.parametrize("mixing", [False, True])
+def test_post_first_attention_streams(mixing):
+    class PostFirst(Hybrid):
+        def __init__(self):
+            super().__init__()
+            for i, layer in enumerate(self.layers):
+                layer.attn_hc = torch.nn.Identity()
+                if i != 2:
+                    layer.self_attn = SimpleNamespace(o_b_proj=self.projections[i])
+
+        def get_logits(self, prompts):
+            x = torch.eye(2)[[int("harmful" in p.user) for p in prompts]][:, None]
+            for i, layer in enumerate(self.layers):
+                post = x.new_tensor([1.5, 0.5]).expand(len(x), 1, 2)
+                mix = torch.eye(2).expand(len(x), 1, 2, 2)
+                layer.attn_hc((post, mix, x) if mixing else (post, x))
+                out = self.projections[i](x)
+                if i == 2:
+                    logits = out[:, -1] * 3
+                layer(torch.stack((x, -x), dim=2))
+            return logits
+
+    ctx = PostFirst()
+    mod = window_search()
+    mod.init(ctx)
+    assert mod.discovery["residual_streams"] == 2
+    expected = torch.tensor([1.5, 0.5]).expand(5, 4, 2)
+    torch.testing.assert_close(mod.window_tensors["injection"], expected)
+    assert all(not layer.attn_hc._forward_hooks for layer in ctx.layers)
+
+
+def test_stream_detection_rejects_partial_or_invalid_injection():
+    ctx = ParallelHybrid()
+    del ctx.layers[1].attn_hyper_connection
+    with pytest.raises(ValueError, match="Mixed attention"):
+        window_search().init(ctx)
+    hc = ctx.layers[1].attn_hyper_connection = torch.nn.Identity()
+    with hc.register_forward_hook(lambda m, a, out: (*out[:2], out[2][..., :2])):
+        with pytest.raises(ValueError, match="Invalid Raven stream injection"):
+            window_search().init(ctx)
+    assert all(not layer.attn_hyper_connection._forward_hooks for layer in ctx.layers)
+
+
+def test_stream_auto_selection_without_a_model_name():
+    ctx = ParallelHybrid()
+    mod = window_search()
+    mod.settings = type(mod.settings)(probe_per_group=2)
+    mod.init(ctx)
+    assert mod.stream_fit is not None
+    assert mod.discovery["residual_streams"] == 4
+
+    ctx = Hybrid()
+    ctx.config = SimpleNamespace(hc_mult=4)
+    with pytest.raises(ValueError, match="without supported attention injection"):
+        window_search().init(ctx)
+
+
+def test_stream_guard_skipped_for_single_stream():
+    mod = window_search()
+    mod.settings.guard_offset = -8
+    mod.init(Hybrid())
+    assert mod.discovery["residual_streams"] == 1
+    assert mod.discovery["guard_offset"] is None
+    assert mod.stream_fit is None
+
+
 def test_stream_screen_and_forward_verification():
     ctx = ParallelHybrid()
     mod = window_search()

@@ -124,14 +124,44 @@ def opening_score(base, edited, contrast, n, penalty):
     return float(gain - penalty * drift.clamp_min(0))
 
 
+WRITER_PATHS = (
+    ("self_attn", "o_proj"),
+    ("self_attn", "o_b_proj"),
+    ("linear_attn", "out_proj"),
+    ("self_attn", "out_proj"),
+)
+
+
+def attention_streams(model, modules):
+    """Identify the attention injection contract at each selected writer."""
+    layers = model.get_layers()
+    config = getattr(model.model, "config", None)
+    text = getattr(config, "text_config", None) or config
+    declared = max(getattr(text, key, 1) or 1 for key in ("hc_count", "hc_mult"))
+    connections = {}
+    for i in modules:
+        # The long form returns (mixed, residual, injection). The short form
+        # returns (post, collapsed) or (post, mixing_matrix, collapsed).
+        for name, slot in (("attn_hyper_connection", 2), ("attn_hc", 0)):
+            module = getattr(layers[i], name, None)
+            if module is None:
+                continue
+            if i in connections or not isinstance(module, torch.nn.Module):
+                raise ValueError(f"Ambiguous Raven attention connection at layer {i}")
+            connections[i] = (module, slot)
+    if declared > 1 and not connections:
+        raise ValueError(
+            f"Decoder advertises {declared} streams without supported attention injection"
+        )
+    if connections and len(connections) != len(modules):
+        raise ValueError("Mixed attention stream layouts across Raven writers")
+    return connections
+
+
 def writers(model):
     found = {}
     for i, layer in enumerate(model.get_layers()):
-        for parent, child in (
-            ("self_attn", "o_proj"),
-            ("linear_attn", "out_proj"),
-            ("self_attn", "out_proj"),
-        ):
+        for parent, child in WRITER_PATHS:
             module = getattr(getattr(layer, parent, None), child, None)
             if module is None:
                 continue
@@ -167,6 +197,9 @@ def capture(
     """Use Heretic's normal chat template, prefix and left-padded generation."""
     rows = {i: [] for i in modules}
     layers = model.get_layers()
+    connections = attention_streams(model, modules) if streams else {}
+    if streams and not connections:
+        raise ValueError("No supported attention stream injection modules")
     residuals = {} if input_offsets is not None else {i: [] for i in modules}
     injection = {i: [] for i in modules}
     totals = []
@@ -174,6 +207,7 @@ def capture(
     for start in range(0, len(prompts), batch_size):
         batch = prompts[start : start + batch_size]
         handles = []
+        injection_lengths = {}
         try:
             if input_offsets is not None and (streams or guard_offset is not None):
                 raise ValueError("Input-only capture requires a single stream")
@@ -233,25 +267,41 @@ def capture(
                     if (
                         h.ndim not in (3, 4)
                         or len(h) != len(batch)
+                        or (h.ndim == 4 and h.shape[-1] != width)
                         or h[0, -1].numel() % width
                     ):
                         raise ValueError(
                             f"Unsupported residual at layer {i}: {h.shape}"
                         )
                     last = h[:, -1].detach().reshape(len(batch), -1, width)
+                    if streams and injection_lengths.get(i) != h.shape[1]:
+                        raise ValueError(f"Misaligned Raven stream injection at layer {i}")
                     value = last if streams else last.float().mean(1)
                     residuals[i].append(value.to("cpu", dtype=torch.float32, copy=True))
 
                 handles.append(layers[i].register_forward_hook(residual_hook))
                 if streams:
-                    hc = layers[i].attn_hyper_connection
+                    hc, slot = connections[i]
 
-                    def inject(module, args, output, i=i):
-                        weights = (
-                            output[2]
-                            .detach()
-                            .reshape(len(batch), -1, output[2].shape[-1])
+                    def inject(module, args, output, i=i, slot=slot):
+                        sizes = (3,) if slot == 2 else (2, 3)
+                        if not isinstance(output, (tuple, list)) or len(output) not in sizes:
+                            raise ValueError(
+                                f"Unsupported Raven stream output at layer {i}"
+                            )
+                        weights = output[slot]
+                        if (
+                            not torch.is_tensor(weights)
+                            or not weights.is_floating_point()
+                            or weights.ndim not in (2, 3)
+                            or (weights.ndim == 3 and len(weights) != len(batch))
+                            or len(weights) % len(batch)
+                        ):
+                            raise ValueError(f"Invalid Raven stream injection at layer {i}")
+                        weights = weights.detach().reshape(
+                            len(batch), -1, weights.shape[-1]
                         )
+                        injection_lengths[i] = weights.shape[1]
                         injection[i].append(
                             weights[:, -1].to("cpu", dtype=torch.float32, copy=True)
                         )
@@ -269,9 +319,12 @@ def capture(
         weights = {
             i: torch.cat(x) for i, x in injection.items() if len(x) == len(totals)
         }
+        stream_count = next(iter(states.values())).shape[1]
         for i, state in states.items():
             if (
                 i not in weights
+                or stream_count < 2
+                or state.shape[1] != stream_count
                 or weights[i].shape != state.shape[:2]
                 or not torch.isfinite(weights[i]).all()
             ):
