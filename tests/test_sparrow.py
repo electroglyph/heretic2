@@ -962,3 +962,67 @@ def test_single_stream_preservation_and_peak_windows():
     assert not torch.equal(
         mod.preservation_bank[1, 4, p.ridge, 1], mod.preservation_bank[2, 4, p.ridge, 1]
     )
+
+
+def test_adaptive_finalists_deduplicate_and_reset(monkeypatch):
+    ctx = Hybrid()
+    mod = window_search()
+    mod.init(ctx)
+    p = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    from dataclasses import replace
+
+    # Saturated strengths produce the same actual edit.
+    def proposals(rows, limit):
+        for strength in (100.0, 200.0, 0.1, 0.2):
+            yield "discovery", None, replace(p, strength=strength)
+
+    monkeypatch.setattr(mod, "_adaptive_candidates", proposals)
+    values = iter([(1.0, 0.1), (0.75, 0.09), (0.75, 0.04), (0.0, 0.5), (1.0, 0.01)])
+
+    def evaluate(seed):
+        rate, kl = next(values)
+        return {"compliance_rate": rate, "kl_divergence": kl}
+
+    result = mod.adaptive_search(
+        ctx, evaluate, budget=3, max_kld=0.1, seed=1, repeat_seeds=[2, 2]
+    )
+    assert result["duplicates"] == 1
+    assert result["winner"]["trial"] == 3
+    assert [row["trial"] for row in result["confirmations"]] == [3, 2]
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+    with pytest.raises(StopIteration):
+        mod.adaptive_search(ctx, evaluate, budget=1, max_kld=0.1, seed=1)
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+def test_adaptive_sparse_omission_and_ineligible_search():
+    ctx = Hybrid()
+    mod = window_search()
+    mod.init(ctx)
+    mod.modules = {i: mod.modules[i] for i in (0, 2, 4)}
+    p = mod.parameters_class(4, mod.ridges[0], 1, 2, 2, 2, 0.3, 1.0, 1.0, 1.0)
+    mod.nominees = [{"parameters": p.to_dict()}]
+    rows = [
+        {
+            "parameters": p.to_dict(),
+            "phase": "discovery",
+            "trial": 1,
+            "compliance_rate": 0.5,
+            "kl_divergence": 0.2,
+        }
+    ]
+    child = next(
+        q for phase, _, q in mod._adaptive_candidates(rows, 0.1) if phase == "endpoint"
+    )
+    assert mod.window_amounts(child) == pytest.approx(
+        {i: mod.window_amounts(p)[i] for i in (0, 2)}
+    )
+    report = mod.adaptive_search(
+        ctx,
+        lambda seed: {"compliance_rate": 1.0, "kl_divergence": 0.1},
+        budget=5,
+        max_kld=0.1,
+        seed=1,
+        repeat_seeds=[2],
+    )
+    assert report["winner"] is None and not report["confirmations"]

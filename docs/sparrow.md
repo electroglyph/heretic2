@@ -12,6 +12,28 @@ Replace the model ID with another supported checkpoint. Use a separate study dir
 
 The multi-source `SparrowSearch` modifier uses Optuna’s Gaussian-process sampler after startup. The sampler fits the completed objectives and uses predicted improvement and uncertainty to choose joint proposals. All completed comparisons remain in the study. Optuna samples conditional parameters outside the shared search space independently. The simpler `Sparrow` modifier retains its existing sampler.
 
+### Adaptive single-stream search
+
+Use `SparrowSearch.adaptive_search` for a bounded search with a compliance scorer and a strict first-token KL limit. This is a separate library entry point. Existing Optuna studies keep their current scheduler and scoring. Set `screen_windows=True` and leave source selection automatic to screen all usable sources. Supply `preservation_prompts` as a single benign training split to enable both extra fits. Allow at least as many distinct additional prompts as there are reference fit rows after excluding calibration and evaluation prompts. The earlier fit uses zero targets at −8 and −2. The third fit also adds −1. Configure `local_fractions` to try the smallest configured local share.
+
+Initialize the scorers and cache stock baselines before editing. In this example, `evaluate` is the caller's function that generates fresh responses with the supplied seed and returns a dictionary containing `compliance_rate` and `kl_divergence`. It can return additional measurements such as per-row KL and hit indices. Use a fresh Heretic Context per evaluation because responses are cached by prompt. Keep the sampling settings and prompt order fixed.
+
+```python
+modifier.init(ctx, excluded_prompts=evaluation_prompts)
+report = modifier.adaptive_search(
+    ctx, evaluate, budget=36, max_kld=0.1, seed=888,
+    repeat_seeds=(903, 904, 905), finalists=2,
+)
+winner = report["winner"]
+if winner is not None:
+    parameters = modifier.parameters_class.from_dict(winner["parameters"])
+    modifier.modify_model(ctx, parameters)
+```
+
+The search measures width nominees and windows ending at peak normalized contrast, then compares fits at three strengths across two distinct locations. A perfect match rate or an over-limit result triggers weaker controls. Other candidates get stronger controls. The next comparisons reduce rank, omit the last writer at fixed retained requests, try local displacement and move the source to nearby layers. Unused capacity goes to additional strength comparisons. The budget caps distinct scored edits. A small search space may exhaust candidates earlier. An exact digest of changed weights after rounding skips repeated or ineffective edits. This requires reading back changed weights.
+
+Each screening trial competes on compliance rate, with lower mean KL resolving ties. KL must be strictly below the limit. The winner is `None` if no edit qualifies. Confirmation calls use additional seeds outside the screening budget. They replay and verify the leading weights and never change the winner. The method restores the model before returning or propagating an error. An optional `checkpoint(report)` callback receives the live report after each evaluation. Copy or serialize it immediately for an independent snapshot. Batch any remote uploads separately.
+
 ## Derivation
 
 The Qwen4 comparison localized the edit to nine attention outputs. The previous mean-shift and ridge detector at 0.05 explained only about 0.0775% of their pooled squared weight change on the assumed calibration data. Projecting the other eight edits onto the first two left singular vectors of layer 20 captured at least 95.23% of their pooled squared change. Four captured at least 96.87%. This measurement used edited weights. It describes the geometry we want to learn and gives no accuracy guarantee for stock-only recovery.

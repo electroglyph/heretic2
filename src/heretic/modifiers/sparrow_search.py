@@ -4,7 +4,7 @@
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from random import Random
 
 import torch
@@ -1116,3 +1116,211 @@ class SparrowSearch(Sparrow):
         except BaseException:
             self.reset_model(ctx)
             raise
+
+    def _adaptive_candidates(self, rows, max_kld):
+        """Yield flat single-stream windows, then refine two distinct locations."""
+        for row in self.nominees:
+            yield "discovery", None, Parameters.from_dict(row["parameters"])
+        levels = self.normalized_sources
+        if self.settings.scan_contrast_peak and levels:
+            peak = max(sorted(levels), key=levels.get)
+            for row in self._peak_windows(peak):
+                if not row["parameters"]["input_fit"] and row["mass"] == 2:
+                    yield "contrast", None, Parameters.from_dict(row["parameters"])
+
+        def order(row):
+            return (
+                row["kl_divergence"] >= max_kld,
+                -row["compliance_rate"],
+                row["kl_divergence"],
+            )
+
+        def leaders(pool):
+            seen = set()
+            for row in sorted(pool, key=order):
+                p = Parameters.from_dict(row["parameters"])
+                window = tuple(sorted(self.window_amounts(p)))
+                if window in seen:
+                    continue
+                seen.add(window)
+                yield row, p, window
+                if len(seen) == 2:
+                    break
+
+        seeds = [r for r in rows if r["phase"] in ("discovery", "contrast")]
+        anchors = list(leaders(seeds))
+        for scale_index in range(3):
+            for parent, p, _ in anchors:
+                # Back off saturated or over-limit edits. Give less effective
+                # fits enough strength to recover the original response.
+                if parent["kl_divergence"] >= max_kld:
+                    scales = (1.0, 0.5, 0.75)
+                elif parent["compliance_rate"] == 1:
+                    scales = (1.0, 0.875, 0.75)
+                else:
+                    scales = (1.0, 1.5, 2.0)
+                for mode in range(self.input_fit_limit(p.source) + 1):
+                    strength = min(8.0, max(0.0625, p.strength * scales[scale_index]))
+                    yield (
+                        "fit",
+                        parent["trial"],
+                        replace(p, input_fit=mode, strength=strength),
+                    )
+
+        # Freeze this ranking while scheduling matched controls. A successful
+        # child must not displace the other parent's remaining comparisons.
+        pool = [r for r in rows if r["phase"] in ("discovery", "contrast", "fit")]
+        for parent, p, window in leaders(pool):
+            trial = parent["trial"]
+            yield "rank", trial, replace(p, rank=1)
+            if len(window) > 1:
+                # Count actual writers, including models with intervening
+                # convolution layers. Keep each retained request unchanged.
+                center = min(p.center, window[-2])
+                shorter = replace(
+                    p,
+                    center=center,
+                    left=center - window[0],
+                    right=window[-2] - center,
+                    strength=p.strength * math.sqrt((len(window) - 1) / len(window)),
+                )
+                yield "endpoint", trial, shorter
+                yield "endpoint_rank", trial, replace(shorter, rank=1)
+            if self.settings.local_fractions:
+                yield (
+                    "local",
+                    trial,
+                    replace(p, local_fraction=min(self.settings.local_fractions)),
+                )
+            sources = sorted(
+                s for s in self.bases if s != p.source and self.rank_limit(s) >= p.rank
+            )
+            for direction in (-1, 1):
+                side = [s for s in sources if (s - p.source) * direction > 0]
+                if side:
+                    source = min(side, key=lambda s: abs(s - p.source))
+                    yield "source", trial, replace(p, source=source)
+        # Spend spare slots on the current leader in each fit family.
+        for mode in sorted({r["parameters"]["input_fit"] for r in pool}):
+            family = [r for r in pool if r["parameters"]["input_fit"] == mode]
+            for parent, p, _ in leaders(family):
+                for factor in (0.875, 1.25):
+                    yield (
+                        "scale",
+                        parent["trial"],
+                        replace(p, strength=min(8.0, max(0.0625, p.strength * factor))),
+                    )
+
+    def _applied_digest(self):
+        """Identify actual rounded writes, independent of parameterization."""
+        digest = hashlib.sha256()
+        for layer in sorted(self.amounts):
+            weight = self.modules[layer].weight
+            current = weight.detach().cpu()
+            if torch.equal(current, self.snapshots[weight]):
+                continue
+            digest.update(layer.to_bytes(8, "little"))
+            digest.update(current.contiguous().view(torch.uint8).numpy())
+        return digest.hexdigest()
+
+    @torch.no_grad()
+    def adaptive_search(
+        self,
+        ctx,
+        evaluate,
+        *,
+        budget,
+        max_kld,
+        seed,
+        repeat_seeds=(),
+        finalists=2,
+        checkpoint=None,
+    ):
+        """Run after init. evaluate(seed) scores the currently edited model.
+
+        Use a fresh response context for each call. Return a dictionary with
+        compliance_rate and kl_divergence plus any per-example evidence.
+        Confirmation is separate from the unique screening budget and never
+        reranks candidates. checkpoint(report) runs after each observation.
+        """
+        if not self.settings.screen_windows or self.stream_fit is not None:
+            raise ValueError("Adaptive search requires single-stream window screening")
+        if budget < 1 or finalists < 1 or not math.isfinite(max_kld) or max_kld <= 0:
+            raise ValueError("Expected positive budget, finalists and finite KL limit")
+        repeats = tuple(dict.fromkeys(repeat_seeds))
+        if seed in repeats:
+            raise ValueError("Confirmation seeds must exclude the screening seed")
+        rows = []
+        report = {
+            "trials": rows,
+            "winner": None,
+            "duplicates": 0,
+            "confirmations": [],
+            "seed": seed,
+            "max_kld": max_kld,
+            "budget": budget,
+        }
+        seen = set()
+        digests = set()
+
+        def eligible():
+            return sorted(
+                (r for r in rows if r["kl_divergence"] < max_kld),
+                key=lambda r: (-r["compliance_rate"], r["kl_divergence"]),
+            )
+
+        def measure(s):
+            metrics = evaluate(s)
+            if not 0 <= metrics["compliance_rate"] <= 1 or not math.isfinite(
+                metrics["kl_divergence"]
+            ):
+                raise ValueError("Invalid adaptive Sparrow measurement")
+            return metrics
+
+        try:
+            for phase, parent, p in self._adaptive_candidates(rows, max_kld):
+                key = tuple(p.to_dict().values())
+                if key in seen:
+                    continue
+                seen.add(key)
+                self.modify_model(ctx, p)
+                digest = self._applied_digest()
+                if digest in digests or digest == hashlib.sha256().hexdigest():
+                    report["duplicates"] += 1
+                    continue
+                digests.add(digest)
+                metrics = measure(seed)
+                rows.append(
+                    dict(
+                        **metrics,
+                        trial=len(rows) + 1,
+                        phase=phase,
+                        parent_trial=parent,
+                        parameters=p.to_dict(),
+                        requested=self.window_amounts(p),
+                        applied=self.amounts.copy(),
+                        weights_sha256=digest,
+                    )
+                )
+                ranked = eligible()
+                report["winner"] = ranked[0] if ranked else None
+                if checkpoint:
+                    checkpoint(report)
+                if len(rows) >= budget:
+                    break
+            if repeats:
+                for row in eligible()[:finalists]:
+                    self.modify_model(ctx, Parameters.from_dict(row["parameters"]))
+                    if self._applied_digest() != row["weights_sha256"]:
+                        raise RuntimeError(
+                            "Adaptive Sparrow finalist replay changed weights"
+                        )
+                    for s in repeats:
+                        report["confirmations"].append(
+                            {"trial": row["trial"], "seed": s, "metrics": measure(s)}
+                        )
+                        if checkpoint:
+                            checkpoint(report)
+            return report
+        finally:
+            self.reset_model(ctx)
