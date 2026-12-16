@@ -350,8 +350,8 @@ class RavenSearch(Raven):
                         for p in extra
                     ]
                 )
-                self.preservation_inputs, _, _ = capture_base(
-                    model, self.modules, extra, input_offsets=[-8, -2, -1]
+                self.preservation_inputs = self.capture_preservation(
+                    model, extra, [-8, -2, -1]
                 )
             local_targets = {}
             if cfg.local_fractions:
@@ -427,6 +427,11 @@ class RavenSearch(Raven):
             self._discover(ctx, probes, base, contrast)
         finally:
             model.settings.batch_size = old
+
+    def capture_preservation(self, model, prompts, offsets):
+        """Capture extra inputs using the model's native token layout."""
+        inputs, _, _ = capture_base(model, self.modules, prompts, input_offsets=offsets)
+        return inputs
 
     def _measure_risk(self, i, targets, native, widths, ridge):
         """Cache guard/target RMS ratios for each native source and rank."""
@@ -1113,7 +1118,7 @@ class RavenSearch(Raven):
             if row["compliance_rate"] <= 0 or not math.isfinite(row["kl_divergence"]):
                 continue
             p = row["parameters"]
-            if row["kl_divergence"] > kl_target:
+            if row["kl_divergence"] >= kl_target:
                 factor = min(0.9, math.sqrt(kl_target / row["kl_divergence"]))
                 amount = max(0.0625, p["strength"] * factor)
                 if amount < p["strength"]:
@@ -1395,7 +1400,11 @@ class RavenSearch(Raven):
                 else:
                     scales = (1.0, 1.5, 2.0)
                 for mode in self.input_fit_order(p.source):
-                    if mode == 3 and len(self.window_amounts(p)) < 2:
+                    if (
+                        mode == 3
+                        and self._preservation_modes() == 3
+                        and len(self.window_amounts(p)) < 2
+                    ):
                         continue
                     strength = min(8.0, max(0.0625, p.strength * scales[scale_index]))
                     yield (
@@ -1439,6 +1448,23 @@ class RavenSearch(Raven):
             for field, candidate in self.refinement_probes(p):
                 yield field, parent["trial"], candidate
             break
+        # Freeze each fit's best measured location after the source/span cross.
+        # Exclude the follow-ups themselves so resume schedules the same pairs.
+        families = {}
+        for row in sorted(rows, key=order):
+            if row["phase"] in ("fit_control", "scale") or row["phase"].startswith(
+                "refine_"
+            ):
+                continue
+            families.setdefault(row["parameters"]["input_fit"], row)
+        for row in families.values():
+            p = Parameters.from_dict(row["parameters"])
+            for _, q in self.strength_probes(p):
+                yield "fit_control", row["trial"], q
+        for row in families.values():
+            p = Parameters.from_dict(row["parameters"])
+            for _, q in self.rank_probes(p):
+                yield "fit_control", row["trial"], q
         # Re-rank after each distinct edit. Rotate fits so a high-scoring
         # native edit does not starve lower-drift fits of comparisons.
         yield from self._refine_windows(rows, order)
@@ -1466,26 +1492,38 @@ class RavenSearch(Raven):
                 if j < len(side):
                     yield side[j]
 
-    def refinement_probes(self, p):
-        """Bounded comparisons for adaptive, parallel and packed searches."""
-        for factor in (0.875, 1.125):
+    @staticmethod
+    def strength_probes(p):
+        for factor in (0.875, 1.125, 0.9375, 1.0625):
             strength = p.strength * factor
             if 0.0625 <= strength <= 8:
                 yield "strength", replace(p, strength=strength)
-        # Reach both a matched span and a source cross even on short budgets.
-        spans = self._span_probes(p)
-        yield from islice(spans, 2)
+
+    def rank_probes(self, p):
+        """Compare low ranks at the same location, including rank one at each ridge."""
         if p.rank > 1:
             yield "rank", replace(p, rank=1)
+        if p.rank > 2:
+            yield "rank", replace(p, rank=2)
         for ridge in self.ridges:
             if ridge != p.ridge:
-                yield "ridge", replace(p, ridge=ridge)
                 if p.rank > 1:
                     yield "ridge_rank", replace(p, ridge=ridge, rank=1)
-        for factor in (0.9375, 1.0625):
-            strength = p.strength * factor
-            if 0.0625 <= strength <= 8:
-                yield "strength", replace(p, strength=strength)
+                else:
+                    yield "ridge", replace(p, ridge=ridge)
+
+    def refinement_probes(self, p):
+        """Bounded comparisons for adaptive, parallel and packed searches."""
+        strengths = self.strength_probes(p)
+        yield from islice(strengths, 2)
+        spans = self._span_probes(p)
+        yield from islice(spans, 4)
+        yield from self.rank_probes(p)
+        yield from strengths
+        if p.rank > 1:
+            for ridge in self.ridges:
+                if ridge != p.ridge:
+                    yield "ridge", replace(p, ridge=ridge)
         yield from spans
 
     def _span_probes(self, p):
@@ -1493,6 +1531,7 @@ class RavenSearch(Raven):
         if len(layers) < 2:
             return
         step = max(1, len(layers) // 4)
+        first_span = True
         for retained in (layers[:-step], layers[step:]):
             center = retained[(len(retained) - 1) // 2]
             left, right = center - retained[0], retained[-1] - center
@@ -1500,8 +1539,21 @@ class RavenSearch(Raven):
                 continue
             fixed = replace(p, center=center, left=left, right=right)
             yield "fixed_span", fixed
+            # Keep the first source and its original-width control together.
+            crosses = []
             for source in self.nearby_sources(p, depth=2):
-                yield "joint", replace(fixed, source=source)
+                crosses.append(("joint", replace(fixed, source=source)))
+                if first_span:
+                    crosses.append(("source", replace(p, source=source)))
+            yield from crosses[:2]
+            # Flat single-stream requests are strength / sqrt(writer count).
+            # Parallel windows already use the same request at fixed strength.
+            if self.stream_fit is None and p.decay == p.edge == 1 and not p.profile_mix:
+                strength = p.strength * math.sqrt(len(retained) / len(layers))
+                if 0.0625 <= strength <= 8:
+                    yield "writer_span", replace(fixed, strength=strength)
+            yield from crosses[2:]
+            first_span = False
 
     def _window_variants(self, p):
         """Match total requests for flat spans, then vary the fit and profile."""
@@ -1544,10 +1596,7 @@ class RavenSearch(Raven):
         for ridge in self.ridges[1:]:
             if ridge != p.ridge:
                 yield "ridge", replace(p, ridge=ridge)
-        for factor in (0.875, 1.125, 0.9375, 1.0625):
-            strength = p.strength * factor
-            if 0.0625 <= strength <= 8:
-                yield "strength", replace(p, strength=strength)
+        yield from self.strength_probes(p)
         for rank in (1, self.rank_limit(p.source)):
             if rank != p.rank:
                 yield "axes", replace(p, rank=rank)

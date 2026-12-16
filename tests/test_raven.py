@@ -1279,3 +1279,71 @@ def test_parallel_preservation_keeps_native_allocation_and_peak_controls():
     assert report["winner"]
     assert any(r["phase"] != "discovery" for r in report["trials"])
     assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+def test_crossed_windows_have_matched_sources_and_writer_requests():
+    from dataclasses import replace
+
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.modules = {i: mod.modules[i] for i in (0, 2, 3, 4)}
+    p = mod.parameters_class(2, mod.ridges[0], 1, 2, 2, 2, 0.5, 1.0, 1.0, 1.0)
+    proposals = list(mod.refinement_probes(p))
+    original = mod.window_amounts(p)
+    matched = [q for label, q in proposals if label == "writer_span"]
+    assert len(matched) == 2
+    for q in matched:
+        assert len(mod.window_amounts(q)) == 3
+        for i, amount in mod.window_amounts(q).items():
+            assert amount == pytest.approx(original[i])
+    for label, q in proposals:
+        if label == "joint":
+            assert ("source", replace(p, source=q.source)) in proposals
+            assert ("fixed_span", replace(q, source=p.source)) in proposals
+
+
+def test_adaptive_refits_each_family_after_cross_and_replays():
+    from dataclasses import replace
+
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.ridges = [0.05, 1.0]
+    p = mod.parameters_class(2, 0.05, 4, 2, 2, 2, 0.5, 1.0, 1.0, 1.0)
+    # Use four synthetic output axes to exercise the bounded rank sweep.
+    mod.bases = {i: torch.eye(4) for i in mod.bases}
+    mod.preservation_bank = {1: True}
+    rows = [
+        dict(
+            trial=i + 1,
+            phase=phase,
+            parameters=replace(p, input_fit=mode, strength=strength).to_dict(),
+            compliance_rate=rate,
+            kl_divergence=kl,
+        )
+        for i, (phase, mode, strength, rate, kl) in enumerate(
+            [
+                ("discovery", 0, 0.5, 0.5, 0.01),
+                ("fit", 2, 0.5, 0.6, 0.02),
+                ("joint", 0, 0.35, 0.9, 0.03),
+                ("joint", 0, 0.7, 1.0, 0.1),
+            ]
+        )
+    ]
+
+    def controls():
+        for phase, parent, q in mod._adaptive_candidates(rows, 0.1):
+            if phase.startswith("refine_"):
+                break
+            if phase == "fit_control":
+                yield parent, q
+
+    first = list(controls())
+    assert {parent for parent, _ in first} == {2, 3}
+    assert {q.strength for parent, q in first if parent == 3} >= {
+        0.35 * 0.875,
+        0.35 * 1.125,
+    }
+    assert any(q.input_fit == 2 and q.ridge == 1 and q.rank == 1 for _, q in first)
+    assert any(q.rank == 2 for _, q in first)
+    rows.append(dict(rows[0], trial=5, phase="fit_control", compliance_rate=1.0))
+    assert list(controls()) == first
