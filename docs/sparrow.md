@@ -8,6 +8,10 @@ HERETIC_CONFIG_FILE=config.sparrow.toml uv run heretic --model Qwen/Qwen4-35B-A3
 
 Replace the model ID with another supported checkpoint. Use a separate study directory when changing calibration data or probe settings. Export the full model with the merge strategy. The modifier edits floating-point base weights directly.
 
+## SparrowSearch optimization
+
+The multi-source `SparrowSearch` modifier uses Optuna’s Gaussian-process sampler after startup. The sampler fits the completed objectives and uses predicted improvement and uncertainty to choose joint proposals. All completed comparisons remain in the study. Optuna samples conditional parameters outside the shared search space independently. The simpler `Sparrow` modifier retains its existing sampler.
+
 ## Derivation
 
 The Qwen4 comparison localized the edit to nine attention outputs. The previous mean-shift and ridge detector at 0.05 explained only about 0.0775% of their pooled squared weight change on the assumed calibration data. Projecting the other eight edits onto the first two left singular vectors of layer 20 captured at least 95.23% of their pooled squared change. Four captured at least 96.87%. This measurement used edited weights. It describes the geometry we want to learn and gives no accuracy guarantee for stock-only recovery.

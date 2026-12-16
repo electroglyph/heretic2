@@ -21,6 +21,7 @@ from heretic.modifiers.sparrow import (
     writers,
 )
 from heretic.modifiers.sparrow import capture as capture_base
+from heretic.modifiers.sparrow_sampler import SparrowSampler
 from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
 from heretic.utils import print
 
@@ -125,6 +126,7 @@ class Parameters:
 class SparrowSearch(Sparrow):
     settings: Settings
     parameters_class = Parameters
+    sampler_class = SparrowSampler
 
     @torch.no_grad()
     def init(self, ctx):

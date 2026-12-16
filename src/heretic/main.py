@@ -753,7 +753,11 @@ def run():
 
     if not reproduction_mode:
         study = optuna.create_study(
-            sampler=TPESampler(
+            sampler=modifier.sampler_class(
+                seed=settings.seed, n_startup_trials=settings.n_startup_trials
+            )
+            if hasattr(modifier, "sampler_class")
+            else TPESampler(
                 n_startup_trials=settings.n_startup_trials,
                 n_ei_candidates=128,
                 multivariate=True,
