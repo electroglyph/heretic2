@@ -9,7 +9,7 @@ probe_per_group = 8
 rank = 4
 # source_layer = 24  # Optional zero-based override. Automatic by default.
 ridge = 0.05
-kl_penalty = 0.5
+kl_penalty = 0.0
 max_relative_norm = 0.4
 
 [modifier.Sparrow.good_prompts]

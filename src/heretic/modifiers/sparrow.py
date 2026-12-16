@@ -28,7 +28,7 @@ class Settings(BaseModel):
     rank: int = Field(default=4, ge=1, le=4)
     source_layer: int | None = Field(default=None, ge=0)
     ridge: float = Field(default=0.05, gt=0, allow_inf_nan=False)
-    kl_penalty: float = Field(default=0.5, ge=0, allow_inf_nan=False)
+    kl_penalty: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     max_relative_norm: float = Field(default=0.4, gt=0, allow_inf_nan=False)
 
 
@@ -54,25 +54,37 @@ class Parameters:
         return {k: f"{v:.5g}" for k, v in self.to_dict().items()}
 
 
-def shared_targets(good, bad, rank, source=None):
-    """Estimate a common residual basis and per-prompt displacement coordinates."""
-    directions = {}
-    scores = {}
+def residual_contrasts(good, bad):
+    """Compute layer contrasts and split-half agreement once per calibration."""
+    contrasts, scores = {}, {}
     for i, g in good.items():
         b = bad[i]
         delta = g.mean(0) - b.mean(0)
-        # Cross-half agreement discounts directions specific to a few examples.
-        a = g[::2].mean(0) - b[::2].mean(0)
-        c = g[1::2].mean(0) - b[1::2].mean(0)
         if not torch.isfinite(delta).all():
             raise ValueError(f"Nonfinite Sparrow residual at layer {i}")
+        a = g[::2].mean(0) - b[::2].mean(0)
+        c = g[1::2].mean(0) - b[1::2].mean(0)
+        scores[i] = float(
+            torch.nn.functional.cosine_similarity(a.flatten(), c.flatten(), dim=0)
+        )
         if delta.norm() > 1e-10:
-            directions[i] = delta / delta.norm()
-            scores[i] = float(torch.nn.functional.cosine_similarity(a, c, dim=0))
-    if not scores:
+            contrasts[i] = delta
+    if not contrasts:
         raise ValueError("No residual contrast for Sparrow")
+    return contrasts, scores
+
+
+def shared_targets(good, bad, rank, source=None):
+    """Estimate a common residual basis and per-prompt displacement coordinates."""
+    contrasts, scores = residual_contrasts(good, bad)
     if source is None:
-        source = max(scores, key=scores.get)
+        source = max(contrasts, key=scores.get)
+    directions = {i: d / d.norm() for i, d in contrasts.items()}
+    return source_targets(good, bad, rank, source, directions)
+
+
+def source_targets(good, bad, rank, source, directions):
+    """Fit one source using the normalized directions shared across sources."""
     if source not in directions:
         raise ValueError(f"No usable residual contrast at source layer {source}")
     first = directions[source]

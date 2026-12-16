@@ -801,3 +801,48 @@ def test_input_pairs_respect_budget_and_followups_share_widths():
     history.append(dict(history[0], trial=11, parent_trial=1, parameters=params))
     parent, key, params = next(mod.matched_probes(history, 0.1))
     assert parent["trial"] == 10 and key == "input_fit" and params["input_fit"] == 1
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_window_verification_respects_stream_layout(monkeypatch, parallel):
+    from heretic.modifiers import sparrow_search
+
+    shortlist = sparrow_search.window_shortlist
+    calls = []
+
+    def capture_scores(scores, intervals, layers, sources, limit, source_scores):
+        calls.append(source_scores)
+        return shortlist(scores, intervals, layers, sources, limit, source_scores)
+
+    monkeypatch.setattr(sparrow_search, "window_shortlist", capture_scores)
+    mod = window_search()
+    mod.init(ParallelHybrid() if parallel else Hybrid())
+    assert mod.normalized_sources
+    assert calls == [mod.normalized_sources if parallel else {}]
+    assert mod.settings.kl_penalty == 0
+    for row in mod.probe_rows:
+        assert row["score"] == pytest.approx(
+            sum(row["gain"]) / len(row["gain"]), abs=1e-6
+        )
+        assert len(row["reference_kl"]) == mod.settings.probe_per_group
+
+
+def test_single_stream_contrasts_computed_once(monkeypatch):
+    from heretic.modifiers import sparrow_search
+
+    contrasts = sparrow_search.residual_contrasts
+    calls = []
+
+    def count_contrasts(good, bad):
+        calls.append(len(good))
+        return contrasts(good, bad)
+
+    monkeypatch.setattr(sparrow_search, "residual_contrasts", count_contrasts)
+    mod = window_search()
+    mod.init(Hybrid())
+    assert calls == [5]
+    assert len(mod.bases) == 5
+    mod.settings.source_layer = 3
+    mod.settings.extra_sources = [3, 1, 1]
+    mod.init(Hybrid())
+    assert list(mod.bases) == [3, 1]

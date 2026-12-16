@@ -16,7 +16,8 @@ from heretic.modifiers.sparrow import (
     Sparrow,
     fit_coefficients,
     opening_score,
-    shared_targets,
+    residual_contrasts,
+    source_targets,
     writers,
 )
 from heretic.modifiers.sparrow import capture as capture_base
@@ -184,48 +185,31 @@ class SparrowSearch(Sparrow):
             if not streams and hasattr(rg, "injection"):
                 rg = {i: x.mean(1) for i, x in rg.items()}
                 rb = {i: x.mean(1) for i, x in rb.items()}
-            self.split_agreement = {}
-            for i, g in rg.items():
-                b = rb[i]
-                a = g[::2].mean(0) - b[::2].mean(0)
-                c = g[1::2].mean(0) - b[1::2].mean(0)
-                self.split_agreement[i] = float(
-                    torch.nn.functional.cosine_similarity(
-                        a.flatten(), c.flatten(), dim=0
-                    )
-                )
+            contrasts, self.split_agreement = residual_contrasts(rg, rb)
             self.bases = {}
             targets = []
-            # The most reproducible split-half contrast is the initial direction.
-            # Keep every other nondegenerate source available for interventions.
-            sources = [cfg.source_layer, *cfg.extra_sources]
-            if cfg.source_layer is None and not cfg.extra_sources:
-                sources.extend(
-                    i for i in rg if (rg[i].mean(0) - rb[i].mean(0)).norm() > 1e-10
-                )
+            first = cfg.source_layer
+            if first is None:
+                first = max(contrasts, key=self.split_agreement.get)
+            extra = cfg.extra_sources
+            if cfg.source_layer is None and not extra:
+                extra = list(contrasts)
+            sources = list(dict.fromkeys([first, *extra]))
+            if not streams:
+                directions = {i: d / d.norm() for i, d in contrasts.items()}
             for source in sources:
-                if source in self.bases:
-                    continue
                 if streams:
-                    if source is None:
-                        valid = [
-                            i
-                            for i in rg
-                            if (rg[i].mean(0) - rb[i].mean(0)).norm() > 1e-10
-                        ]
-                        if not valid:
-                            raise ValueError("No stream contrast for Sparrow")
-                        source = max(valid, key=self.split_agreement.get)
-                    if source not in rg:
-                        raise ValueError(f"Unknown Sparrow source {source}")
-                    self.bases[source] = stream_basis(
-                        rg[source].mean(0) - rb[source].mean(0), cfg.rank
-                    )
+                    if source not in contrasts:
+                        raise ValueError(
+                            f"No usable stream contrast at source layer {source}"
+                        )
+                    self.bases[source] = stream_basis(contrasts[source], cfg.rank)
                 else:
-                    i, basis, target = shared_targets(rg, rb, cfg.rank, source)
-                    if i not in self.bases:
-                        self.bases[i] = basis
-                        targets.append(target)
+                    i, basis, target = source_targets(
+                        rg, rb, cfg.rank, source, directions
+                    )
+                    self.bases[i] = basis
+                    targets.append(target)
             self.normalized_sources = (
                 normalized_sources(rg, rb, self.bases) if cfg.screen_windows else {}
             )
@@ -422,7 +406,12 @@ class SparrowSearch(Sparrow):
         # same generation scorer as every other trial.
         source_scores = getattr(self, "normalized_sources", {})
         original, buckets = window_shortlist(
-            scores, intervals, layers, sources, shortlist, source_scores
+            scores,
+            intervals,
+            layers,
+            sources,
+            shortlist,
+            source_scores if streams else {},
         )
 
         def proposal(bucket, j, index):

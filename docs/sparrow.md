@@ -37,7 +37,7 @@ Let g and b be the average stock next-token probabilities on the two fitting gro
 mean_B[(p_edited − p_stock) · c] − kl_penalty × mean_G[KL(p_stock || p_edited)]
 ```
 
-The first term rewards a shift toward reference openings. A large arbitrary change can score poorly. The second term penalizes damage to reference distributions. Calibration costs one pass over fitting prompts plus one baseline and one pass per candidate over the probe set. Peak host memory includes captured inputs and residuals and exact snapshots of the active window.
+The first term rewards a shift toward reference openings. A large arbitrary change can score poorly. The KL penalty defaults to zero. Reference KL remains available for analysis and final selection. A positive explicit penalty also affects discovery. Calibration costs one pass over fitting prompts plus one baseline and one pass per candidate over the probe set. Peak host memory includes captured inputs and residuals and exact snapshots of the active window.
 
 Optuna favors high-scoring centers through log sampling of rank. It searches separate left and right extents up to a quarter of model depth per side, peak strength from 0.25 to 4 and exponential decay from 0.2 to 1 per layer. A zero-width trial isolates the center. Trials store actual layer numbers for replay. Heretic scores the combined model on separate evaluation prompts. The default objectives minimize keyword matches and KL.
 
@@ -100,7 +100,7 @@ The same forward pass captures writer inputs at the answer boundary and the earl
 
 ### Endpoint proposals on parallel streams
 
-When joint verification has two slots in a width bucket, the best ordinary proposal keeps its slot. The second can test a window ending at the source with the largest normalized contrast. The score divides the Frobenius norm of the difference between group means by the root mean square residual norm, weighting both groups equally. Fitting rows alone determine this score. The lower layer wins a tie. Only a finite candidate with that source and endpoint can replace the second proposal. A duplicate or missing candidate leaves the original list intact. The existing forward budget and final scoring rules remain unchanged.
+Single-stream verification keeps the ordinary shortlist in every width bucket. On parallel streams, when joint verification has two slots in a width bucket, the best ordinary proposal keeps its slot. The second can test a window ending at the source with the largest normalized contrast. The score divides the Frobenius norm of the difference between group means by the root mean square residual norm, weighting both groups equally. Fitting rows alone determine this score. The lower layer wins a tie. Only a finite candidate with that source and endpoint can replace the second proposal. A duplicate or missing candidate leaves the original list intact. The existing forward budget and final scoring rules remain unchanged.
 
 The discovery record stores `normalized_sources`, `original_shortlist`, the pre-reranking `verified_shortlist` and the final `nominees`. Actual probe results are in `probe_rows`. Compare the final answers and KL before drawing conclusions about changes in proposal quality.
 
