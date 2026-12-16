@@ -14,6 +14,8 @@ The multi-source `RavenSearch` modifier uses Optuna’s Gaussian-process sampler
 
 ### Adaptive single-stream search
 
+When preservation inputs are available, fit comparisons start with positions −8, −2 and −1, followed by −8 and −2 and then the native fit. Discovery still measures the native seed. Refinement rotates through the available families, starting with the three-position fit. This ordering leaves the parallel-stream fits unchanged.
+
 Fresh single-stream `RavenSearch` CLI studies with one compliance phrase scorer and one KL divergence scorer use adaptive startup by default. Window screening is enabled automatically for these scorers unless explicitly disabled. The scheduler queues one edit at a time, reads completed trials on resume and hands control back to Optuna after the startup budget or candidate list is exhausted. The startup ranking uses `adaptive_max_kld` (default 0.1). The CLI keeps its configured objectives. Set `adaptive = false` to use the previous startup planner. Existing studies, parallel streams and other scorer combinations retain their existing scheduling.
 
 For a standalone bounded search with strict selection and additional confirmation seeds, call `RavenSearch.adaptive_search` directly. Set `screen_windows=True` and leave source selection automatic to screen all usable sources. Supply `preservation_prompts` as a single benign training split to enable both extra fits. Allow at least as many distinct additional prompts as there are reference fit rows after excluding calibration and evaluation prompts. The earlier fit uses zero targets at −8 and −2. The third fit also adds −1. Configure `local_fractions` to try the smallest configured local share.

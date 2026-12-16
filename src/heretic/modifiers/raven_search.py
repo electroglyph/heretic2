@@ -891,10 +891,10 @@ class RavenSearch(Raven):
             return
         # Total requested amount across writers, before the relative norm cap.
         for width, mode, mass in (
+            (4, 2, 2.0),
             (4, 0, 2.0),
             (4, 1, 1.75),
             (4, 1, 2.0),
-            (4, 2, 2.0),
             (4, 0, 1.75),
             (4, 1, 1.0),
             (8, 0, 2.0),
@@ -963,6 +963,12 @@ class RavenSearch(Raven):
         peak = getattr(getattr(self, "stream_fit", None), "peak", None)
         return 0 if peak is None else (2 if source == peak else 1)
 
+    def input_fit_order(self, source):
+        """Prefer three-position preservation without changing stream fit order."""
+        if getattr(self, "preservation_bank", None):
+            return (2, 1, 0)
+        return tuple(range(self.input_fit_limit(source) + 1))
+
     def matched_probes(self, rows, kl_target):
         """Try one change at a time, sharing follow-ups across width scales.
 
@@ -1001,7 +1007,7 @@ class RavenSearch(Raven):
                 if amount < p["strength"]:
                     yield row, "strength", dict(p, strength=amount)
                 # Once the weaker control has run, still compare fits and starts.
-            for mode in range(self.input_fit_limit(p["source"]) + 1):
+            for mode in self.input_fit_order(p["source"]):
                 if mode != p.get("input_fit", 0):
                     yield row, "input_fit", dict(p, input_fit=mode)
             # Vary the start without changing the endpoint or source.
@@ -1265,7 +1271,7 @@ class RavenSearch(Raven):
                     scales = (1.0, 0.875, 0.75)
                 else:
                     scales = (1.0, 1.5, 2.0)
-                for mode in range(self.input_fit_limit(p.source) + 1):
+                for mode in self.input_fit_order(p.source):
                     strength = min(8.0, max(0.0625, p.strength * scales[scale_index]))
                     yield (
                         "fit",
@@ -1376,7 +1382,10 @@ class RavenSearch(Raven):
 
         def proposals():
             ranked = sorted(rows, key=order)
-            modes = sorted({r["parameters"]["input_fit"] for r in ranked})
+            modes = sorted(
+                {r["parameters"]["input_fit"] for r in ranked},
+                reverse=bool(getattr(self, "preservation_bank", None)),
+            )
             offset = sum(r["phase"].startswith("refine_") for r in rows) % len(modes)
             for mode in modes[offset:] + modes[:offset]:
                 for parent in ranked:

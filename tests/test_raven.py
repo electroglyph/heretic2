@@ -1009,9 +1009,20 @@ def test_single_stream_preservation_and_peak_windows():
     assert len(mod.prompt_hashes[2]) == 5
     assert mod.preservation_inputs[0].shape == (5, 3, 2)
     assert mod.input_fit_limit(4) == 2
+    assert mod.input_fit_order(4) == (2, 1, 0)
+    seed = dict(
+        mod.nominees[0],
+        trial=1,
+        phase="discovery",
+        compliance_rate=0.5,
+        kl_divergence=0.05,
+    )
+    candidates = mod._adaptive_candidates([seed], 0.1)
+    assert next(p for phase, _, p in candidates if phase == "fit").input_fit == 2
     plan = mod.plan_startup_windows(12)
     assert plan[0] == mod.nominees[0]
     probes = [row for row in plan if row.get("origin") == "peak_mass"]
+    assert probes[0]["parameters"]["input_fit"] == 2
     assert {row["parameters"]["input_fit"] for row in probes} == {0, 1, 2}
     for row in probes:
         p = mod.parameters_class.from_dict(row["parameters"])
