@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Multi-source Sparrow with cached fits and independently shaped windows."""
+"""Multi-source Raven with cached fits and independently shaped windows."""
 
 import hashlib
 import json
@@ -11,18 +11,18 @@ import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
-from heretic.modifiers.sparrow import Settings as SparrowSettings
-from heretic.modifiers.sparrow import (
-    Sparrow,
+from heretic.modifiers.raven import Settings as RavenSettings
+from heretic.modifiers.raven import (
+    Raven,
     fit_coefficients,
     opening_score,
     residual_contrasts,
     source_targets,
     writers,
 )
-from heretic.modifiers.sparrow import capture as capture_base
-from heretic.modifiers.sparrow_sampler import SparrowSampler
-from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
+from heretic.modifiers.raven import capture as capture_base
+from heretic.modifiers.raven_sampler import RavenSampler
+from heretic.modifiers.raven_streams import StreamFit, stream_basis
 from heretic.utils import print
 
 
@@ -77,7 +77,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
     )
 
 
-class Settings(SparrowSettings):
+class Settings(RavenSettings):
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
     adaptive: bool = True
@@ -160,10 +160,10 @@ def mix_local(basis, coefficients, axis, local, fraction):
     )
 
 
-class SparrowSearch(Sparrow):
+class RavenSearch(Raven):
     settings: Settings
     parameters_class = Parameters
-    sampler_class = SparrowSampler
+    sampler_class = RavenSampler
 
     @torch.no_grad()
     def init(self, ctx, *, excluded_prompts=()):
@@ -171,10 +171,10 @@ class SparrowSearch(Sparrow):
         if self.heretic_settings.quantization != QuantizationMethod.NONE or getattr(
             model.model, "is_quantized", False
         ):
-            raise ValueError("Sparrow requires an unquantized model")
+            raise ValueError("Raven requires an unquantized model")
         self.modules = writers(model)
         if len({m.out_features for m in self.modules.values()}) != 1:
-            raise ValueError("Sparrow requires a common residual width")
+            raise ValueError("Raven requires a common residual width")
         self.snapshots = {}
         self.factors = {}
         self.scores = {}
@@ -195,9 +195,9 @@ class SparrowSearch(Sparrow):
         ) != len(cfg.local_fractions):
             raise ValueError("Local fractions must be distinct and at most one")
         if cfg.norm_profile and len(cfg.norm_profile) % 2 == 0:
-            raise ValueError("Sparrow norm_profile must have an odd number of entries")
+            raise ValueError("Raven norm_profile must have an odd number of entries")
         if cfg.guard_offset is not None and not cfg.screen_windows:
-            raise ValueError("Sparrow guard requires window screening")
+            raise ValueError("Raven guard requires window screening")
         n = cfg.probe_per_group
         groups, probes, seen = [], [], set()
         self.prompt_hashes = []
@@ -373,7 +373,7 @@ class SparrowSearch(Sparrow):
             if cfg.screen_windows:
                 contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
                 if not torch.isfinite(contrast).all():
-                    raise ValueError("Nonfinite Sparrow opening contrast")
+                    raise ValueError("Nonfinite Raven opening contrast")
                 verify = bool(contrast.abs().max() > 0)
                 self._screen_windows(validation, goals, shortlist=2 if verify else 1)
                 if verify:
@@ -381,7 +381,7 @@ class SparrowSearch(Sparrow):
                 return
             contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
             if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
-                raise ValueError("No usable Sparrow opening contrast")
+                raise ValueError("No usable Raven opening contrast")
             base = ctx.get_logits(probes).float().log_softmax(-1).cpu()
             if not torch.isfinite(base).all():
                 raise ValueError("Nonfinite stock probe logits")
@@ -445,7 +445,7 @@ class SparrowSearch(Sparrow):
         baseline = targets.square().flatten(1).sum(1).clamp_min(1e-12)
         streams = getattr(self, "stream_fit", None)
         if not torch.isfinite(targets).all():
-            raise ValueError("Nonfinite Sparrow targets")
+            raise ValueError("Nonfinite Raven targets")
         if streams:
             streams.prepare(self.norms)
             evidence = streams.evidence()
@@ -471,7 +471,7 @@ class SparrowSearch(Sparrow):
             responses = torch.stack(responses).double()
             ratios = torch.stack(ratios).double()
             if not all(torch.isfinite(v).all() for v in (responses, ratios, targets)):
-                raise ValueError("Nonfinite Sparrow window predictions")
+                raise ValueError("Nonfinite Raven window predictions")
             prefix = torch.cat((torch.zeros_like(responses[:1]), responses.cumsum(0)))
             evidence = {
                 "responses": responses.float(),
@@ -525,7 +525,7 @@ class SparrowSearch(Sparrow):
         scores = torch.cat(scores)
         strengths = torch.cat(strengths)
         if not torch.isfinite(scores).any():
-            raise ValueError("No representable Sparrow window fit")
+            raise ValueError("No representable Raven window fit")
         self.window_tensors = {
             "intervals": torch.tensor(intervals),
             "scores": scores.float(),
@@ -597,7 +597,7 @@ class SparrowSearch(Sparrow):
             **seed.to_dict(),
         }
         print(
-            f"* Sparrow screened {len(intervals)} windows. Shortlisted {len(proposals)} windows across {len(buckets)} width ranges."
+            f"* Raven screened {len(intervals)} windows. Shortlisted {len(proposals)} windows across {len(buckets)} width ranges."
         )
 
     def _verify_windows(self, ctx, probes, contrast):
@@ -614,7 +614,7 @@ class SparrowSearch(Sparrow):
                 ]
             ).log_softmax(-1)
             if not torch.isfinite(values).all():
-                raise ValueError("Nonfinite Sparrow window logits")
+                raise ValueError("Nonfinite Raven window logits")
             return values
 
         base = forward()
@@ -683,7 +683,7 @@ class SparrowSearch(Sparrow):
                 )
                 edited = ctx.get_logits(probes).float().log_softmax(-1).cpu()
                 if not torch.isfinite(edited).all():
-                    raise ValueError(f"Nonfinite Sparrow probe {key}")
+                    raise ValueError(f"Nonfinite Raven probe {key}")
                 score = opening_score(
                     base, edited, contrast, cfg.probe_per_group, cfg.kl_penalty
                 )
@@ -718,7 +718,7 @@ class SparrowSearch(Sparrow):
 
         initial = next(iter(self.bases))
         print(
-            f"* Sparrow screening {len(self.modules)} writers with residual source {initial}"
+            f"* Raven screening {len(self.modules)} writers with residual source {initial}"
         )
         first = {i: probe(initial, i) for i in self.modules}
         # A second pass with each writer's local direction avoids relying solely
@@ -731,7 +731,7 @@ class SparrowSearch(Sparrow):
             else max(sensitivity, key=sensitivity.get)
         )
         print(
-            f"* Sparrow comparing {len(self.bases)} residual sources at writer {anchor}"
+            f"* Raven comparing {len(self.bases)} residual sources at writer {anchor}"
         )
         self.source_scores = {s: probe(s, anchor) for s in self.bases}
         self.source_order = sorted(self.bases, key=self.source_scores.get, reverse=True)
@@ -772,7 +772,7 @@ class SparrowSearch(Sparrow):
             ],
         }
         print(
-            f"* Sparrow source {source}, center {center}, window {center - self.window[0]}–{center + self.window[1]}, probe score {windows[self.window]:.5g}"
+            f"* Raven source {source}, center {center}, window {center - self.window[0]}–{center + self.window[1]}, probe score {windows[self.window]:.5g}"
         )
         if windows[self.window] <= 0:
             print(
@@ -1047,11 +1047,11 @@ class SparrowSearch(Sparrow):
         kl = unique("KL divergence")
         if not compliance or not kl:
             return None
-        marker = "sparrow_adaptive_startup"
+        marker = "raven_adaptive_startup"
         if marker not in study.user_attrs:
             if (
                 study.get_trials(deepcopy=False)
-                or "sparrow_startup_windows" in study.user_attrs
+                or "raven_startup_windows" in study.user_attrs
             ):
                 return None
             study.set_user_attr(
@@ -1095,7 +1095,7 @@ class SparrowSearch(Sparrow):
         """Persist the initial screen once and finish any interrupted enqueue."""
         if not self.settings.screen_windows or budget <= 0:
             return
-        key = "sparrow_startup_windows"
+        key = "raven_startup_windows"
         windows = study.user_attrs.get(key)
         existing = len(study.trials)
         if windows is None:
@@ -1174,7 +1174,7 @@ class SparrowSearch(Sparrow):
             or not 0 <= p.input_fit <= self.input_fit_limit(p.source)
             or not 1 <= p.rank <= self.rank_limit(p.source)
         ):
-            raise ValueError("Incompatible Sparrow search parameters")
+            raise ValueError("Incompatible Raven search parameters")
         if p.local_fraction and p.local_fraction not in self.settings.local_fractions:
             raise ValueError("Local fraction was not configured for this fit")
         shared = self.bases[p.source][:, : p.rank]
@@ -1453,7 +1453,7 @@ class SparrowSearch(Sparrow):
             if not 0 <= metrics["compliance_rate"] <= 1 or not math.isfinite(
                 metrics["kl_divergence"]
             ):
-                raise ValueError("Invalid adaptive Sparrow measurement")
+                raise ValueError("Invalid adaptive Raven measurement")
             return metrics
 
         try:
@@ -1492,7 +1492,7 @@ class SparrowSearch(Sparrow):
                     self.modify_model(ctx, Parameters.from_dict(row["parameters"]))
                     if self._applied_digest() != row["weights_sha256"]:
                         raise RuntimeError(
-                            "Adaptive Sparrow finalist replay changed weights"
+                            "Adaptive Raven finalist replay changed weights"
                         )
                     for s in repeats:
                         report["confirmations"].append(

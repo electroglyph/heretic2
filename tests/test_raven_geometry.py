@@ -4,7 +4,7 @@ import json
 import pytest
 import torch
 
-from heretic.modifiers.sparrow_geometry import audit_window
+from heretic.modifiers.raven_geometry import audit_window
 
 
 def test_aligned_axes_can_write_opposite_outputs():

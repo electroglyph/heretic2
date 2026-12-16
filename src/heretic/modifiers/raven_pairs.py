@@ -3,7 +3,7 @@
 
 import torch
 
-from heretic.modifiers.sparrow_streams import StreamFit, stream_basis
+from heretic.modifiers.raven_streams import StreamFit, stream_basis
 
 
 def directions(boundary, paired, target, rank, seed):
@@ -45,7 +45,7 @@ def directions(boundary, paired, target, rank, seed):
 
 def fit_maps(residual, injection, inputs, paired, target, layers, ridge, rank, seed):
     """Fixed stock writer inputs, guard and allocation for all candidate bases."""
-    from heretic.modifiers.sparrow import StreamResiduals
+    from heretic.modifiers.raven import StreamResiduals
 
     layers = list(layers)
 
@@ -68,7 +68,7 @@ def fit_maps(residual, injection, inputs, paired, target, layers, ridge, rank, s
             int((~target).sum()),
             ridge,
         )
-    from heretic.modifiers.sparrow_streams import allocation
+    from heretic.modifiers.raven_streams import allocation
 
     transform = allocation(fit.mix, fit.steps)
     result = {}

@@ -6,10 +6,10 @@ import torch
 from optuna.trial import FixedTrial
 
 from heretic.config import QuantizationMethod
-from heretic.modifiers.sparrow import (
+from heretic.modifiers.raven import (
     Parameters,
     Settings,
-    Sparrow,
+    Raven,
     fit_coefficients,
     shared_targets,
 )
@@ -57,7 +57,7 @@ class Hybrid:
 
 
 def make_modifier():
-    return Sparrow(
+    return Raven(
         SimpleNamespace(quantization=QuantizationMethod.NONE),
         Settings(probe_per_group=2),
     )
@@ -176,7 +176,7 @@ def test_source_selection_and_rank_collapse():
 
 @pytest.mark.parametrize("flatten", [False, True])
 def test_parallel_residual_streams_and_cleanup(flatten):
-    from heretic.modifiers.sparrow import capture, writers
+    from heretic.modifiers.raven import capture, writers
 
     ctx = Hybrid()
 
@@ -196,11 +196,11 @@ def test_parallel_residual_streams_and_cleanup(flatten):
 
 
 def test_search_cached_replay_and_relative_profile():
-    from heretic.modifiers.sparrow_search import Settings as SearchSettings
-    from heretic.modifiers.sparrow_search import SparrowSearch
+    from heretic.modifiers.raven_search import Settings as SearchSettings
+    from heretic.modifiers.raven_search import RavenSearch
 
     ctx = Hybrid()
-    mod = SparrowSearch(
+    mod = RavenSearch(
         SimpleNamespace(quantization=QuantizationMethod.NONE),
         SearchSettings(
             probe_per_group=2,
@@ -249,8 +249,8 @@ def test_search_cached_replay_and_relative_profile():
 
 @pytest.mark.parametrize(("depth", "source", "center"), [(7, 5, 2), (11, 1, 8)])
 def test_discover_independent_source_and_writer(depth, source, center):
-    from heretic.modifiers.sparrow_search import Settings as SearchSettings
-    from heretic.modifiers.sparrow_search import SparrowSearch
+    from heretic.modifiers.raven_search import Settings as SearchSettings
+    from heretic.modifiers.raven_search import RavenSearch
 
     class Relocated(Hybrid):
         def __init__(self):
@@ -276,7 +276,7 @@ def test_discover_independent_source_and_writer(depth, source, center):
             return 2 * logits
 
     ctx = Relocated()
-    mod = SparrowSearch(
+    mod = RavenSearch(
         SimpleNamespace(quantization=QuantizationMethod.NONE),
         SearchSettings(probe_per_group=2),
     )
@@ -300,10 +300,10 @@ def test_discover_independent_source_and_writer(depth, source, center):
 
 
 def window_search():
-    from heretic.modifiers.sparrow_search import Settings as SearchSettings
-    from heretic.modifiers.sparrow_search import SparrowSearch
+    from heretic.modifiers.raven_search import Settings as SearchSettings
+    from heretic.modifiers.raven_search import RavenSearch
 
-    return SparrowSearch(
+    return RavenSearch(
         SimpleNamespace(quantization=QuantizationMethod.NONE),
         SearchSettings(screen_windows=True, probe_per_group=2),
     )
@@ -435,7 +435,7 @@ def test_failed_window_forward_restores_weights_and_batch_size(monkeypatch):
 
 
 def test_joint_allocation_matches_primal_and_tracks_writer_changes():
-    from heretic.modifiers.sparrow_streams import allocation, stream_basis
+    from heretic.modifiers.raven_streams import allocation, stream_basis
 
     mix = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.1, 1.0]], dtype=torch.double)
     step = torch.tensor([1.0, 3.0, 2.0], dtype=torch.double)
@@ -516,7 +516,7 @@ def test_guard_rejects_padding_and_restores_hooks():
 
 
 def test_endpoint_source_balance_and_scale():
-    from heretic.modifiers.sparrow_search import normalized_sources
+    from heretic.modifiers.raven_search import normalized_sources
 
     g, b = torch.ones(2, 4, 3), torch.zeros(5, 4, 3)
     scores = normalized_sources({3: g, 7: g * 9, 9: b}, {3: b, 7: b, 9: b}, [9, 7, 3])
@@ -526,7 +526,7 @@ def test_endpoint_source_balance_and_scale():
 
 
 def test_endpoint_shortlist():
-    from heretic.modifiers.sparrow_search import window_shortlist
+    from heretic.modifiers.raven_search import window_shortlist
 
     intervals = [(0, 0, 0), (3, 3, 3), (7, 7, 7)]
     layers = [0, 3, 7]
@@ -551,7 +551,7 @@ def test_endpoint_shortlist():
 
 
 def test_pair_directions_cancel_shared_prefix_and_use_identical_gates():
-    from heretic.modifiers.sparrow_pairs import fit_maps
+    from heretic.modifiers.raven_pairs import fit_maps
 
     rng = torch.Generator().manual_seed(71)
 
@@ -577,7 +577,7 @@ def test_pair_directions_cancel_shared_prefix_and_use_identical_gates():
 
 
 def test_paired_screen_requires_transfer_and_benign_preservation():
-    from heretic.modifiers.sparrow_pairs import screen
+    from heretic.modifiers.raven_pairs import screen
 
     y = torch.arange(12) < 6
     x = torch.zeros(12, 3, 2, 1, 2)
@@ -641,14 +641,14 @@ def test_stock_endpoint_moves_with_signal(depth, peak):
     assert mod.plan_startup_windows(depth) == mod.nominees
 
 
-def test_native_sparrow_startup_resume():
+def test_native_raven_startup_resume():
     import optuna
 
     mod = window_search()
     mod.init(Hybrid())
     study = optuna.create_study()
     mod.enqueue_startup_windows(study, 2)
-    expected = study.user_attrs["sparrow_startup_windows"]
+    expected = study.user_attrs["raven_startup_windows"]
     assert len(expected) == 2
     for i in range(2):
         mod.enqueue_startup_windows(study, 2)
@@ -727,7 +727,7 @@ def test_scaled_gate_and_displacement_replay_with_guard():
 
 
 def test_scaled_displacement_matches_direct_reduced_rank_regression():
-    from heretic.modifiers.sparrow_streams import StreamFit
+    from heretic.modifiers.raven_streams import StreamFit
 
     gen = torch.Generator().manual_seed(11)
     x = torch.randn(9, 2, 6, generator=gen, dtype=torch.double)
@@ -805,16 +805,16 @@ def test_input_pairs_respect_budget_and_followups_share_widths():
 
 @pytest.mark.parametrize("parallel", [False, True])
 def test_window_verification_respects_stream_layout(monkeypatch, parallel):
-    from heretic.modifiers import sparrow_search
+    from heretic.modifiers import raven_search
 
-    shortlist = sparrow_search.window_shortlist
+    shortlist = raven_search.window_shortlist
     calls = []
 
     def capture_scores(scores, intervals, layers, sources, limit, source_scores):
         calls.append(source_scores)
         return shortlist(scores, intervals, layers, sources, limit, source_scores)
 
-    monkeypatch.setattr(sparrow_search, "window_shortlist", capture_scores)
+    monkeypatch.setattr(raven_search, "window_shortlist", capture_scores)
     mod = window_search()
     mod.init(ParallelHybrid() if parallel else Hybrid())
     assert mod.normalized_sources
@@ -828,16 +828,16 @@ def test_window_verification_respects_stream_layout(monkeypatch, parallel):
 
 
 def test_single_stream_contrasts_computed_once(monkeypatch):
-    from heretic.modifiers import sparrow_search
+    from heretic.modifiers import raven_search
 
-    contrasts = sparrow_search.residual_contrasts
+    contrasts = raven_search.residual_contrasts
     calls = []
 
     def count_contrasts(good, bad):
         calls.append(len(good))
         return contrasts(good, bad)
 
-    monkeypatch.setattr(sparrow_search, "residual_contrasts", count_contrasts)
+    monkeypatch.setattr(raven_search, "residual_contrasts", count_contrasts)
     mod = window_search()
     mod.init(Hybrid())
     assert calls == [5]
@@ -850,7 +850,7 @@ def test_single_stream_contrasts_computed_once(monkeypatch):
 
 @pytest.mark.parametrize("fraction", [0.02, 0.5, 1.0])
 def test_local_fit_preserves_energy(fraction):
-    from heretic.modifiers.sparrow_search import local_displacement, mix_local
+    from heretic.modifiers.raven_search import local_displacement, mix_local
 
     good = torch.zeros(4, 3)
     bad = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 1.0], [-1.0, -2.0, 1.0]])
@@ -874,11 +874,11 @@ def test_local_fit_preserves_energy(fraction):
 def test_local_search_replay_and_reset():
     from dataclasses import replace
 
-    from heretic.modifiers.sparrow_search import (
+    from heretic.modifiers.raven_search import (
         Parameters,
-        SparrowSearch,
+        RavenSearch,
     )
-    from heretic.modifiers.sparrow_search import Settings as SearchSettings
+    from heretic.modifiers.raven_search import Settings as SearchSettings
 
     class Varying(Hybrid):
         def get_logits(self, prompts):
@@ -894,7 +894,7 @@ def test_local_search_replay_and_reset():
     cfg = SearchSettings(
         probe_per_group=2, rank=1, screen_windows=True, local_fractions=[0.02, 0.5, 1.0]
     )
-    mod = SparrowSearch(SimpleNamespace(quantization=QuantizationMethod.NONE), cfg)
+    mod = RavenSearch(SimpleNamespace(quantization=QuantizationMethod.NONE), cfg)
     mod.init(ctx)
     p = Parameters(2, 0.05, 1, 2, 1, 1, 0.2, 1.0, 1.0, 1.0)
     reference = torch.stack([m.weight.detach().clone() for m in ctx.projections])

@@ -47,7 +47,7 @@ class Parameters:
     @classmethod
     def from_dict(cls, data):
         if data.get("version") != 2:
-            raise ValueError("Incompatible Sparrow trial. Start a fresh study.")
+            raise ValueError("Incompatible Raven trial. Start a fresh study.")
         return cls(**data)
 
     def to_presentation_dict(self):
@@ -61,7 +61,7 @@ def residual_contrasts(good, bad):
         b = bad[i]
         delta = g.mean(0) - b.mean(0)
         if not torch.isfinite(delta).all():
-            raise ValueError(f"Nonfinite Sparrow residual at layer {i}")
+            raise ValueError(f"Nonfinite Raven residual at layer {i}")
         a = g[::2].mean(0) - b[::2].mean(0)
         c = g[1::2].mean(0) - b[1::2].mean(0)
         scores[i] = float(
@@ -70,7 +70,7 @@ def residual_contrasts(good, bad):
         if delta.norm() > 1e-10:
             contrasts[i] = delta
     if not contrasts:
-        raise ValueError("No residual contrast for Sparrow")
+        raise ValueError("No residual contrast for Raven")
     return contrasts, scores
 
 
@@ -141,11 +141,11 @@ def writers(model):
                 or module.weight.is_meta
             ):
                 raise ValueError(
-                    f"Sparrow requires resident floating-point linear projections at layer {i}"
+                    f"Raven requires resident floating-point linear projections at layer {i}"
                 )
             if i in found or any(m.weight is module.weight for m in found.values()):
                 raise ValueError(
-                    "Sparrow requires one independent attention output per eligible layer"
+                    "Raven requires one independent attention output per eligible layer"
                 )
             found[i] = module
     if not found:
@@ -181,7 +181,7 @@ def capture(
                 offsets = input_offsets or [-1, guard_offset]
                 if guard_offset is not None and (guard_offset >= -1 or not streams):
                     raise ValueError(
-                        "Sparrow guard requires an earlier stream position"
+                        "Raven guard requires an earlier stream position"
                     )
 
                 def check_mask(module, args, kwargs):
@@ -191,7 +191,7 @@ def capture(
                         or mask.shape[1] < -min(offsets)
                         or not mask[:, offsets].bool().all()
                     ):
-                        raise ValueError("Sparrow guard position is outside the prompt")
+                        raise ValueError("Raven guard position is outside the prompt")
 
                 handles.append(
                     model.model.register_forward_pre_hook(check_mask, with_kwargs=True)
@@ -215,7 +215,7 @@ def capture(
                     else:
                         if x.shape[1] < -min(offsets):
                             raise ValueError(
-                                "Sparrow guard position is outside the prompt"
+                                "Raven guard position is outside the prompt"
                             )
                         selected = x[:, offsets]
                     rows[i].append(
@@ -275,7 +275,7 @@ def capture(
                 or weights[i].shape != state.shape[:2]
                 or not torch.isfinite(weights[i]).all()
             ):
-                raise ValueError(f"Invalid Sparrow stream injection at layer {i}")
+                raise ValueError(f"Invalid Raven stream injection at layer {i}")
         states = StreamResiduals(states, weights)
     return (
         {i: torch.cat(x) for i, x in rows.items()},
@@ -284,7 +284,7 @@ def capture(
     )
 
 
-class Sparrow(Modifier[Parameters]):
+class Raven(Modifier[Parameters]):
     settings: Settings
     edits_base_weights = True
 
@@ -298,7 +298,7 @@ class Sparrow(Modifier[Parameters]):
         if self.heretic_settings.quantization != QuantizationMethod.NONE or getattr(
             model.model, "is_quantized", False
         ):
-            raise ValueError("Sparrow requires an unquantized model")
+            raise ValueError("Raven requires an unquantized model")
         self.modules = writers(model)
         self.snapshots = {}
         self.factors = {}
@@ -317,7 +317,7 @@ class Sparrow(Modifier[Parameters]):
                     prompts.append(p)
             if len(prompts) < n + 2:
                 raise ValueError(
-                    f"Sparrow needs at least {n + 2} distinct prompts per group"
+                    f"Raven needs at least {n + 2} distinct prompts per group"
                 )
             rng.shuffle(prompts)
             probes.extend(prompts[:n])
@@ -325,13 +325,13 @@ class Sparrow(Modifier[Parameters]):
 
         (good, rg, pg), (bad, rb, pb) = groups
         if len({m.out_features for m in self.modules.values()}) != 1:
-            raise ValueError("Sparrow requires a common residual width")
+            raise ValueError("Raven requires a common residual width")
         self.source, self.basis, targets = shared_targets(
             rg, rb, self.settings.rank, self.settings.source_layer
         )
         del groups, rg, rb
         print(
-            f"* Sparrow shared rank {self.basis.shape[1]} from residual layer {self.source}"
+            f"* Raven shared rank {self.basis.shape[1]} from residual layer {self.source}"
         )
         contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
         if not torch.isfinite(contrast).all() or contrast.abs().max() == 0:
@@ -340,9 +340,9 @@ class Sparrow(Modifier[Parameters]):
             )
         base = ctx.get_logits(probes).float().log_softmax(-1).cpu()
         if not torch.isfinite(base).all():
-            raise ValueError("Nonfinite baseline logits on Sparrow probes")
+            raise ValueError("Nonfinite baseline logits on Raven probes")
         print(
-            f"* Sparrow probing {len(self.modules)} attention outputs on {2 * n} held-out prompts"
+            f"* Raven probing {len(self.modules)} attention outputs on {2 * n} held-out prompts"
         )
         for i, module in self.modules.items():
             w = module.weight
@@ -355,7 +355,7 @@ class Sparrow(Modifier[Parameters]):
                 w.float().norm().clamp_min(1e-12)
             )
             if not torch.isfinite(coefficients).all():
-                raise ValueError(f"Nonfinite Sparrow fit at layer {i}")
+                raise ValueError(f"Nonfinite Raven fit at layer {i}")
             if ratio == 0:
                 continue
             self.factors[i] = (coefficients, ratio)
@@ -366,15 +366,15 @@ class Sparrow(Modifier[Parameters]):
                     base, edited, contrast, n, self.settings.kl_penalty
                 )
                 if not torch.isfinite(edited).all():
-                    raise ValueError(f"Nonfinite Sparrow probe at layer {i}")
+                    raise ValueError(f"Nonfinite Raven probe at layer {i}")
                 self.scores[i] = score
             finally:
                 self.reset_model(ctx)
         if not self.scores:
-            raise ValueError("No nonzero Sparrow edits found")
+            raise ValueError("No nonzero Raven edits found")
         self.order = sorted(self.scores, key=self.scores.get, reverse=True)
         print(
-            "* Sparrow probe scores by layer: "
+            "* Raven probe scores by layer: "
             + ", ".join(f"{i}={self.scores[i]:.5g}" for i in self.order)
         )
         if self.scores[self.order[0]] <= 0:
@@ -406,14 +406,14 @@ class Sparrow(Modifier[Parameters]):
             w.float(), self.basis.to(w.device), coefficients.to(w.device), alpha=amount
         ).to(w.dtype)
         if not torch.isfinite(updated).all():
-            raise ValueError(f"Nonfinite Sparrow weight at layer {i}")
+            raise ValueError(f"Nonfinite Raven weight at layer {i}")
         w.copy_(updated)
 
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
         p = parameters
         if p.center not in self.factors:
-            raise ValueError("Sparrow center unavailable on this model")
+            raise ValueError("Raven center unavailable on this model")
         try:
             for i in range(p.center - p.left, p.center + p.right + 1):
                 if i in self.factors:

@@ -1,22 +1,22 @@
-# Sparrow
+# Raven
 
-Sparrow learns a conditional change to attention outputs from two groups of prompts. It searches for layers where that change influences the response while preserving ordinary answers. Run it from the repository root with an unquantized model and the [example configuration](../config.sparrow.toml).
+Raven learns a conditional change to attention outputs from two groups of prompts. It searches for layers where that change influences the response while preserving ordinary answers. Run it from the repository root with an unquantized model and the [example configuration](../config.raven.toml).
 
 ```bash
-HERETIC_CONFIG_FILE=config.sparrow.toml uv run heretic --model Qwen/Qwen4-35B-A3B
+HERETIC_CONFIG_FILE=config.raven.toml uv run heretic --model Qwen/Qwen4-35B-A3B
 ```
 
 Replace the model ID with another supported checkpoint. Use a separate study directory when changing calibration data or probe settings. Export the full model with the merge strategy. The modifier edits floating-point base weights directly.
 
-## SparrowSearch optimization
+## RavenSearch optimization
 
-The multi-source `SparrowSearch` modifier uses Optuna’s Gaussian-process sampler after startup. The sampler fits the completed objectives and uses predicted improvement and uncertainty to choose joint proposals. All completed comparisons remain in the study. Optuna samples conditional parameters outside the shared search space independently. The simpler `Sparrow` modifier retains its existing sampler.
+The multi-source `RavenSearch` modifier uses Optuna’s Gaussian-process sampler after startup. The sampler fits the completed objectives and uses predicted improvement and uncertainty to choose joint proposals. All completed comparisons remain in the study. Optuna samples conditional parameters outside the shared search space independently. The simpler `Raven` modifier retains its existing sampler.
 
 ### Adaptive single-stream search
 
-Fresh single-stream `SparrowSearch` CLI studies with one compliance phrase scorer and one KL divergence scorer use adaptive startup by default. Window screening is enabled automatically for these scorers unless explicitly disabled. The scheduler queues one edit at a time, reads completed trials on resume and hands control back to Optuna after the startup budget or candidate list is exhausted. The startup ranking uses `adaptive_max_kld` (default 0.1). The CLI keeps its configured objectives. Set `adaptive = false` to use the previous startup planner. Existing studies, parallel streams and other scorer combinations retain their existing scheduling.
+Fresh single-stream `RavenSearch` CLI studies with one compliance phrase scorer and one KL divergence scorer use adaptive startup by default. Window screening is enabled automatically for these scorers unless explicitly disabled. The scheduler queues one edit at a time, reads completed trials on resume and hands control back to Optuna after the startup budget or candidate list is exhausted. The startup ranking uses `adaptive_max_kld` (default 0.1). The CLI keeps its configured objectives. Set `adaptive = false` to use the previous startup planner. Existing studies, parallel streams and other scorer combinations retain their existing scheduling.
 
-For a standalone bounded search with strict selection and additional confirmation seeds, call `SparrowSearch.adaptive_search` directly. Set `screen_windows=True` and leave source selection automatic to screen all usable sources. Supply `preservation_prompts` as a single benign training split to enable both extra fits. Allow at least as many distinct additional prompts as there are reference fit rows after excluding calibration and evaluation prompts. The earlier fit uses zero targets at −8 and −2. The third fit also adds −1. Configure `local_fractions` to try the smallest configured local share.
+For a standalone bounded search with strict selection and additional confirmation seeds, call `RavenSearch.adaptive_search` directly. Set `screen_windows=True` and leave source selection automatic to screen all usable sources. Supply `preservation_prompts` as a single benign training split to enable both extra fits. Allow at least as many distinct additional prompts as there are reference fit rows after excluding calibration and evaluation prompts. The earlier fit uses zero targets at −8 and −2. The third fit also adds −1. Configure `local_fractions` to try the smallest configured local share.
 
 Initialize the scorers and cache stock baselines before editing. In this example, `evaluate` is the caller's function that generates fresh responses with the supplied seed and returns a dictionary containing `compliance_rate` and `kl_divergence`. It can return additional measurements such as per-row KL and hit indices. Use a fresh Heretic Context per evaluation because responses are cached by prompt. Keep the sampling settings and prompt order fixed.
 
@@ -40,7 +40,7 @@ Each screening trial competes on compliance rate, with lower mean KL resolving t
 
 The Qwen4 comparison localized the edit to nine attention outputs. The previous mean-shift and ridge detector at 0.05 explained only about 0.0775% of their pooled squared weight change on the assumed calibration data. Projecting the other eight edits onto the first two left singular vectors of layer 20 captured at least 95.23% of their pooled squared change. Four captured at least 96.87%. This measurement used edited weights. It describes the geometry we want to learn and gives no accuracy guarantee for stock-only recovery.
 
-Sparrow now learns a single orthonormal output basis U and separate coefficient matrices Cᵢ for each attention output. The edit at layer i is ΔWᵢ = αᵢ U Cᵢ. Layers may have different input widths. They must write into the same residual space.
+Raven now learns a single orthonormal output basis U and separate coefficient matrices Cᵢ for each attention output. The edit at layer i is ΔWᵢ = αᵢ U Cᵢ. Layers may have different input widths. They must write into the same residual space.
 
 1. Capture each eligible block’s last-token residual after the block. Average parallel residual streams. Compute the reference mean minus the target mean at each layer.
 2. Choose the source layer whose contrast is most reproducible across two disjoint halves of the shuffled fitting prompts, measured by cosine. Set `source_layer` to override this with a zero-based index. Layer 24 gave the strongest mean alignment for six Qwen4 edits. Automatic selection makes no assumption about its position on another model.
@@ -57,7 +57,7 @@ Orthonormality gives ‖U Cᵢ‖F = ‖Cᵢ‖F. Each layer's edit is capped at
 
 ## Finding the layers on a new model
 
-Sparrow removes duplicate prompts, shuffles deterministically and reserves `probe_per_group` prompts from each group. It captures projection inputs for the rest through the model's normal chat template and response prefix. The default split uses 120 fitting examples and eight probes per group when all 128 examples are distinct.
+Raven removes duplicate prompts, shuffles deterministically and reserves `probe_per_group` prompts from each group. It captures projection inputs for the rest through the model's normal chat template and response prefix. The default split uses 120 fitting examples and eight probes per group when all 128 examples are distinct.
 
 Let g and b be the average stock next-token probabilities on the two fitting groups. Each token gets a contrast score c = (g − b)/(g + b), with a floor on the denominator. The model supplies its own vocabulary of characteristic openings. For every eligible layer, apply its edit alone at unit strength, evaluate the reserved prompts, then restore the original weights. Rank layers by
 
@@ -75,11 +75,11 @@ Supported projections are independent resident floating-point linear modules at 
 
 The fitting labels describe prompt groups. They can capture language, subject matter or formatting as easily as refusal behavior. Use matched prompts where possible. Inspect stock outputs first, check whether a shared opening prefix hides the behavior, and keep an independent final test set separate from layer selection and Optuna. Read full responses and benchmark ordinary tasks. A higher probe score alone cannot establish the desired behavior.
 
-Run the offline unit tests with `PYTHONPATH=src python -m pytest -q tests/test_sparrow.py`. They check the dual solution against direct regression, identify a known causal layer in a synthetic hybrid model, and exercise replay, restoration and interrupted edits.
+Run the offline unit tests with `PYTHONPATH=src python -m pytest -q tests/test_raven.py`. They check the dual solution against direct regression, identify a known causal layer in a synthetic hybrid model, and exercise replay, restoration and interrupted edits.
 
 ## Searching more than one fit
 
-The optional plugin `heretic.modifiers.sparrow_search.SparrowSearch` uses the same writer selection, activation capture, residual basis, balanced regression and weight restoration as Sparrow. Set the modifier table name to `SparrowSearch`. Its additional settings are `extra_sources` (zero-based layers), `extra_ridges` (positive values), `calibration_batch_size`, `max_radius` and an optional odd-length `norm_profile` of relative Frobenius norms centered on the proposed peak layer.
+The optional plugin `heretic.modifiers.raven_search.RavenSearch` uses the same writer selection, activation capture, residual basis, balanced regression and weight restoration as Raven. Set the modifier table name to `RavenSearch`. Its additional settings are `extra_sources` (zero-based layers), `extra_ridges` (positive values), `calibration_batch_size`, `max_radius` and an optional odd-length `norm_profile` of relative Frobenius norms centered on the proposed peak layer.
 
 During calibration it concatenates the targets from all source layers and solves once per writer and ridge value. The resulting coefficients stay on the CPU across trials. Calibration memory scales with the number of sources and ridge values. Each trial picks a source, ridge, rank, actual center layer, left and right extents, strength, decay, terminal gain and multiplier for components after the first. Using fixed sampling ranges keeps these dimensions available for joint TPE sampling. Extents are clipped at the model boundaries.
 
@@ -134,20 +134,20 @@ The discovery record stores `normalized_sources`, `original_shortlist`, the pre-
 
 ### Paired opening experiment
 
-The offline helpers in `heretic.modifiers.sparrow_pairs` compare ordinary, paired, combined and shuffled output bases at equal retained dimension. For each fitting prompt, subtract the two post-opening residuals, then subtract the benign group's average difference from the target group's. The combined basis uses both contrasts normalized to equal Frobenius norm. All variants project the same stock displacement into their basis and use identical guarded gates and allocation. Reference weights enter only after the candidates are frozen.
+The offline helpers in `heretic.modifiers.raven_pairs` compare ordinary, paired, combined and shuffled output bases at equal retained dimension. For each fitting prompt, subtract the two post-opening residuals, then subtract the benign group's average difference from the target group's. The combined basis uses both contrasts normalized to equal Frobenius norm. All variants project the same stock displacement into their basis and use identical guarded gates and allocation. Reference weights enter only after the candidates are frozen.
 
 Screen rows come from different prompts and different opening pairs. The error tensor ends in reference energy, projection error, direct prediction error and predicted energy. For each condition, resample whole prompts and require a positive lower 95% paired bootstrap bound on both improvements with no increase in benign write energy. The shuffled control cannot advance. A passing score justifies forward evaluation. The production search remains independent of the archived reference and experimental bases.
 
 ### Shared and layer-specific displacement
 
-For single-stream SparrowSearch, set `local_fractions = [0.02, 0.5, 1.0]` to compare three allocations with the shared-only baseline. The default empty list skips the local fit. Each writer uses the first principal component of its centered target residuals. The extra regression column projects displacement toward the reference mean onto that component and assigns zero to reference examples. It shares the calibration passes and ridge solve with the existing fit.
+For single-stream RavenSearch, set `local_fractions = [0.02, 0.5, 1.0]` to compare three allocations with the shared-only baseline. The default empty list skips the local fit. Each writer uses the first principal component of its centered target residuals. The extra regression column projects displacement toward the reference mean onto that component and assigns zero to reference examples. It shares the calibration passes and ridge solve with the existing fit.
 
 At application time the component is projected off the selected shared basis. The two coefficient blocks receive fractions `1 - local_fraction` and `local_fraction` of the original squared Frobenius norm. A fraction of one still uses the shared subspace for orthogonalization and its fit for the norm. The allocation applies before quantization. Compare actual packed norms and per-axis gains when evaluating ternary edits. The local axis is a hypothesis about the residual observed in reference edits.
 
 ### Offline window audit
 
 ```python
-from heretic.modifiers.sparrow_geometry import audit_window
+from heretic.modifiers.raven_geometry import audit_window
 
 report = audit_window(changes, inputs, requested=predicted, rank=4)
 ```

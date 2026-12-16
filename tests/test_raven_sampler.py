@@ -4,7 +4,7 @@ import pytest
 import torch
 from optuna.samplers import GPSampler
 
-from heretic.modifiers.sparrow_search import SparrowSearch
+from heretic.modifiers.raven_search import RavenSearch
 
 
 @pytest.mark.parametrize("random_percent", [0, 100])
@@ -20,7 +20,7 @@ def test_sampler_fits_only_during_proposal(monkeypatch, random_percent):
         return sample(self, study, trial, space)
 
     monkeypatch.setattr(GPSampler, "sample_relative", track)
-    sampler = SparrowSearch.sampler_class(
+    sampler = RavenSearch.sampler_class(
         seed=1, n_startup_trials=3, random_percent=random_percent
     )
     study = optuna.create_study(sampler=sampler, direction="maximize")

@@ -179,9 +179,9 @@ when passed to the modifier, minimize or maximize a set of configurable scores o
 
 Available modifiers include the following.
 
-* **[Sparrow](docs/sparrow.md)** learns shared directions across attention
+* **[Raven](docs/raven.md)** learns shared directions across attention
   outputs and tests each edit on held-out prompts to locate influential layers.
-  See [config.sparrow.toml](config.sparrow.toml) for an experimental configuration.
+  See [config.raven.toml](config.raven.toml) for an experimental configuration.
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA

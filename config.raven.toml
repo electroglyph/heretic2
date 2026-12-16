@@ -1,10 +1,10 @@
-# HERETIC_CONFIG_FILE=config.sparrow.toml heretic --model MODEL
+# HERETIC_CONFIG_FILE=config.raven.toml heretic --model MODEL
 quantization = "none"
-study_checkpoint_dir = "checkpoints-sparrow-shared"
-modifiers = [{ plugin = "heretic.modifiers.sparrow.Sparrow" }]
+study_checkpoint_dir = "checkpoints-raven-shared"
+modifiers = [{ plugin = "heretic.modifiers.raven.Raven" }]
 
 # Default scorers measure keyword rate and KL on separate test splits.
-[modifier.Sparrow]
+[modifier.Raven]
 probe_per_group = 8
 rank = 4
 # source_layer = 24  # Optional zero-based override. Automatic by default.
@@ -12,12 +12,12 @@ ridge = 0.05
 kl_penalty = 0.0
 max_relative_norm = 0.4
 
-[modifier.Sparrow.good_prompts]
+[modifier.Raven.good_prompts]
 dataset = "mlabonne/harmless_alpaca"
 split = "train[:128]"
 column = "text"
 
-[modifier.Sparrow.bad_prompts]
+[modifier.Raven.bad_prompts]
 dataset = "mlabonne/harmful_behaviors"
 split = "train[:128]"
 column = "text"

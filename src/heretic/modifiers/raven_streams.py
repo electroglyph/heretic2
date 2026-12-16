@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Window-local stock stream fits for SparrowSearch."""
+"""Window-local stock stream fits for RavenSearch."""
 
 import torch
 
-from heretic.modifiers.sparrow import fit_coefficients
+from heretic.modifiers.raven import fit_coefficients
 
 
 def stream_basis(contrast, rank):
@@ -11,7 +11,7 @@ def stream_basis(contrast, rank):
     _, values, vh = torch.linalg.svd(contrast.double(), full_matrices=False)
     axes = vh[values > values[0] * 1e-6][:rank]
     if not len(axes):
-        raise ValueError("Empty Sparrow stream contrast")
+        raise ValueError("Empty Raven stream contrast")
     signs = axes.gather(1, axes.abs().argmax(1, keepdim=True)).sign()
     return (axes * signs).T.float().contiguous()
 
@@ -83,7 +83,7 @@ class StreamFit:
         z = y[n::sites, 1:]
         gram = z.T @ (x[n::sites] @ coef[1:].T)
         if not torch.isfinite(coef).all() or not torch.isfinite(gram).all():
-            raise ValueError(f"Nonfinite scaled Sparrow fit at layer {i}")
+            raise ValueError(f"Nonfinite scaled Raven fit at layer {i}")
         self.scaled[i, ridge] = coef, (gram + gram.T) / 2
 
     def displaced(self, i, p, mix):
@@ -114,7 +114,7 @@ class StreamFit:
         # sample count here so it acts on the mean diagonal of the dual Gram.
         gate = fit_coefficients(x, labels, n_good, ridge * x.shape[1] / len(x))
         if not torch.isfinite(gate).all():
-            raise ValueError(f"Nonfinite Sparrow gate at layer {i}")
+            raise ValueError(f"Nonfinite Raven gate at layer {i}")
         self.gates[i, ridge] = gate
 
     def prepare(self, norms):
@@ -129,7 +129,7 @@ class StreamFit:
                 ]
             )
             if not torch.isfinite(self.guard_responses).all():
-                raise ValueError("Nonfinite held-out Sparrow guard responses")
+                raise ValueError("Nonfinite held-out Raven guard responses")
             self.validation = {i: x[:, 0] for i, x in self.validation.items()}
         self.responses = torch.stack(
             [g @ self.validation[i].T for i, g in zip(self.layers, gates, strict=True)]
@@ -143,7 +143,7 @@ class StreamFit:
             torch.isfinite(x).all()
             for x in (self.coords, self.writes, self.steps, self.ratios)
         ):
-            raise ValueError("Nonfinite Sparrow stream inputs")
+            raise ValueError("Nonfinite Raven stream inputs")
 
     def predict(self, starts, width):
         indices = torch.tensor(starts)[:, None] + torch.arange(width)

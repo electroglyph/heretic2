@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Bayesian optimization for Sparrow's mixed categorical and numeric space."""
+"""Bayesian optimization for Raven's mixed categorical and numeric space."""
 
 from random import Random
 
@@ -7,7 +7,7 @@ import torch
 from optuna.samplers import GPSampler
 
 
-class SparrowSampler(GPSampler):
+class RavenSampler(GPSampler):
     """Fit all observations and let expected improvement drive exploration."""
 
     def __init__(self, *, seed, n_startup_trials, random_percent=0):
