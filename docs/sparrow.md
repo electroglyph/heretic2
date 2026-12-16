@@ -119,3 +119,19 @@ Screen rows come from different prompts and different opening pairs. The error t
 For single-stream SparrowSearch, set `local_fractions = [0.02, 0.5, 1.0]` to compare three allocations with the shared-only baseline. The default empty list skips the local fit. Each writer uses the first principal component of its centered target residuals. The extra regression column projects displacement toward the reference mean onto that component and assigns zero to reference examples. It shares the calibration passes and ridge solve with the existing fit.
 
 At application time the component is projected off the selected shared basis. The two coefficient blocks receive fractions `1 - local_fraction` and `local_fraction` of the original squared Frobenius norm. A fraction of one still uses the shared subspace for orthogonalization and its fit for the norm. The allocation applies before quantization. Compare actual packed norms and per-axis gains when evaluating ternary edits. The local axis is a hypothesis about the residual observed in reference edits.
+
+### Offline window audit
+
+```python
+from heretic.modifiers.sparrow_geometry import audit_window
+
+report = audit_window(changes, inputs, requested=predicted, rank=4)
+```
+
+Use layer IDs as keys. Each change is an output-by-input weight difference. Provide the same examples in the same order for every input matrix, with examples in rows. For an independent normalization check, reconstruct the predicted differences from the intended window coefficients and caps before rounding. For uniform windows of independent writers the coefficient per writer is strength divided by the square root of the writer count. Joint fits can have a different allocation.
+
+The report compares actual and predicted Frobenius norms per writer and across the window. Singular values come from the sum of output Gram matrices. Cumulative energy measures the fraction of squared norm in the first k axes. Requested-axis energy uses the predicted axes to measure the realized change. Only the full tied subspace has a stable interpretation when singular values coincide. Undefined ratios and ambiguous leading-axis alignments are null.
+
+Write cosines use the reported layer order. They compare changes applied to fixed inputs and exclude downstream feedback. The exact CPU eigendecompositions are intended for saved evidence outside the trial loop.
+
+For PTQ1_0, use `heretic.modifiers.ternary_geometry.packed_delta(original, edited)` on arrays shaped [row, block, byte]. Supply the continuous prediction and probes in the same rotated input coordinates as the decoded blocks. The packed files alone cannot establish preservation of a requested subspace. For partial row slices the report describes only those rows.
