@@ -1026,3 +1026,40 @@ def test_adaptive_sparse_omission_and_ineligible_search():
         repeat_seeds=[2],
     )
     assert report["winner"] is None and not report["confirmations"]
+
+
+def test_adaptive_optuna_default_and_resume():
+    import optuna
+
+    ctx = Hybrid()
+    mod = window_search()
+    mod.init(ctx)
+    names = ["Compliance phrase matches", "KL divergence"]
+    study = optuna.create_study()
+    assert mod.adaptive_startup(study, 6, ctx, names[:1]) is None
+    callback = mod.adaptive_startup(study, 6, ctx, names)
+    assert callback is not None
+
+    def objective(trial):
+        p = mod.suggest_parameters(ctx, trial)
+        trial.set_user_attr("parameters", p.to_dict())
+        trial.set_user_attr(
+            "scores",
+            [
+                {"name": k, "score": {"value": v}}
+                for k, v in zip(names, [0.6, 0.02], strict=True)
+            ],
+        )
+        return 0.6
+
+    study.optimize(objective, n_trials=2, callbacks=[callback])
+    callback = mod.adaptive_startup(study, 6, ctx, names)
+    assert len(study.trials) == 3
+    study.optimize(objective, n_trials=4, callbacks=[callback])
+    assert len(study.trials) == 6
+    assert len({t.user_attrs["adaptive_digest"] for t in study.trials}) == 6
+    assert "fit" in {t.user_attrs["adaptive_phase"] for t in study.trials}
+    assert not mod.snapshots
+    legacy = optuna.create_study()
+    mod.enqueue_startup_windows(legacy, 2)
+    assert mod.adaptive_startup(legacy, 6, ctx, names) is None

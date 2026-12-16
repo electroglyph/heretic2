@@ -774,8 +774,18 @@ def run():
         study.set_user_attr("finished", False)
 
         enqueue = getattr(modifier, "enqueue_startup_windows", None)
-        if enqueue is not None:
-            enqueue(study, min(settings.n_trials, settings.n_startup_trials))
+        budget = min(settings.n_trials, settings.n_startup_trials)
+        adaptive = getattr(modifier, "adaptive_startup", None)
+        advance = None
+        if adaptive is not None:
+            advance = adaptive(
+                study,
+                budget,
+                Context(settings, model),
+                [name for name, _ in evaluator.baseline_scores],
+            )
+        if enqueue is not None and advance is None:
+            enqueue(study, budget)
         start_index = trial_index = started_trials()
         if start_index > 0:
             print()
@@ -785,6 +795,7 @@ def run():
             study.optimize(
                 objective_wrapper,
                 n_trials=settings.n_trials - started_trials(),
+                callbacks=[advance] if advance else None,
             )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
@@ -941,6 +952,7 @@ def run():
                         study.optimize(
                             objective_wrapper,
                             n_trials=settings.n_trials - started_trials(),
+                            callbacks=[advance] if advance else None,
                         )
                     except KeyboardInterrupt:
                         pass

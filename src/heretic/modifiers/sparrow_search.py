@@ -80,6 +80,8 @@ def capture(model, modules, prompts, *, guard_offset=None):
 class Settings(SparrowSettings):
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
+    adaptive: bool = True
+    adaptive_max_kld: PositiveFloat = 0.1
     scan_contrast_peak: bool = True
     compare_input_fits: bool = False
     preservation_prompts: SingleDatasetSpecification | None = None
@@ -177,6 +179,13 @@ class SparrowSearch(Sparrow):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        if cfg.adaptive and "screen_windows" not in cfg.model_fields_set:
+            scorers = {
+                s.plugin.rsplit(".", 1)[-1]
+                for s in getattr(self.heretic_settings, "scorers", ())
+            }
+            if {"ComplianceScorer", "KLDivergence"} <= scorers:
+                cfg.screen_windows = True
         self.local_axes = {}
         self.local_bank = {}
         self.preservation_bank = {}
@@ -992,6 +1001,95 @@ class SparrowSearch(Sparrow):
                 left = p["left"] + step
                 if 0 <= left <= min(self.radius, p["center"] - min(self.modules)):
                     yield row, "left", dict(p, left=left)
+
+    @torch.no_grad()
+    def next_adaptive_probe(self, ctx, rows, max_kld):
+        """Reconstruct the next unique proposal from completed trial records."""
+        seen = {tuple(sorted(r["parameters"].items())) for r in rows}
+        digests = {r["adaptive_digest"] for r in rows}
+        digests.add(hashlib.sha256().hexdigest())
+        for phase, parent, p in self._adaptive_candidates(rows, max_kld):
+            params = p.to_dict()
+            key = tuple(sorted(params.items()))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                self.modify_model(ctx, p)
+                digest = self._applied_digest()
+            finally:
+                self.reset_model(ctx)
+            if digest not in digests:
+                return params, {
+                    "adaptive_phase": phase,
+                    "adaptive_digest": digest,
+                    "parent_trial": parent,
+                }
+        return None
+
+    def adaptive_startup(self, study, budget, ctx, score_names):
+        """Queue one trial at a time so each comparison sees completed scores."""
+        from optuna.trial import TrialState
+
+        if (
+            not (budget and self.settings.adaptive and self.settings.screen_windows)
+            or self.stream_fit is not None
+        ):
+            return None
+
+        def unique(label):
+            matches = [
+                s for s in score_names if s == label or s.startswith(label + " - ")
+            ]
+            return matches[0] if len(matches) == 1 else None
+
+        compliance = unique("Compliance phrase matches")
+        kl = unique("KL divergence")
+        if not compliance or not kl:
+            return None
+        marker = "sparrow_adaptive_startup"
+        if marker not in study.user_attrs:
+            if (
+                study.get_trials(deepcopy=False)
+                or "sparrow_startup_windows" in study.user_attrs
+            ):
+                return None
+            study.set_user_attr(
+                marker, {"budget": budget, "max_kld": self.settings.adaptive_max_kld}
+            )
+        saved = study.user_attrs[marker]
+
+        def advance(active, _trial):
+            trials = active.get_trials(deepcopy=False)
+            if len(trials) >= min(budget, saved["budget"]) or any(
+                t.state == TrialState.WAITING for t in trials
+            ):
+                return
+            rows = []
+            for trial in trials:
+                if trial.state != TrialState.COMPLETE:
+                    continue
+                attrs = trial.user_attrs
+                if "adaptive_phase" not in attrs:
+                    return
+                scores = {r["name"]: r["score"]["value"] for r in attrs["scores"]}
+                rows.append(
+                    {
+                        "trial": trial.number + 1,
+                        "phase": attrs["adaptive_phase"],
+                        "adaptive_digest": attrs["adaptive_digest"],
+                        "parameters": attrs["parameters"],
+                        "compliance_rate": scores[compliance],
+                        "kl_divergence": scores[kl],
+                    }
+                )
+            proposal = self.next_adaptive_probe(ctx, rows, saved["max_kld"])
+            if proposal:
+                params, attrs = proposal
+                active.enqueue_trial(params, user_attrs=attrs)
+
+        advance(study, None)
+        return advance
 
     def enqueue_startup_windows(self, study, budget):
         """Persist the initial screen once and finish any interrupted enqueue."""
