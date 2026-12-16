@@ -161,11 +161,13 @@ class StreamResiduals(dict):
         self.injection = injection
 
 
-def capture(model, modules, prompts, *, streams=False, guard_offset=None):
+def capture(
+    model, modules, prompts, *, streams=False, guard_offset=None, input_offsets=None
+):
     """Use Heretic's normal chat template, prefix and left-padded generation."""
     rows = {i: [] for i in modules}
     layers = model.get_layers()
-    residuals = {i: [] for i in modules}
+    residuals = {} if input_offsets is not None else {i: [] for i in modules}
     injection = {i: [] for i in modules}
     totals = []
     batch_size = model.settings.batch_size
@@ -173,8 +175,11 @@ def capture(model, modules, prompts, *, streams=False, guard_offset=None):
         batch = prompts[start : start + batch_size]
         handles = []
         try:
-            if guard_offset is not None:
-                if guard_offset >= -1 or not streams:
+            if input_offsets is not None and (streams or guard_offset is not None):
+                raise ValueError("Input-only capture requires a single stream")
+            if guard_offset is not None or input_offsets is not None:
+                offsets = input_offsets or [-1, guard_offset]
+                if guard_offset is not None and (guard_offset >= -1 or not streams):
                     raise ValueError(
                         "Sparrow guard requires an earlier stream position"
                     )
@@ -183,8 +188,8 @@ def capture(model, modules, prompts, *, streams=False, guard_offset=None):
                     mask = kwargs.get("attention_mask")
                     if mask is not None and (
                         mask.ndim != 2
-                        or mask.shape[1] < -guard_offset
-                        or not mask[:, [guard_offset, -1]].bool().all()
+                        or mask.shape[1] < -min(offsets)
+                        or not mask[:, offsets].bool().all()
                     ):
                         raise ValueError("Sparrow guard position is outside the prompt")
 
@@ -205,19 +210,22 @@ def capture(model, modules, prompts, *, streams=False, guard_offset=None):
                         raise ValueError(
                             f"Unsupported attention input at layer {i}: {x.shape}"
                         )
-                    if guard_offset is None:
+                    if guard_offset is None and input_offsets is None:
                         selected = x[:, -1]
                     else:
-                        if x.shape[1] < -guard_offset:
+                        if x.shape[1] < -min(offsets):
                             raise ValueError(
                                 "Sparrow guard position is outside the prompt"
                             )
-                        selected = x[:, [-1, guard_offset]]
+                        selected = x[:, offsets]
                     rows[i].append(
                         selected.detach().to("cpu", dtype=torch.float32, copy=True)
                     )
 
                 handles.append(module.register_forward_pre_hook(hook))
+
+                if input_offsets is not None:
+                    continue
 
                 def residual_hook(layer, args, output, i=i, width=module.out_features):
                     h = output[0] if isinstance(output, tuple) else output

@@ -915,3 +915,50 @@ def test_local_search_replay_and_reset():
         torch.testing.assert_close(mixed.norm(), shared.norm())
         assert not torch.equal(shared, mixed)
     assert torch.equal(run(p), shared)
+
+
+def test_single_stream_preservation_and_peak_windows():
+    class Single(Hybrid):
+        def __init__(self):
+            super().__init__()
+            self.model = MaskedInput()
+
+        def get_logits(self, prompts):
+            n = len(prompts)
+            self.model(torch.zeros(n, 8), attention_mask=torch.ones(n, 8))
+            x = torch.zeros(n, 8, 2)
+            x[:, 0] = torch.tensor([1.0, 2.0])
+            x[:, -2] = torch.tensor([2.0, 3.0])
+            x[:, -1] = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
+            for i, m in enumerate(self.projections):
+                out = m(x.flatten(0, 1)).view_as(x)
+                self.layers[i](x if i == 4 else x + 2)
+            return out[:, -1] * 3
+
+    ctx = Single()
+    mod = window_search()
+    extra = mod.settings.good_prompts.model_copy(update={"dataset": "extra"})
+    mod.settings.preservation_prompts = extra
+    mod.init(ctx, excluded_prompts=ctx.load_prompts(extra)[:2])
+    assert len(mod.prompt_hashes[2]) == 5
+    assert mod.preservation_inputs[0].shape == (5, 3, 2)
+    assert mod.input_fit_limit(4) == 2
+    plan = mod.plan_startup_windows(12)
+    assert plan[0] == mod.nominees[0]
+    probes = [row for row in plan if row.get("origin") == "peak_mass"]
+    assert {row["parameters"]["input_fit"] for row in probes} == {0, 1, 2}
+    for row in probes:
+        p = mod.parameters_class.from_dict(row["parameters"])
+        assert p.source == p.center + p.right == 4
+        assert mod.window_amounts(p) == pytest.approx(
+            dict.fromkeys(range(1, 5), row["mass"] / 4)
+        )
+        mod.modify_model(ctx, p)
+        for i in mod.amounts:
+            fit = mod.coefficients_for(p, i)
+            assert torch.allclose(fit[0, 1], mod.bank[4, p.ridge, i][0, 1])
+        mod.reset_model(ctx)
+        assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+    assert not torch.equal(
+        mod.preservation_bank[1, 4, p.ridge, 1], mod.preservation_bank[2, 4, p.ridge, 1]
+    )

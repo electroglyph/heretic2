@@ -10,7 +10,7 @@ from random import Random
 import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
-from heretic.config import QuantizationMethod
+from heretic.config import QuantizationMethod, SingleDatasetSpecification
 from heretic.modifiers.sparrow import Settings as SparrowSettings
 from heretic.modifiers.sparrow import (
     Sparrow,
@@ -82,6 +82,7 @@ class Settings(SparrowSettings):
     screen_windows: bool = False
     scan_contrast_peak: bool = True
     compare_input_fits: bool = False
+    preservation_prompts: SingleDatasetSpecification | None = None
     probe_neighbors: bool = True
     guard_offset: int | None = Field(default=None, le=-2)
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
@@ -105,7 +106,9 @@ class Parameters:
     edge: float
     secondary: float
     profile_mix: float = 0.0
-    input_fit: int = 0  # Original gate, RMS gate, or RMS rank-one displacement.
+    input_fit: int = (
+        0  # 0 native, 1 earlier positions, 2 also boundary. Streams use RMS fits.
+    )
     local_fraction: float = 0.0
 
     def to_dict(self):
@@ -161,7 +164,7 @@ class SparrowSearch(Sparrow):
     sampler_class = SparrowSampler
 
     @torch.no_grad()
-    def init(self, ctx):
+    def init(self, ctx, *, excluded_prompts=()):
         model = ctx.get_model()
         if self.heretic_settings.quantization != QuantizationMethod.NONE or getattr(
             model.model, "is_quantized", False
@@ -176,6 +179,8 @@ class SparrowSearch(Sparrow):
         cfg = self.settings
         self.local_axes = {}
         self.local_bank = {}
+        self.preservation_bank = {}
+        self.preservation_inputs = {}
         if any(not x <= 1 for x in cfg.local_fractions) or len(
             set(cfg.local_fractions)
         ) != len(cfg.local_fractions):
@@ -286,6 +291,34 @@ class SparrowSearch(Sparrow):
                     for i, u in self.bases.items()
                 }
                 del residuals
+            if cfg.preservation_prompts is not None:
+                if streams or not cfg.screen_windows:
+                    raise ValueError(
+                        "Preservation fits require single-stream screening"
+                    )
+                seen.update((p.system, p.user) for p in excluded_prompts)
+                extra = []
+                count = len(next(iter(good.values())))
+                for p in ctx.load_prompts(cfg.preservation_prompts):
+                    key = (p.system, p.user)
+                    if key not in seen:
+                        extra.append(p)
+                        seen.add(key)
+                    if len(extra) == count:
+                        break
+                if len(extra) != count:
+                    raise ValueError(f"Need {count} disjoint preservation prompts")
+                self.prompt_hashes.append(
+                    [
+                        hashlib.sha256(
+                            json.dumps([p.system, p.user], ensure_ascii=False).encode()
+                        ).hexdigest()
+                        for p in extra
+                    ]
+                )
+                self.preservation_inputs, _, _ = capture_base(
+                    model, self.modules, extra, input_offsets=[-8, -2, -1]
+                )
             local_targets = {}
             if cfg.local_fractions:
                 if streams:
@@ -326,6 +359,8 @@ class SparrowSearch(Sparrow):
                         self.bases, fit.split(widths), strict=True
                     ):
                         self.bank[source, ridge, i] = block
+                    if self.preservation_inputs:
+                        self._fit_preservation(i, g, b, joined, widths, ridge)
             if cfg.screen_windows:
                 contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
                 if not torch.isfinite(contrast).all():
@@ -344,6 +379,35 @@ class SparrowSearch(Sparrow):
             self._discover(ctx, probes, base, contrast)
         finally:
             model.settings.batch_size = old
+
+    def _fit_preservation(self, i, g, b, targets, widths, ridge):
+        # Reuse all output directions and solve all sources together per design.
+        for mode in (1, 2):
+            extra = self.preservation_inputs[i][:, : mode + 1].flatten(0, 1)
+            good = torch.cat([g, extra])
+            y = torch.cat([targets.new_zeros(len(extra), targets.size(1)), targets])
+            fit = fit_coefficients(torch.cat([good, b]), y, len(good), ridge)
+            for source, block in zip(self.bases, fit.split(widths), strict=True):
+                original = self.bank[source, ridge, i]
+                # Preserve the native mean target response across the whole block.
+                response = (b @ block[0]).mean()
+                baseline = (b @ original[0]).mean()
+                if response.abs() > 1e-12:
+                    block.mul_(baseline / response)
+                elif baseline.abs() > 1e-12:
+                    raise ValueError(f"Degenerate preservation response at layer {i}")
+                if not torch.isfinite(block).all():
+                    raise ValueError(f"Nonfinite preservation fit at layer {i}")
+                self.preservation_bank[mode, source, ridge, i] = block
+
+    def coefficients_for(self, p, layer):
+        key = (p.source, p.ridge, layer)
+        block = (
+            self.preservation_bank[(p.input_fit, *key)]
+            if p.input_fit
+            else self.bank[key]
+        )
+        return block[: p.rank].clone()
 
     def _screen_windows(self, inputs, goals, shortlist=1):
         """Predict joint residual displacements on prompts excluded from fitting.
@@ -792,10 +856,53 @@ class SparrowSearch(Sparrow):
         if len(scan) > room:
             scan = [scan[((2 * j + 1) * len(scan)) // (2 * room)] for j in range(room)]
         plan = nominees[:budget] + scan + nearby[: room - len(scan)]
+        if peak is not None and getattr(self, "preservation_bank", None):
+            # Keep the verified seed first, even when the scan has no free slots.
+            result = []
+            for row in [*plan[:1], *self._peak_windows(peak), *plan[1:]]:
+                if not any(r["parameters"] == row["parameters"] for r in result):
+                    result.append(row)
+            return result[:budget]
         streams = getattr(self, "stream_fit", None)
         if peak is None or getattr(streams, "peak", None) != peak:
             return plan
         return self._paired_inputs(plan, peak, budget - reserve)
+
+    def _peak_windows(self, peak):
+        layers = sorted(i for i in self.modules if i <= peak)
+        if not layers or layers[-1] != peak:
+            return
+        # Total requested amount across writers, before the relative norm cap.
+        for width, mode, mass in (
+            (4, 0, 2.0),
+            (4, 1, 1.75),
+            (4, 1, 2.0),
+            (4, 2, 2.0),
+            (4, 0, 1.75),
+            (4, 1, 1.0),
+            (8, 0, 2.0),
+            (16, 0, 2.0),
+        ):
+            if len(layers) < width:
+                continue
+            start = layers[-width]
+            center = layers[-1 - width // 2]
+            if max(center - start, peak - center) > self.radius:
+                continue
+            params = Parameters(
+                peak,
+                self.ridges[0],
+                min(4, self.rank_limit(peak)),
+                center,
+                center - start,
+                peak - center,
+                mass / math.sqrt(width),
+                1.0,
+                1.0,
+                1.0,
+                input_fit=mode,
+            )
+            yield {"parameters": params.to_dict(), "origin": "peak_mass", "mass": mass}
 
     def _paired_inputs(self, plan, peak, limit):
         """Match displacement to each baseline start before adding RMS controls."""
@@ -834,6 +941,8 @@ class SparrowSearch(Sparrow):
         return plan
 
     def input_fit_limit(self, source):
+        if getattr(self, "preservation_bank", None):
+            return 2
         peak = getattr(getattr(self, "stream_fit", None), "peak", None)
         return 0 if peak is None else (2 if source == peak else 1)
 
@@ -980,11 +1089,7 @@ class SparrowSearch(Sparrow):
                 self.stream_fit.coefficients(amounts, p) if self.stream_fit else None
             )
             for i, amount in amounts.items():
-                coeff = (
-                    joint[i]
-                    if joint
-                    else self.bank[p.source, p.ridge, i][: p.rank].clone()
-                )
+                coeff = joint[i] if joint else self.coefficients_for(p, i)
                 coeff[1:] *= p.secondary
                 self.basis = shared
                 if p.local_fraction:
