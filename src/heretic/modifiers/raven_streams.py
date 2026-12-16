@@ -56,6 +56,7 @@ class StreamFit:
         ).double()
         self.validation = validation
         self.gates = {}
+        self.protected_gates = {}
         self.scaled = {}
         self.peak = None
 
@@ -102,12 +103,15 @@ class StreamFit:
             fit = direction @ (direction.T @ fit)
         return fit.float()
 
-    def fit_gate(self, i, x, n_good, ridge):
+    def fit_gate(self, i, x, n_good, ridge, extra=None):
         # Each prompt contributes an opening and optionally one earlier
         # position where both groups request zero change. Keep groups balanced.
         sites = x.size(1) if x.ndim == 3 else 1
         x = x.reshape(-1, x.size(-1))
         n_good *= sites
+        if extra is not None:
+            x = torch.cat([extra, x])
+            n_good += len(extra)
         labels = x.new_zeros(len(x), 1)
         labels[n_good::sites] = 1
         # fit_coefficients scales by feature width. Normalize the ridge by
@@ -115,7 +119,19 @@ class StreamFit:
         gate = fit_coefficients(x, labels, n_good, ridge * x.shape[1] / len(x))
         if not torch.isfinite(gate).all():
             raise ValueError(f"Nonfinite Raven gate at layer {i}")
-        self.gates[i, ridge] = gate
+        if extra is None:
+            self.gates[i, ridge] = gate
+        else:
+            openings = x[n_good::sites]
+            baseline = (openings @ self.gates[i, ridge].T).mean()
+            response = (openings @ gate.T).mean()
+            if response.abs() > 1e-12:
+                gate.mul_(baseline / response)
+            elif baseline.abs() > 1e-12:
+                raise ValueError(f"Degenerate preservation gate at layer {i}")
+            if not torch.isfinite(gate).all():
+                raise ValueError(f"Nonfinite preservation gate at layer {i}")
+        return gate
 
     def prepare(self, norms):
         gates = [
@@ -159,7 +175,7 @@ class StreamFit:
         ).amax(1)
         return pred, peak
 
-    def coefficients(self, indices, p):
+    def coefficients(self, indices, p, protected=None):
         """Combine output axes with one input gate per writer.
 
         The resulting matrix has rank at most one before weight rounding,
@@ -181,6 +197,8 @@ class StreamFit:
             * (
                 self.scaled[i, p.ridge][0][:1].float()
                 if mode == 1
+                else self.protected_gates[protected[i], p.ridge, i]
+                if protected and i in protected
                 else self.gates[i, p.ridge]
             )
             for i, v in zip(indices, coords, strict=True)

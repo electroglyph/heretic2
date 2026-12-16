@@ -1008,8 +1008,8 @@ def test_single_stream_preservation_and_peak_windows():
     mod.init(ctx, excluded_prompts=ctx.load_prompts(extra)[:2])
     assert len(mod.prompt_hashes[2]) == 5
     assert mod.preservation_inputs[0].shape == (5, 3, 2)
-    assert mod.input_fit_limit(4) == 2
-    assert mod.input_fit_order(4) == (2, 1, 0)
+    assert mod.input_fit_limit(4) == 3
+    assert mod.input_fit_order(4) == (2, 3, 1, 0)
     seed = dict(
         mod.nominees[0],
         trial=1,
@@ -1017,6 +1017,11 @@ def test_single_stream_preservation_and_peak_windows():
         compliance_rate=0.5,
         kl_divergence=0.05,
     )
+    saved = mod.risk_tensors()
+    assert saved
+    original = mod.preservation_risk
+    mod.restore_risk(saved)
+    assert original == mod.preservation_risk
     candidates = mod._adaptive_candidates([seed], 0.1)
     assert next(p for phase, _, p in candidates if phase == "fit").input_fit == 2
     plan = mod.plan_startup_windows(12)
@@ -1186,3 +1191,91 @@ def test_adaptive_refinement_rotates_fits_and_resumes():
                 "kl_divergence": 0.05,
             }
         )
+
+
+def test_selective_writer_fit_is_window_and_rank_specific():
+    mod = window_search()
+    mod.init(Hybrid())
+    assert mod.input_fit_order(2) == (0,)
+    mod.modules = {i: mod.modules[i] for i in (0, 2, 3, 4)}
+    p = mod.parameters_class(
+        2, mod.ridges[0], 1, 2, 2, 1, 0.5, 1.0, 1.0, 1.0, input_fit=3
+    )
+    mod.preservation_risk = {
+        (2, p.ridge, i): [r] for i, r in [(0, 2), (2, 4), (3, 1), (4, 9)]
+    }
+    for i in mod.modules:
+        mod.preservation_bank[2, 2, p.ridge, i] = (
+            torch.ones_like(mod.bank[2, p.ridge, i]) * 17
+        )
+    assert mod.protected_writers(p) == [2]
+    assert torch.all(mod.coefficients_for(p, 2) == 17)
+    assert torch.equal(mod.coefficients_for(p, 0), mod.bank[2, p.ridge, 0][:1])
+    assert torch.equal(mod.coefficients_for(p, 3), mod.bank[2, p.ridge, 3][:1])
+
+
+def test_joint_search_respects_sparse_writers_and_limits():
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.modules = {i: mod.modules[i] for i in (0, 2, 4)}
+    p = mod.parameters_class(2, mod.ridges[0], 1, 2, 2, 2, 0.5, 1.0, 1.0, 1.0)
+    proposals = list(mod.refinement_probes(p))
+    assert [q.strength for label, q in proposals if label == "strength"] == [
+        0.4375,
+        0.5625,
+        0.46875,
+        0.53125,
+    ]
+    spans = [q for label, q in proposals if label == "joint"]
+    assert spans and all(
+        q.source != p.source and q.strength == p.strength for q in spans
+    )
+    assert {tuple(mod.window_amounts(q)) for q in spans} == {(0, 2), (2, 4)}
+    mod.stream_fit = SimpleNamespace(peak=2)
+    p.input_fit = 2
+    assert not any(label == "joint" for label, _ in mod.refinement_probes(p))
+
+
+def test_paired_finalist_budget_uses_all_challengers():
+    from heretic.modifiers.raven_search import next_finalist_passes
+
+    rows = [{"hits_by_seed": [10] * 5}, {"hits_by_seed": [8] * 5}]
+    assert next_finalist_passes(rows, 20) == 5
+    rows.append({"hits_by_seed": [15, 0, 15, 0, 9]})
+    assert next_finalist_passes(rows, 20) == 10
+    assert next_finalist_passes(rows, 7) == 7
+    assert next_finalist_passes(rows, 5) == 5
+    assert next_finalist_passes(rows[:1], 20) == 5
+    assert next_finalist_passes([], 20) == 0
+
+
+def test_parallel_preservation_keeps_native_allocation_and_peak_controls():
+    ctx = GuardedHybrid()
+    mod = window_search()
+    mod.settings.guard_offset = -8
+    mod.settings.compare_input_fits = True
+    mod.settings.preservation_prompts = mod.settings.good_prompts.model_copy(
+        update={"dataset": "extra"}
+    )
+    mod.init(ctx)
+    peak = mod.stream_fit.peak
+    assert mod.input_fit_order(peak) == (2, 3, 1, 0, 4, 5)
+    mod.restore_risk(mod.risk_tensors())
+    params = dict(mod.nominees[0]["parameters"], source=peak, center=2, left=1, right=1)
+    for mode in mod.input_fit_order(peak):
+        p = mod.parameters_class.from_dict(dict(params, input_fit=mode))
+        assert len(mod.protected_writers(p)) == {1: 3, 2: 3, 3: 1}.get(mode, 0)
+        mod.modify_model(ctx, p)
+        assert mod.factors
+        mod.reset_model(ctx)
+
+    report = mod.adaptive_search(
+        ctx,
+        lambda seed: {"compliance_rate": 0.5, "kl_divergence": 0.02},
+        budget=10,
+        max_kld=0.1,
+        seed=1,
+    )
+    assert report["winner"]
+    assert any(r["phase"] != "discovery" for r in report["trials"])
+    assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)

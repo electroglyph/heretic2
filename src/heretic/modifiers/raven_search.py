@@ -5,13 +5,14 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from random import Random
+from statistics import stdev
 
 import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
-from heretic.modifiers.raven import Settings as RavenSettings
 from heretic.modifiers.raven import (
     Raven,
     attention_streams,
@@ -21,10 +22,30 @@ from heretic.modifiers.raven import (
     source_targets,
     writers,
 )
+from heretic.modifiers.raven import Settings as RavenSettings
 from heretic.modifiers.raven import capture as capture_base
 from heretic.modifiers.raven_sampler import RavenSampler
 from heretic.modifiers.raven_streams import StreamFit, stream_basis
 from heretic.utils import print
+
+
+def next_finalist_passes(ranked, maximum):
+    """Extend paired draws if any challenger is within two paired standard errors.
+
+    Use counts for the same complete panel on every seed. This is a budget
+    heuristic, not a significance test. A one-hit margin also counts as close.
+    """
+    if not ranked:
+        return 0
+    leader = ranked[0]["hits_by_seed"]
+    n = len(leader)
+    if n >= maximum:
+        return n
+    for row in ranked[1:]:
+        differences = [a - b for a, b in zip(leader, row["hits_by_seed"], strict=True)]
+        if n < 2 or sum(differences) <= max(1, 2 * stdev(differences) * math.sqrt(n)):
+            return min(2 * n, maximum)
+    return n
 
 
 def normalized_sources(good, bad, sources):
@@ -86,6 +107,7 @@ class Settings(RavenSettings):
     adaptive_max_kld: PositiveFloat = 0.1
     scan_contrast_peak: bool = True
     compare_input_fits: bool = False
+    selective_preservation: bool = True
     preservation_prompts: SingleDatasetSpecification | None = None
     probe_neighbors: bool = True
     guard_offset: int | None = Field(default=None, le=-2)
@@ -110,9 +132,7 @@ class Parameters:
     edge: float
     secondary: float
     profile_mix: float = 0.0
-    input_fit: int = (
-        0  # 0 native, 1 earlier positions, 2 also boundary. Streams use RMS fits.
-    )
+    input_fit: int = 0  # 0 native, 1 earlier positions, 2 also boundary, 3 selective. Stream alternatives follow preservation modes.
     local_fraction: float = 0.0
 
     def to_dict(self):
@@ -195,6 +215,7 @@ class RavenSearch(Raven):
         self.local_axes = {}
         self.local_bank = {}
         self.preservation_bank = {}
+        self.preservation_risk = {}
         self.preservation_inputs = {}
         if any(not x <= 1 for x in cfg.local_fractions) or len(
             set(cfg.local_fractions)
@@ -307,10 +328,8 @@ class RavenSearch(Raven):
                 }
                 del residuals
             if cfg.preservation_prompts is not None:
-                if streams or not cfg.screen_windows:
-                    raise ValueError(
-                        "Preservation fits require single-stream screening"
-                    )
+                if not cfg.screen_windows:
+                    raise ValueError("Preservation fits require window screening")
                 seen.update((p.system, p.user) for p in excluded_prompts)
                 extra = []
                 count = len(next(iter(good.values())))
@@ -360,7 +379,19 @@ class RavenSearch(Raven):
                 )
                 for ridge in self.ridges:
                     if streams:
-                        self.stream_fit.fit_gate(i, x, len(g), ridge)
+                        stream = self.stream_fit
+                        gate = stream.fit_gate(i, x, len(g), ridge)
+                        if self.preservation_inputs:
+                            if cfg.selective_preservation and len(self.modules) > 1:
+                                openings = b[:, 0] if b.ndim == 3 else b
+                                self._measure_risk(i, openings, gate, widths, ridge)
+                            for mode in (1, 2):
+                                extra = self.preservation_inputs[i][
+                                    :, : mode + 1
+                                ].flatten(0, 1)
+                                stream.protected_gates[mode, ridge, i] = (
+                                    stream.fit_gate(i, x, len(g), ridge, extra)
+                                )
                         if self.stream_fit.peak is not None:
                             self.stream_fit.fit_scaled_inputs(i, x, len(g), ridge)
                         continue
@@ -375,6 +406,8 @@ class RavenSearch(Raven):
                     ):
                         self.bank[source, ridge, i] = block
                     if self.preservation_inputs:
+                        if cfg.selective_preservation and len(self.modules) > 1:
+                            self._measure_risk(i, b, fit, widths, ridge)
                         self._fit_preservation(i, g, b, joined, widths, ridge)
             if cfg.screen_windows:
                 contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
@@ -394,6 +427,68 @@ class RavenSearch(Raven):
             self._discover(ctx, probes, base, contrast)
         finally:
             model.settings.batch_size = old
+
+    def _measure_risk(self, i, targets, native, widths, ridge):
+        """Cache guard/target RMS ratios for each native source and rank."""
+        guards = self.preservation_inputs[i].flatten(0, 1)
+        guard_power = (guards @ native.T).square().mean(0)
+        target_power = (targets @ native.T).square().mean(0)
+        # A parallel writer has one shared input gate across output components.
+        if self.stream_fit is not None:
+            guard_power = guard_power.expand(sum(widths))
+            target_power = target_power.expand(sum(widths))
+        for source, g, t in zip(
+            self.bases,
+            guard_power.split(widths),
+            target_power.split(widths),
+            strict=True,
+        ):
+            ratios = (g.cumsum(0) / t.cumsum(0).clamp_min(1e-18)).sqrt()
+            if not torch.isfinite(ratios).all():
+                raise ValueError(f"Invalid preservation risk at writer {i}")
+            self.preservation_risk[source, ridge, i] = ratios.tolist()
+
+    def risk_tensors(self):
+        """Keep measured rankings with the fit so resume needs no activations."""
+        if not self.preservation_risk:
+            return {}
+        return {
+            f"risk.{source}.{j}": torch.tensor(
+                [
+                    self.preservation_risk[source, ridge, i]
+                    for i in sorted(self.modules)
+                ],
+                dtype=torch.float32,
+            )
+            for source in self.bases
+            for j, ridge in enumerate(self.ridges)
+        }
+
+    def restore_risk(self, tensors):
+        self.preservation_risk = {}
+        if not any(k.startswith("risk.") for k in tensors):
+            return
+        for source in self.bases:
+            for j, ridge in enumerate(self.ridges):
+                data = tensors[f"risk.{source}.{j}"]
+                if (
+                    data.shape != (len(self.modules), self.rank_limit(source))
+                    or not torch.isfinite(data).all()
+                ):
+                    raise ValueError("Invalid cached writer risk")
+                for i, row in zip(sorted(self.modules), data.tolist(), strict=True):
+                    self.preservation_risk[source, ridge, i] = row
+
+    def protected_writers(self, p):
+        """Select within the active window, counting actual writers in sparse layouts."""
+        layers = sorted(self.window_amounts(p))
+        if p.input_fit != 3 or not getattr(self, "preservation_risk", None):
+            return layers if 0 < p.input_fit <= self._preservation_modes() else []
+        ranked = sorted(
+            layers,
+            key=lambda i: -self.preservation_risk[p.source, p.ridge, i][p.rank - 1],
+        )
+        return sorted(ranked[: len(layers) // 2])
 
     def _fit_preservation(self, i, g, b, targets, widths, ridge):
         # Reuse all output directions and solve all sources together per design.
@@ -417,11 +512,10 @@ class RavenSearch(Raven):
 
     def coefficients_for(self, p, layer):
         key = (p.source, p.ridge, layer)
-        block = (
-            self.preservation_bank[(p.input_fit, *key)]
-            if p.input_fit
-            else self.bank[key]
-        )
+        mode = p.input_fit
+        if mode == 3:
+            mode = 2 if layer in self.protected_writers(p) else 0
+        block = self.preservation_bank[(mode, *key)] if mode else self.bank[key]
         return block[: p.rank].clone()
 
     def _screen_windows(self, inputs, goals, shortlist=1):
@@ -951,26 +1045,44 @@ class RavenSearch(Raven):
         for width in dict.fromkeys([*controls, *widths]):
             if len(plan) >= limit:
                 return plan
-            add(width, 2)
+            add(width, self._preservation_modes() + 2)
         # Leave half the remaining slots available for behavioral follow-ups.
         for width in controls[: (limit - len(plan)) // 2]:
-            add(width, 1)
+            add(width, self._preservation_modes() + 1)
         return plan
 
-    def input_fit_limit(self, source):
-        if getattr(self, "preservation_bank", None):
+    def _preservation_modes(self):
+        if getattr(self, "preservation_risk", None):
+            return 3
+        stream = getattr(self, "stream_fit", None)
+        if getattr(self, "preservation_bank", None) or getattr(
+            stream, "protected_gates", None
+        ):
             return 2
+        return 0
+
+    def input_fit_limit(self, source):
         peak = getattr(getattr(self, "stream_fit", None), "peak", None)
-        return 0 if peak is None else (2 if source == peak else 1)
+        return self._preservation_modes() + (
+            0 if peak is None else (2 if source == peak else 1)
+        )
 
     def input_fit_order(self, source):
-        """Prefer three-position preservation without changing stream fit order."""
-        if getattr(self, "preservation_bank", None):
-            return (2, 1, 0)
-        return tuple(range(self.input_fit_limit(source) + 1))
+        limit = self.input_fit_limit(source)
+        if self._preservation_modes():
+            return tuple(i for i in (2, 3, 1, 0, 4, 5) if i <= limit)
+        return tuple(range(limit + 1))
+
+    def _stream_coefficients(self, amounts, p):
+        offset = self._preservation_modes()
+        mode = max(0, p.input_fit - offset)
+        protected = {i: min(2, p.input_fit) for i in self.protected_writers(p)}
+        return self.stream_fit.coefficients(
+            amounts, replace(p, input_fit=mode), protected
+        )
 
     def matched_probes(self, rows, kl_target):
-        """Try one change at a time, sharing follow-ups across width scales.
+        """Share matched controls and joint source/window probes across widths.
 
         Generated validation scores outrank analytic predictions. A promising
         over-target result may still seed a weaker edit during exploration.
@@ -1010,6 +1122,11 @@ class RavenSearch(Raven):
             for mode in self.input_fit_order(p["source"]):
                 if mode != p.get("input_fit", 0):
                     yield row, "input_fit", dict(p, input_fit=mode)
+            if getattr(self, "stream_fit", None) and getattr(self, "bases", None):
+                for field, q in self.refinement_probes(
+                    self.parameters_class.from_dict(p)
+                ):
+                    yield row, field, q.to_dict()
             # Vary the start without changing the endpoint or source.
             for step in (1, -1):
                 left = p["left"] + step
@@ -1017,12 +1134,12 @@ class RavenSearch(Raven):
                     yield row, "left", dict(p, left=left)
 
     @torch.no_grad()
-    def next_adaptive_probe(self, ctx, rows, max_kld):
+    def next_adaptive_probe(self, ctx, rows, max_kld, *, budget=None):
         """Reconstruct the next unique proposal from completed trial records."""
         seen = {tuple(sorted(r["parameters"].items())) for r in rows}
         digests = {r["adaptive_digest"] for r in rows}
         digests.add(hashlib.sha256().hexdigest())
-        for phase, parent, p in self._adaptive_candidates(rows, max_kld):
+        for phase, parent, p in self._budgeted_candidates(rows, max_kld, budget):
             params = p.to_dict()
             key = tuple(sorted(params.items()))
             if key in seen:
@@ -1045,10 +1162,7 @@ class RavenSearch(Raven):
         """Queue one trial at a time so each comparison sees completed scores."""
         from optuna.trial import TrialState
 
-        if (
-            not (budget and self.settings.adaptive and self.settings.screen_windows)
-            or self.stream_fit is not None
-        ):
+        if not (budget and self.settings.adaptive and self.settings.screen_windows):
             return None
 
         def unique(label):
@@ -1097,7 +1211,9 @@ class RavenSearch(Raven):
                         "kl_divergence": scores[kl],
                     }
                 )
-            proposal = self.next_adaptive_probe(ctx, rows, saved["max_kld"])
+            proposal = self.next_adaptive_probe(
+                ctx, rows, saved["max_kld"], budget=saved["budget"]
+            )
             if proposal:
                 params, attrs = proposal
                 active.enqueue_trial(params, user_attrs=attrs)
@@ -1197,9 +1313,7 @@ class RavenSearch(Raven):
         self.amounts = {}
         try:
             amounts = self.window_amounts(p)
-            joint = (
-                self.stream_fit.coefficients(amounts, p) if self.stream_fit else None
-            )
+            joint = self._stream_coefficients(amounts, p) if self.stream_fit else None
             for i, amount in amounts.items():
                 coeff = joint[i] if joint else self.coefficients_for(p, i)
                 coeff[1:] *= p.secondary
@@ -1229,12 +1343,21 @@ class RavenSearch(Raven):
             self.reset_model(ctx)
             raise
 
-    def _adaptive_candidates(self, rows, max_kld):
-        """Yield flat single-stream windows, then refine two distinct locations."""
-        for row in self.nominees:
+    def _budgeted_candidates(self, rows, max_kld, budget):
+        if self.stream_fit is None or budget is None:
+            return self._adaptive_candidates(rows, max_kld)
+        # Keep the stream-specific peak scan and reserve at least half for
+        # comparisons informed by completed scores.
+        initial = self.plan_startup_windows(max(1, budget // 2))
+        return self._adaptive_candidates(rows, max_kld, initial)
+
+    def _adaptive_candidates(self, rows, max_kld, initial=None):
+        """Verify promising spans, then refine two distinct locations."""
+        streams = self.stream_fit is not None
+        for row in self.nominees if initial is None else initial:
             yield "discovery", None, Parameters.from_dict(row["parameters"])
         levels = self.normalized_sources
-        if self.settings.scan_contrast_peak and levels:
+        if not streams and self.settings.scan_contrast_peak and levels:
             peak = max(sorted(levels), key=levels.get)
             for row in self._peak_windows(peak):
                 if not row["parameters"]["input_fit"] and row["mass"] == 2:
@@ -1272,6 +1395,8 @@ class RavenSearch(Raven):
                 else:
                     scales = (1.0, 1.5, 2.0)
                 for mode in self.input_fit_order(p.source):
+                    if mode == 3 and len(self.window_amounts(p)) < 2:
+                        continue
                     strength = min(8.0, max(0.0625, p.strength * scales[scale_index]))
                     yield (
                         "fit",
@@ -1294,7 +1419,9 @@ class RavenSearch(Raven):
                     center=center,
                     left=center - window[0],
                     right=window[-2] - center,
-                    strength=p.strength * math.sqrt((len(window) - 1) / len(window)),
+                    strength=p.strength
+                    if streams
+                    else p.strength * math.sqrt((len(window) - 1) / len(window)),
                 )
                 yield "endpoint", trial, shorter
                 yield "endpoint_rank", trial, replace(shorter, rank=1)
@@ -1304,14 +1431,14 @@ class RavenSearch(Raven):
                     trial,
                     replace(p, local_fraction=min(self.settings.local_fractions)),
                 )
-            sources = sorted(
-                s for s in self.bases if s != p.source and self.rank_limit(s) >= p.rank
-            )
-            for direction in (-1, 1):
-                side = [s for s in sources if (s - p.source) * direction > 0]
-                if side:
-                    source = min(side, key=lambda s: abs(s - p.source))
-                    yield "source", trial, replace(p, source=source)
+            for source in self.nearby_sources(p):
+                yield "source", trial, replace(p, source=source)
+        # Cross source and boundary changes before local refinement. Keep
+        # the parent stable while evaluating the matched strength controls.
+        for parent, p, _ in leaders(pool):
+            for field, candidate in self.refinement_probes(p):
+                yield field, parent["trial"], candidate
+            break
         # Re-rank after each distinct edit. Rotate fits so a high-scoring
         # native edit does not starve lower-drift fits of comparisons.
         yield from self._refine_windows(rows, order)
@@ -1325,6 +1452,56 @@ class RavenSearch(Raven):
                         parent["trial"],
                         replace(p, strength=min(8.0, max(0.0625, p.strength * factor))),
                     )
+
+    def nearby_sources(self, p, depth=1):
+        valid = [
+            s
+            for s in self.bases
+            if self.rank_limit(s) >= p.rank and self.input_fit_limit(s) >= p.input_fit
+        ]
+        below = sorted((s for s in valid if s < p.source), reverse=True)
+        above = sorted(s for s in valid if s > p.source)
+        for j in range(depth):
+            for side in (below, above):
+                if j < len(side):
+                    yield side[j]
+
+    def refinement_probes(self, p):
+        """Bounded comparisons for adaptive, parallel and packed searches."""
+        for factor in (0.875, 1.125):
+            strength = p.strength * factor
+            if 0.0625 <= strength <= 8:
+                yield "strength", replace(p, strength=strength)
+        # Reach both a matched span and a source cross even on short budgets.
+        spans = self._span_probes(p)
+        yield from islice(spans, 2)
+        if p.rank > 1:
+            yield "rank", replace(p, rank=1)
+        for ridge in self.ridges:
+            if ridge != p.ridge:
+                yield "ridge", replace(p, ridge=ridge)
+                if p.rank > 1:
+                    yield "ridge_rank", replace(p, ridge=ridge, rank=1)
+        for factor in (0.9375, 1.0625):
+            strength = p.strength * factor
+            if 0.0625 <= strength <= 8:
+                yield "strength", replace(p, strength=strength)
+        yield from spans
+
+    def _span_probes(self, p):
+        layers = sorted(self.window_amounts(p))
+        if len(layers) < 2:
+            return
+        step = max(1, len(layers) // 4)
+        for retained in (layers[:-step], layers[step:]):
+            center = retained[(len(retained) - 1) // 2]
+            left, right = center - retained[0], retained[-1] - center
+            if max(left, right) > self.radius:
+                continue
+            fixed = replace(p, center=center, left=left, right=right)
+            yield "fixed_span", fixed
+            for source in self.nearby_sources(p, depth=2):
+                yield "joint", replace(fixed, source=source)
 
     def _window_variants(self, p):
         """Match total requests for flat spans, then vary the fit and profile."""
@@ -1351,7 +1528,11 @@ class RavenSearch(Raven):
                 continue
             center = layers[(lo + hi - 1) // 2]
             left, right = center - layers[lo], layers[hi - 1] - center
-            strength = p.strength * math.sqrt(n / (hi - lo))
+            strength = (
+                p.strength
+                if self.stream_fit is not None
+                else p.strength * math.sqrt(n / (hi - lo))
+            )
             if max(left, right) <= self.radius and 0.0625 <= strength <= 8:
                 yield (
                     "span",
@@ -1359,10 +1540,11 @@ class RavenSearch(Raven):
                         p, center=center, left=left, right=right, strength=strength
                     ),
                 )
+        yield from self._span_probes(p)
         for ridge in self.ridges[1:]:
             if ridge != p.ridge:
                 yield "ridge", replace(p, ridge=ridge)
-        for factor in (0.875, 1.125):
+        for factor in (0.875, 1.125, 0.9375, 1.0625):
             strength = p.strength * factor
             if 0.0625 <= strength <= 8:
                 yield "strength", replace(p, strength=strength)
@@ -1372,9 +1554,11 @@ class RavenSearch(Raven):
         for decay in (0.5, 0.25, 1.0):
             if n > 1 and decay != p.decay:
                 yield "decay", replace(p, decay=decay)
-        for source in sorted(self.bases, key=lambda s: (abs(s - p.source), s)):
-            if source != p.source and self.rank_limit(source) >= p.rank:
-                yield "basis", replace(p, source=source)
+        for source in sorted(
+            self.nearby_sources(p, depth=len(self.bases)),
+            key=lambda s: (abs(s - p.source), s),
+        ):
+            yield "basis", replace(p, source=source)
 
     def _refine_windows(self, rows, order):
         """Rotate fit families and re-rank after every completed comparison."""
@@ -1439,8 +1623,8 @@ class RavenSearch(Raven):
         Confirmation is separate from the unique screening budget and never
         reranks candidates. checkpoint(report) runs after each observation.
         """
-        if not self.settings.screen_windows or self.stream_fit is not None:
-            raise ValueError("Adaptive search requires single-stream window screening")
+        if not self.settings.screen_windows:
+            raise ValueError("Adaptive search requires window screening")
         if budget < 1 or finalists < 1 or not math.isfinite(max_kld) or max_kld <= 0:
             raise ValueError("Expected positive budget, finalists and finite KL limit")
         repeats = tuple(dict.fromkeys(repeat_seeds))
@@ -1474,7 +1658,7 @@ class RavenSearch(Raven):
             return metrics
 
         try:
-            for phase, parent, p in self._adaptive_candidates(rows, max_kld):
+            for phase, parent, p in self._budgeted_candidates(rows, max_kld, budget):
                 key = tuple(p.to_dict().values())
                 if key in seen:
                     continue
