@@ -1152,10 +1152,10 @@ class RavenSearch(Raven):
                     yield row, "left", dict(p, left=left)
 
     @torch.no_grad()
-    def next_adaptive_probe(self, ctx, rows, max_kld, *, budget=None):
+    def next_adaptive_probe(self, ctx, rows, max_kld, *, budget=None, projection=None):
         """Reconstruct the next unique proposal from completed trial records."""
         candidates = self._budgeted_candidates(rows, max_kld, budget)
-        return self._unique_probe(ctx, rows, candidates)
+        return self._unique_probe(ctx, rows, candidates, projection=projection)
 
     def next_stream_probe(self, ctx, rows, max_kld, *, diversify):
         """Use the same rounded-weight checks as adaptive startup."""
@@ -1297,22 +1297,33 @@ class RavenSearch(Raven):
                 yield "stream_strength", row["trial"], q
 
     @torch.no_grad()
-    def _unique_probe(self, ctx, rows, candidates):
-        seen = {tuple(sorted(r["parameters"].items())) for r in rows}
+    def _unique_probe(self, ctx, rows, candidates, *, projection=None):
+        # A packed comparison must retain its parent's projection, even when
+        # another method currently leads. Only unpaired probes use the default.
+        methods = {r["trial"]: r["projection"] for r in rows} if projection else {}
+        seen = {
+            (methods.get(r.get("trial")), tuple(sorted(r["parameters"].items())))
+            for r in rows
+        }
         digests = {r.get("adaptive_digest") for r in rows}
         digests.add(hashlib.sha256().hexdigest())
         for phase, parent, p in candidates:
             params = p.to_dict()
-            key = tuple(sorted(params.items()))
+            method = methods.get(parent, projection)
+            key = method, tuple(sorted(params.items()))
             if key in seen:
                 continue
             seen.add(key)
             try:
+                if method is not None:
+                    self.method = method
                 self.modify_model(ctx, p)
                 digest = self._applied_digest()
             finally:
                 self.reset_model(ctx)
             if digest not in digests:
+                if method is not None:
+                    params["projection"] = method
                 return params, {
                     "adaptive_phase": phase,
                     "adaptive_digest": digest,
@@ -1808,7 +1819,9 @@ class RavenSearch(Raven):
 
     def _refine_windows(self, rows, order):
         """Rotate fit families and re-rank after every completed comparison."""
-        tried = {tuple(sorted(r["parameters"].items())) for r in rows}
+        tried = {
+            (r.get("projection"), tuple(sorted(r["parameters"].items()))) for r in rows
+        }
 
         def proposals():
             ranked = sorted(rows, key=order)
@@ -1823,7 +1836,10 @@ class RavenSearch(Raven):
                         continue
                     p = Parameters.from_dict(parent["parameters"])
                     for label, candidate in self._window_variants(p):
-                        key = tuple(sorted(candidate.to_dict().items()))
+                        key = (
+                            parent.get("projection"),
+                            tuple(sorted(candidate.to_dict().items())),
+                        )
                         if key not in tried:
                             tried.add(key)
                             yield "refine_" + label, parent["trial"], candidate
