@@ -1406,12 +1406,19 @@ class RavenSearch(Raven):
     def rank_limit(self, source):
         return self.bases[source].shape[1]
 
+    def suggest_input_fit(self, trial, source):
+        # GPSampler intersects distributions across all completed trials.
+        # Use a common domain, then apply the source limit as we do for rank.
+        maximum = max(map(self.input_fit_limit, self.bases))
+        if not maximum:
+            return 0
+        requested = trial.suggest_int("input_fit", 0, maximum)
+        return min(requested, self.input_fit_limit(source))
+
     def suggest_parameters(self, ctx, trial):
-        # Only the input fit depends on whether this is the contrast peak.
         center = trial.suggest_categorical("center", sorted(self.modules))
         radius = self.radius
         source = trial.suggest_categorical("source", sorted(self.bases))
-        limit = self.input_fit_limit(source)
         return Parameters(
             source,
             trial.suggest_categorical("ridge", self.ridges),
@@ -1426,7 +1433,7 @@ class RavenSearch(Raven):
             trial.suggest_float("profile_mix", 0.0, 1.0)
             if self.settings.norm_profile
             else 0.0,
-            trial.suggest_int("input_fit", 0, limit) if limit else 0,
+            self.suggest_input_fit(trial, source),
             trial.suggest_categorical(
                 "local_fraction", [0.0, *self.settings.local_fractions]
             )
