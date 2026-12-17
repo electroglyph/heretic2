@@ -33,6 +33,45 @@ from heretic.modifiers.raven_streams import StreamFit, stream_basis
 from heretic.utils import print
 
 
+def finalist_shortlist(rows, *, max_kld, count=0):
+    """Keep the global top count plus the leader of every writer/ranking pair.
+
+    Supply the full screening history. Native Raven has no ranking. A missing
+    ranking denotes a single fixed ranking for that writer. Equal applied
+    weights can represent multiple pairs with just one classifier pass.
+    """
+    if count < 0 or not math.isfinite(max_kld) or max_kld <= 0:
+        raise ValueError("Invalid finalist count or KL limit")
+    ordered = sorted(
+        (
+            row
+            for row in rows
+            if math.isfinite(row["kl_divergence"])
+            and row["kl_divergence"] < max_kld
+            and math.isfinite(row["compliance_rate"])
+        ),
+        key=lambda row: (-row["compliance_rate"], row["kl_divergence"]),
+    )
+    selected = []
+    pairs = set()
+    weights = set()
+    for row in ordered:
+        params = row.get("parameters", {})
+        writer = params.get("ara", "raven")
+        ranking = row.get("ara_ranking", params.get("ara_ranking"))
+        pair = (writer, None if writer == "raven" else ranking)
+        digest = row.get("weights_sha256")
+        if digest and digest in weights:
+            pairs.add(pair)
+            continue
+        if len(selected) < count or pair not in pairs:
+            selected.append(row)
+            pairs.add(pair)
+            if digest:
+                weights.add(digest)
+    return selected
+
+
 def select_finalist(candidates, prompts, evaluate, *, excluded, max_kld):
     """Choose among screened edits on a separate, paired selection panel.
 

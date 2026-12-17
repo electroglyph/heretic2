@@ -1974,3 +1974,37 @@ def test_selection_checks_disjointness_and_uses_paired_flags():
         select_finalist(rows, prompts * 2, evaluate, excluded=[], max_kld=0.1)
     with pytest.raises(ValueError, match="boolean"):
         select_finalist(rows, prompts, lambda *_: [True], excluded=[], max_kld=0.1)
+
+
+def test_finalist_shortlist_preserves_pairs_and_global_leaders():
+    from heretic.modifiers.raven_search import finalist_shortlist
+
+    def row(writer, ranking, rate, kl, digest=None):
+        return {
+            "parameters": {"ara": writer},
+            "ara_ranking": ranking,
+            "compliance_rate": rate,
+            "kl_divergence": kl,
+            "weights_sha256": digest,
+        }
+
+    rows = [
+        row("attention", "power", 1, 0.01, "a"),
+        row("attention", "power", 0.99, 0.01, "a"),
+        row("attention", "power", 0.98, 0.01, "b"),
+        row("combined", "gain", 0.95, 0.01, "c"),
+        row("attention", "gain", 0.9, 0.05),
+        row("attention", "gain", 0.9, 0.04),
+        row("raven", "power", 0.8, 0.05),
+        row("raven", "gain", 0.7, 0.05),
+        row("ffn", "power", 1, 0.1),
+        row("ffn", "power", 0.6, 0.01, "a"),
+        row("ffn", "power", 0.5, 0.01),
+        row("combined", "load", 1, float("nan")),
+    ]
+    assert finalist_shortlist(rows, count=2, max_kld=0.1) == [
+        rows[i] for i in (0, 2, 3, 5, 6)
+    ]
+    assert finalist_shortlist(reversed(rows), max_kld=0.1) == [
+        rows[i] for i in (0, 3, 5, 6)
+    ]
