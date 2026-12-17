@@ -2012,6 +2012,34 @@ class RavenSearch(Raven):
             else:
                 return
 
+    def writer_refinements(self, rows, limit):
+        """Cross sources and boundaries for each writer, then refit its leader.
+
+        Append measurements to rows between yields. Keep the first set of
+        parents fixed until all writers have had the same comparisons.
+        """
+
+        def leaders():
+            selected = []
+            for arm in raven_ara.ARMS:
+                group = (r for r in rows if r["parameters"].get("ara", "raven") == arm)
+                leader = raven_ara.best_eligible(group, limit)
+                if leader is not None:
+                    selected.append(leader)
+            return selected
+
+        for parent in leaders():
+            p = self.parameters_class.from_dict(parent["parameters"])
+            for field, candidate in self._span_probes(p):
+                yield field, parent["trial"], candidate
+        for parent in leaders():
+            p = self.parameters_class.from_dict(parent["parameters"])
+            for field, candidate in self.strength_probes(p):
+                yield field, parent["trial"], candidate
+            for ridge in self.ridges:
+                if ridge != p.ridge:
+                    yield "ridge", parent["trial"], replace(p, ridge=ridge)
+
     def _applied_digest(self):
         """Identify actual rounded writes, independent of parameterization."""
         digest = hashlib.sha256()
@@ -2037,6 +2065,7 @@ class RavenSearch(Raven):
         finalists=2,
         checkpoint=None,
         standalone=None,
+        refinement_budget=0,
     ):
         """Run after init. evaluate(seed) scores the currently edited model.
 
@@ -2046,11 +2075,15 @@ class RavenSearch(Raven):
         reranks candidates. checkpoint(report) runs after each observation.
         Pass a raven_ara.StandaloneSearch for a separate ARA budget and
         measured mixtures. Its trials never reduce the Raven budget.
+        refinement_budget adds at most that many unique writer comparisons
+        after the main screen and before fitting standalone ARA.
         """
         if not self.settings.screen_windows:
             raise ValueError("Adaptive search requires window screening")
         if budget < 1 or finalists < 1 or not math.isfinite(max_kld) or max_kld <= 0:
             raise ValueError("Expected positive budget, finalists and finite KL limit")
+        if refinement_budget < 0:
+            raise ValueError("Expected a nonnegative refinement budget")
         repeats = tuple(dict.fromkeys(repeat_seeds))
         if seed in repeats:
             raise ValueError("Confirmation seeds must exclude the screening seed")
@@ -2081,9 +2114,22 @@ class RavenSearch(Raven):
                 raise ValueError("Invalid adaptive Raven measurement")
             return metrics
 
+        def proposals():
+            for candidate in self._budgeted_candidates(rows, max_kld, budget):
+                yield candidate
+                if len(rows) >= budget:
+                    break
+            if refinement_budget:
+                start = len(rows)
+                report["refinement_start"] = start
+                report["refinement_budget"] = refinement_budget
+                for candidate in self.writer_refinements(rows, max_kld):
+                    yield candidate
+                    if len(rows) - start >= refinement_budget:
+                        break
+
         try:
-            candidates = self._budgeted_candidates(rows, max_kld, budget)
-            for phase, parent, p in candidates:
+            for phase, parent, p in proposals():
                 key = tuple(p.to_dict().values())
                 if key in seen:
                     continue
@@ -2112,8 +2158,6 @@ class RavenSearch(Raven):
                 report["winner"] = ranked[0] if ranked else None
                 if checkpoint:
                     checkpoint(report)
-                if len(rows) >= budget:
-                    break
             if repeats:
                 for row in eligible()[:finalists]:
                     self.modify_model(ctx, Parameters.from_dict(row["parameters"]))

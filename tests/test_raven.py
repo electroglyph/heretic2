@@ -1896,3 +1896,22 @@ def test_ara_standalone_preserves_endpoints_and_restores_model():
     assert len(result["standalone_trials"]) == 2
     assert len(result["confirmations"]) == 3
     assert all(torch.equal(original[k], v) for k, v in base.state_dict().items())
+
+
+def test_writer_refinements_have_separate_budget_and_respect_kl():
+    mod = window_search()
+    ctx = Hybrid()
+    mod.init(ctx)
+    scores = iter([(0.5, 0.01), (1.0, 0.2), (0.8, 0.04)])
+
+    def measure(seed):
+        rate, kl = next(scores)
+        return {"compliance_rate": rate, "kl_divergence": kl}
+
+    report = mod.adaptive_search(
+        ctx, measure, budget=1, refinement_budget=2, max_kld=0.1, seed=1
+    )
+    assert report["refinement_start"] == 1
+    assert len(report["trials"]) == 3
+    assert report["winner"]["trial"] == 3
+    assert not mod.snapshots
