@@ -2152,6 +2152,7 @@ class RavenSearch(Raven):
 
         Use a fresh response context for each call. Return a dictionary with
         compliance_rate and kl_divergence plus any per-example evidence.
+        Confirm the top finalists plus each eligible writer and ranking leader.
         Confirmation is separate from the unique screening budget and never
         reranks candidates. checkpoint(report) runs after each observation.
         Pass a raven_ara.StandaloneSearch for a separate ARA budget and
@@ -2232,6 +2233,7 @@ class RavenSearch(Raven):
                         requested=self.window_amounts(p),
                         applied=self.amounts.copy(),
                         ara_metrics=self.ara_metrics(),
+                        ara_ranking=self.settings.ara_ranking,
                         weights_sha256=digest,
                     )
                 )
@@ -2240,7 +2242,7 @@ class RavenSearch(Raven):
                 if checkpoint:
                     checkpoint(report)
             if repeats:
-                for row in eligible()[:finalists]:
+                for row in finalist_shortlist(rows, max_kld=max_kld, count=finalists):
                     self.modify_model(ctx, Parameters.from_dict(row["parameters"]))
                     if self._applied_digest() != row["weights_sha256"]:
                         raise RuntimeError(

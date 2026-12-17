@@ -1582,7 +1582,7 @@ def test_stream_probes_follow_layout_and_prompt_scores(layers):
 
 @pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
 @torch.inference_mode()
-def test_ara_matched_writers_restore_and_replay(model_type):
+def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
     from dataclasses import replace
 
     from heretic.modifiers.raven_ara import ARMS, Calibration
@@ -1632,6 +1632,26 @@ def test_ara_matched_writers_restore_and_replay(model_type):
         mod.modify_model(ctx, mod.parameters_class.from_dict(p.to_dict()))
         assert digest == mod._applied_digest()
         mod.reset_model(ctx)
+
+    monkeypatch.setattr(
+        mod,
+        "_budgeted_candidates",
+        lambda *_: iter([
+            ("discovery", None, native),
+            ("discovery", None, replace(native, ara="attention")),
+        ]),
+    )
+    report = mod.adaptive_search(
+        ctx,
+        lambda seed: dict(compliance_rate=0.5, kl_divergence=0.01),
+        budget=2,
+        max_kld=0.1,
+        seed=1,
+        repeat_seeds=[2],
+        finalists=1,
+    )
+    assert report["winner"]["trial"] == 1
+    assert [r["trial"] for r in report["confirmations"]] == [1, 2]
 
 
 def test_ara_pairs_use_live_trials_and_keep_projection():
