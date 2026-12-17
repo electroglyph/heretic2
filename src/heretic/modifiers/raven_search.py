@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from itertools import islice
 from random import Random
@@ -14,6 +15,7 @@ import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
+from heretic.modifiers import raven_ara
 from heretic.modifiers.raven import (
     Raven,
     attention_streams,
@@ -102,6 +104,10 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 
 class Settings(RavenSettings):
+    ara: bool = False
+    ara_examples: PositiveInt = 64
+    ara_column_fraction: float = Field(default=0.1, gt=0, le=1)
+    ara_iterations: PositiveInt = 20
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
     adaptive: bool = True
@@ -135,6 +141,7 @@ class Parameters:
     profile_mix: float = 0.0
     input_fit: int = 0  # 0 native, 1 earlier positions, 2 also boundary, 3 selective. Stream alternatives follow preservation modes.
     local_fraction: float = 0.0
+    ara: str = "raven"
 
     def to_dict(self):
         return asdict(self)
@@ -144,7 +151,10 @@ class Parameters:
         return cls(**data)
 
     def to_presentation_dict(self):
-        return {k: f"{v:.5g}" for k, v in self.to_dict().items()}
+        return {
+            k: v if isinstance(v, str) else f"{v:.5g}"
+            for k, v in self.to_dict().items()
+        }
 
     def amplitude(self, i):
         distance = abs(i - self.center)
@@ -209,6 +219,7 @@ class RavenSearch(Raven):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        self.ara = raven_ara.Calibration(model, self.modules) if cfg.ara else None
         if "screen_windows" not in cfg.model_fields_set and attention_streams(
             model, self.modules
         ):
@@ -263,11 +274,24 @@ class RavenSearch(Raven):
                     ]
                 )
                 probes.extend(prompts[:n])
-                groups.append(
-                    capture(
-                        model, self.modules, prompts[n:], guard_offset=cfg.guard_offset
+                group = "bad" if groups else "good"
+                with (
+                    self.ara.collect(model, prompts[n:], group, cfg.ara_examples)
+                    if self.ara
+                    else nullcontext()
+                ):
+                    groups.append(
+                        capture(
+                            model,
+                            self.modules,
+                            prompts[n:],
+                            guard_offset=cfg.guard_offset,
+                        )
                     )
-                )
+                if self.ara:
+                    self.ara.attention(group, groups[-1][0], cfg.ara_examples)
+            if self.ara and not cfg.screen_windows:
+                self.ara.prepare()
             (good, rg, pg), (bad, rb, pb) = groups
             streams = cfg.screen_windows and hasattr(rg, "injection")
             self.stream_fit = None
@@ -308,9 +332,16 @@ class RavenSearch(Raven):
                 max(self.modules) - min(self.modules),
             )
             if cfg.screen_windows:
-                validation, residuals, _ = capture(
-                    model, self.modules, probes, guard_offset=cfg.guard_offset
-                )
+                with (
+                    self.ara.collect(model, probes, "validation", len(probes))
+                    if self.ara and hasattr(next(iter(self.modules.values())), "matrix")
+                    else nullcontext()
+                ):
+                    validation, residuals, _ = capture(
+                        model, self.modules, probes, guard_offset=cfg.guard_offset
+                    )
+                if self.ara:
+                    self.ara.prepare()
                 if streams:
                     self.stream_fit = StreamFit(
                         rg,
@@ -1450,6 +1481,9 @@ class RavenSearch(Raven):
             )
             if self.settings.local_fractions
             else 0.0,
+            trial.suggest_categorical("ara", raven_ara.ARMS)
+            if self.settings.ara
+            else "raven",
         )
 
     def window_amounts(self, p):
@@ -1491,6 +1525,9 @@ class RavenSearch(Raven):
         self.basis = shared
         self.factors.clear()
         self.amounts = {}
+        self.edits = {}
+        if p.ara not in raven_ara.ARMS or (p.ara != "raven" and not self.settings.ara):
+            raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
             joint = self._stream_coefficients(amounts, p) if self.stream_fit else None
@@ -1506,7 +1543,24 @@ class RavenSearch(Raven):
                         self.local_bank[p.ridge, i],
                         p.local_fraction,
                     )
-                ratio = float(coeff.norm()) / self.norms[i]
+                writes = [
+                    raven_ara.Write(
+                        i,
+                        "attention",
+                        self.modules[i],
+                        self.basis,
+                        coeff,
+                        self.norms[i],
+                        {},
+                    )
+                ]
+                if p.ara != "raven":
+                    writes = list(
+                        self.ara.refine(
+                            i, self.modules[i], self.basis, coeff, p, self.settings
+                        )
+                    )
+                ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
                 if ratio:
                     self.factors[i] = coeff, ratio
                     if p.profile_mix:
@@ -1518,10 +1572,37 @@ class RavenSearch(Raven):
                     self.amounts[i] = min(
                         amount, self.settings.max_relative_norm / ratio
                     )
-                    self._apply(i, amount)
+                    for write in writes:
+                        slot = i if write.kind == "attention" else i + self.ara.offset
+                        self.edits[slot] = write
+                        self._apply_write(slot, write, self.amounts[i])
         except BaseException:
             self.reset_model(ctx)
             raise
+
+    def _apply_write(self, slot, write, amount):
+        if not self.settings.ara:
+            return self._apply(slot, amount)
+        w = write.module.weight
+        self.snapshots[w] = w.detach().to("cpu", copy=True)
+        updated = torch.addmm(
+            w.float(), write.basis.to(w.device), write.coeff.to(w.device), alpha=amount
+        ).to(w.dtype)
+        if not updated.isfinite().all():
+            raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
+        w.copy_(updated)
+
+    def ara_metrics(self):
+        return {
+            str(slot): dict(
+                layer=w.layer,
+                kind=w.kind,
+                relative_norm=self.amounts[w.layer] * float(w.coeff.norm()) / w.norm,
+                **w.diagnostics,
+            )
+            for slot, w in self.edits.items()
+            if w.diagnostics
+        }
 
     def _budgeted_candidates(self, rows, max_kld, budget):
         if self.stream_fit is None or budget is None:
@@ -1856,8 +1937,8 @@ class RavenSearch(Raven):
     def _applied_digest(self):
         """Identify actual rounded writes, independent of parameterization."""
         digest = hashlib.sha256()
-        for layer in sorted(self.amounts):
-            weight = self.modules[layer].weight
+        for layer in sorted(self.edits):
+            weight = self.edits[layer].module.weight
             current = weight.detach().cpu()
             if torch.equal(current, self.snapshots[weight]):
                 continue
@@ -1920,7 +2001,10 @@ class RavenSearch(Raven):
             return metrics
 
         try:
-            for phase, parent, p in self._budgeted_candidates(rows, max_kld, budget):
+            candidates = self._budgeted_candidates(rows, max_kld, budget)
+            for phase, parent, p in raven_ara.adaptive_controls(
+                self, rows, candidates, max_kld
+            ):
                 key = tuple(p.to_dict().values())
                 if key in seen:
                     continue
@@ -1941,6 +2025,7 @@ class RavenSearch(Raven):
                         parameters=p.to_dict(),
                         requested=self.window_amounts(p),
                         applied=self.amounts.copy(),
+                        ara_metrics=self.ara_metrics(),
                         weights_sha256=digest,
                     )
                 )

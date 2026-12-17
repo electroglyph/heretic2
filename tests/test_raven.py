@@ -1525,3 +1525,119 @@ def test_stream_probes_follow_layout_and_prompt_scores(layers):
         for row in rows:
             hits = row["hits_by_prompt"]
             row["hits_by_prompt"] = hits[1:] + hits[:1]
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+@torch.inference_mode()
+def test_ara_matched_writers_restore_and_replay(model_type):
+    from dataclasses import replace
+
+    from heretic.modifiers.raven_ara import ARMS, Calibration
+
+    ctx = model_type()
+    forward = ctx.get_logits
+    for layer in ctx.layers:
+        w = torch.nn.Linear(2, 2, bias=False)
+        w.weight.copy_(torch.eye(2))
+        layer.mlp = SimpleNamespace(shared_experts=SimpleNamespace(down_proj=w))
+
+    def logits(prompts):
+        idx = torch.tensor([int("harmful" in p.user) for p in prompts])
+        for layer in ctx.layers:
+            layer.mlp.shared_experts.down_proj(torch.eye(2)[idx][:, None])
+        return forward(prompts)
+
+    ctx.get_logits = logits
+    mod = window_search()
+    mod.settings.ara = True
+    mod.settings.ara_examples = 4
+    mod.init(ctx)
+    native = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    for arm in ARMS:
+        p = replace(native, ara=arm)
+        mod.modify_model(ctx, p)
+        expected = (
+            {"attention", "ffn"}
+            if arm == "combined"
+            else {"attention" if arm == "raven" else arm}
+        )
+        assert {w.kind for w in mod.edits.values()} == expected
+        assert mod.snapshots
+        assert any(not torch.equal(w, old) for w, old in mod.snapshots.items())
+        if arm != "raven":
+            assert mod.ara_metrics()
+            for stats in mod.ara_metrics().values():
+                assert stats["columns"] == 1
+                assert stats["loss"] <= stats["initial_loss"]
+                assert stats["relative_norm"] <= mod.settings.max_relative_norm + 1e-7
+        digest = mod._applied_digest()
+        mod.reset_model(ctx)
+        assert all(
+            torch.equal(w.module.weight, torch.eye(2)) for w in mod.edits.values()
+        )
+        mod.ara = Calibration(ctx, mod.modules, mod.ara.tensors)
+        mod.modify_model(ctx, mod.parameters_class.from_dict(p.to_dict()))
+        assert digest == mod._applied_digest()
+        mod.reset_model(ctx)
+
+
+def test_ara_pairs_use_live_trials_and_keep_projection():
+    from heretic.modifiers.raven_ara import ARMS, enqueue
+
+    queued = []
+    study = SimpleNamespace(
+        enqueue_trial=lambda params, user_attrs: queued.append((params, user_attrs))
+    )
+    mod = window_search()
+    mod.settings.ara = True
+    row = {
+        "trial": 1,
+        "parameters": {"ara": "raven", "strength": 1.7},
+        "projection": "stochastic",
+        "kl_divergence": 0.03,
+        "compliance_rate": 0.4,
+    }
+    rows = [row]
+    for i in range(1, 15):
+        if enqueue(study, mod, rows, 0.1, 4, 15):
+            params, attrs = queued[-1]
+            assert attrs["parent_trial"] == 1
+            assert params.pop("projection") == row["projection"]
+            rows.append(dict(row, trial=i + 1, parameters=params))
+        else:
+            rows.append(dict(row, trial=i + 1))
+    assert [p["ara"] for p, _ in queued] == list(ARMS[1:])
+    assert not enqueue(study, mod, rows, 0.1, 4, 15)
+
+
+def test_ara_packed_calibration_excludes_padding_and_validation():
+    from heretic.modifiers.raven_ara import Calibration, holdout_controls
+
+    class Writer:
+        def __init__(self, matrix):
+            self.matrix = matrix
+
+    down = torch.nn.Identity()
+    model = SimpleNamespace(
+        settings=SimpleNamespace(batch_size=2),
+        get_layers=lambda: [SimpleNamespace(ffn_down=down)],
+        sequences=lambda batch: batch,
+        last_indices=lambda batch: torch.tensor(
+            [j * max(batch) + n - 1 for j, n in enumerate(batch)]
+        ),
+    )
+    modules = {0: Writer(torch.nn.Identity())}
+    fit = Calibration(model, modules)
+    for offset, group in enumerate(("good", "bad", "validation")):
+        x = torch.arange(8)[:, None].float() + offset * 10
+        with fit.collect(model, [3, 1, 2], group, 3):
+            down(x[:6])
+            down(x[6:])
+        fit.attention(group, {0: x}, 3)
+        assert not down._forward_pre_hooks
+    writer = Calibration(model, modules, fit.tensors).ffn[0]
+    assert writer.examples.flatten().tolist() == [2, 3, 7, 12, 13, 17]
+    assert writer.probes.flatten().tolist() == [22, 23, 27]
+    controls = holdout_controls({"ara": "combined", "rank": 2}, "stochastic")
+    assert set(controls) == {"ara_raven", "ara_attention", "ara_ffn"}
+    assert all(m == "stochastic" and p["rank"] == 2 for m, p in controls.values())
