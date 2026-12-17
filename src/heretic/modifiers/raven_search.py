@@ -1723,6 +1723,38 @@ class RavenSearch(Raven):
         seeds = [
             r for r in rows if r["phase"] in ("discovery", "contrast", "ara_control")
         ]
+        if self.settings.ara:
+            # Test shared higher strengths before reducing writers to one
+            # leader per window. Only original discoveries can anchor this
+            # comparison, so its own results cannot start another sweep.
+            for parent in sorted(seeds, key=order):
+                p = Parameters.from_dict(parent["parameters"])
+                kl = parent["kl_divergence"]
+                if (
+                    p.ara != "raven"
+                    or parent["phase"] == "ara_control"
+                    or not 0 < kl < max_kld
+                    or not 0 < parent["compliance_rate"] < 1
+                    or p.strength >= 8
+                ):
+                    continue
+                paired = {
+                    r["kl_divergence"]
+                    for r in seeds
+                    if r["phase"] == "ara_control"
+                    and r.get("projection") == parent.get("projection")
+                    and replace(Parameters.from_dict(r["parameters"]), ara="raven") == p
+                    and 0 < r["kl_divergence"] < kl
+                }
+                for measured in sorted(paired):
+                    strength = min(8.0, p.strength * math.sqrt(kl / measured))
+                    for arm in raven_ara.ARMS:
+                        yield "ara_strength", parent["trial"], replace(
+                            p, ara=arm, strength=strength
+                        )
+                if paired:
+                    break
+            seeds.extend(r for r in rows if r["phase"] == "ara_strength")
         anchors = list(leaders(seeds))
         for scale_index in range(3):
             if streams and scale_index == 1:
@@ -1772,6 +1804,7 @@ class RavenSearch(Raven):
                 "source_control",
                 "peak_span",
                 "ara_control",
+                "ara_strength",
             )
         ]
         for parent, p, window in leaders(pool):

@@ -1735,3 +1735,22 @@ def test_ara_sparse_local_energy(fraction):
     )
     assert out[-1].square().sum() / out.square().sum() == pytest.approx(fraction)
     assert stats["loss"] <= stats["initial_loss"]
+
+
+def test_ara_strength_uses_matched_kl_before_window_selection():
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.settings.ara = True
+    seed = dict(mod.nominees[0]["parameters"], strength=1.0)
+    rows = [
+        dict(trial=1, parameters=seed, phase="discovery",
+             compliance_rate=0.6, kl_divergence=0.04),
+        dict(trial=2, parameters=dict(seed, ara="ffn"), phase="ara_control",
+             compliance_rate=0, kl_divergence=0.01),
+        dict(trial=3, parameters=dict(seed, ara="attention", strength=0.5),
+             phase="ara_control", compliance_rate=0, kl_divergence=0.001),
+    ]
+    probes = [(parent, p.ara, p.strength)
+              for phase, parent, p in mod._adaptive_candidates(rows, 0.1)
+              if phase == "ara_strength"]
+    assert probes == [(1, arm, 2.0) for arm in ("raven", "attention", "ffn", "combined")]
