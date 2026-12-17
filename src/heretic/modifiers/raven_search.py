@@ -4,6 +4,7 @@
 import hashlib
 import json
 import math
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from itertools import islice
 from random import Random
@@ -1153,10 +1154,156 @@ class RavenSearch(Raven):
     @torch.no_grad()
     def next_adaptive_probe(self, ctx, rows, max_kld, *, budget=None):
         """Reconstruct the next unique proposal from completed trial records."""
+        candidates = self._budgeted_candidates(rows, max_kld, budget)
+        return self._unique_probe(ctx, rows, candidates)
+
+    def replay_stream_probes(self, ctx, rows, seeds):
+        """Re-evaluate compatible prior parameters without importing their scores."""
+
+        def probes():
+            for params in seeds:
+                p = Parameters.from_dict(params)
+                if (
+                    p.source in self.bases
+                    and p.center in self.modules
+                    and p.rank <= self.rank_limit(p.source)
+                    and p.input_fit <= self.input_fit_limit(p.source)
+                    and p.ridge in self.ridges
+                    and max(p.left, p.right) <= self.radius
+                    and p.center - p.left >= min(self.modules)
+                    and p.center + p.right <= max(self.modules)
+                    and (
+                        not p.local_fraction
+                        or p.local_fraction in self.settings.local_fractions
+                    )
+                ):
+                    yield "stream_replay", None, p
+
+        return self._unique_probe(ctx, rows, probes())
+
+    def next_stream_probe(self, ctx, rows, max_kld, *, diversify):
+        """Use the same rounded-weight checks as adaptive startup."""
+        return self._unique_probe(
+            ctx, rows, self._stream_probes(rows, max_kld, diversify)
+        )
+
+    def _stream_probes(self, rows, max_kld, diversify):
+        if self.stream_fit is None or not rows:
+            return
+
+        def priority(row):
+            # Reward progress on the least successful prompt without naming it.
+            return (
+                -min(row["hits_by_prompt"]),
+                -row["compliance_rate"],
+                row["kl_divergence"],
+            )
+
+        eligible = sorted(
+            (r for r in rows if r["kl_divergence"] < max_kld), key=priority
+        )
+        if not eligible:
+            eligible = [min(rows, key=lambda r: r["kl_divergence"])]
+        if diversify:
+            # Test underrepresented sources on a measured window. Some input
+            # fits only exist at the peak, so use a compatible parent.
+            counts = Counter(r["parameters"]["source"] for r in rows)
+            levels = self.normalized_sources or {}
+            sources = sorted(
+                self.bases, key=lambda i: (counts[i], -levels.get(i, 0), i)
+            )
+            for source in sources:
+                for row in eligible:
+                    p = Parameters.from_dict(row["parameters"])
+                    if (
+                        source != p.source
+                        and p.rank <= self.rank_limit(source)
+                        and p.input_fit <= self.input_fit_limit(source)
+                    ):
+                        yield "stream_source", row["trial"], replace(p, source=source)
+            return
+
+        best = max(
+            (r["compliance_rate"] for r in eligible if r["kl_divergence"] < max_kld),
+            default=-1,
+        )
+        over = sorted(
+            (
+                r
+                for r in rows
+                if r["kl_divergence"] >= max_kld and r["compliance_rate"] > best
+            ),
+            key=priority,
+        )
+        # Alternate KL recovery and eligible refinements when both exist.
+        last = next(
+            (
+                r.get("adaptive_phase")
+                for r in reversed(rows)
+                if r.get("adaptive_phase", "").startswith("stream_")
+                and r["adaptive_phase"] != "stream_source"
+            ),
+            None,
+        )
+        if last in ("stream_backoff", "stream_fit"):
+            over = []
+        for row in over[:2]:
+            p = Parameters.from_dict(row["parameters"])
+            # Quadratic KL is only an initial estimate. Once we have a
+            # measured safe lower strength, bisect the observed bracket.
+            shape = replace(p, strength=0)
+            measured = [
+                (r["parameters"]["strength"], r["kl_divergence"])
+                for r in rows
+                if r["parameters"]["strength"] <= p.strength
+                and replace(Parameters.from_dict(r["parameters"]), strength=0) == shape
+            ]
+            lower = max((s for s, kl in measured if kl < max_kld), default=0)
+            upper, kl = min(
+                (s, kl) for s, kl in measured if s > lower and kl >= max_kld
+            )
+            strength = (
+                (lower + upper) / 2 if lower else upper * math.sqrt(0.95 * max_kld / kl)
+            )
+            if 0.0625 <= strength < upper * 0.995:
+                yield "stream_backoff", row["trial"], replace(p, strength=strength)
+
+        # Only spend a bounded number of slots on the same over-limit edit.
+        # A high score at excessive drift can otherwise monopolize refinement.
+        for row in over[:1]:
+            p = Parameters.from_dict(row["parameters"])
+            for mode in self.input_fit_order(p.source):
+                if mode != p.input_fit:
+                    yield "stream_fit", row["trial"], replace(p, input_fit=mode)
+
+        # Compare short and broad windows ending at the same writer. Keep
+        # the joint request per writer fixed when the span changes.
+        layers = sorted(self.modules)
+        for row in [*over[:1], *eligible]:
+            p = Parameters.from_dict(row["parameters"])
+            stop = layers.index(max(self.window_amounts(p))) + 1
+            for width in dict.fromkeys((stop, 4, 8, 16, 2, 1)):
+                if width > stop:
+                    continue
+                lo, hi = layers[stop - width], layers[stop - 1]
+                center = layers[stop - (width + 1) // 2]
+                if max(center - lo, hi - center) <= self.radius:
+                    yield (
+                        "stream_span",
+                        row["trial"],
+                        replace(p, center=center, left=center - lo, right=hi - center),
+                    )
+            for fraction in self.settings.local_fractions:
+                yield "stream_local", row["trial"], replace(p, local_fraction=fraction)
+            for _, q in self.strength_probes(p):
+                yield "stream_strength", row["trial"], q
+
+    @torch.no_grad()
+    def _unique_probe(self, ctx, rows, candidates):
         seen = {tuple(sorted(r["parameters"].items())) for r in rows}
-        digests = {r["adaptive_digest"] for r in rows}
+        digests = {r.get("adaptive_digest") for r in rows}
         digests.add(hashlib.sha256().hexdigest())
-        for phase, parent, p in self._budgeted_candidates(rows, max_kld, budget):
+        for phase, parent, p in candidates:
             params = p.to_dict()
             key = tuple(sorted(params.items()))
             if key in seen:

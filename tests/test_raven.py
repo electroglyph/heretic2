@@ -1433,3 +1433,52 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits():
                     assert actual.item() == pytest.approx(share)
             mod.reset_model(ctx)
             assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+
+def test_stream_exploration_recovers_kl_and_covers_sources():
+    import json
+
+    mod = window_search()
+    ctx = ParallelHybrid()
+    mod.init(ctx)
+    original = {i: m.weight.detach().clone() for i, m in mod.modules.items()}
+    seed = mod.nominees[0]["parameters"]
+    seed = dict(seed, strength=2.0, rank=1, input_fit=0)
+
+    def row(i, params, kl, hits):
+        return {
+            "trial": i,
+            "parameters": params,
+            "kl_divergence": kl,
+            "hits_by_prompt": hits,
+            "compliance_rate": sum(hits) / 40,
+            "adaptive_digest": str(i),
+        }
+
+    rows = [
+        row(1, dict(seed, strength=1.0), 0.06, [10, 10, 0, 10]),
+        row(2, seed, 0.22, [10, 10, 9, 10]),
+        row(3, dict(seed, strength=1.75), 0.12, [9, 9, 3, 10]),
+    ]
+    replay, info = mod.replay_stream_probes(ctx, rows[:1], [dict(seed, source=-1), seed])
+    assert replay == seed and info["adaptive_phase"] == "stream_replay"
+    assert mod.replay_stream_probes(ctx, rows, [seed]) is None
+    params, attrs = mod.next_stream_probe(ctx, rows, 0.1, diversify=False)
+    assert attrs["adaptive_phase"] == "stream_backoff"
+    assert attrs["parent_trial"] == 2
+    assert params == dict(seed, strength=1.375)
+    assert mod.next_stream_probe(
+        ctx, json.loads(json.dumps(rows)), 0.1, diversify=False
+    ) == (params, attrs)
+    rows.append(dict(row(4, params, 0.08, [7, 8, 4, 9]), **attrs))
+    phase, parent, _ = next(mod._stream_probes(rows, 0.1, False))
+    assert phase == "stream_span" and parent == 4
+    sources = set(mod.bases) - {seed["source"]}
+    for trial in range(len(sources)):
+        phase, parent, p = next(mod._stream_probes(rows, 0.1, True))
+        assert phase == "stream_source" and parent == 4
+        sources.remove(p.source)
+        rows.append(row(trial + 5, p.to_dict(), 0.08, [1, 1, 1, 1]))
+    assert not sources
+    assert not mod.snapshots
+    assert all(torch.equal(mod.modules[i].weight, w) for i, w in original.items())
