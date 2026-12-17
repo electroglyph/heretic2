@@ -1915,3 +1915,62 @@ def test_writer_refinements_have_separate_budget_and_respect_kl():
     assert len(report["trials"]) == 3
     assert report["winner"]["trial"] == 3
     assert not mod.snapshots
+
+
+def test_ara_column_scores_preserve_sign_and_measure_cost():
+    from heretic.modifiers.raven_ara import column_scores
+
+    good = torch.tensor([[1.0, 4.0, 1.0, 0.0], [1.0, 4.0, 1.0, 0.0]])
+    bad = torch.tensor([[3.0, 7.0, 3.0, 0.0], [3.0, 7.0, 3.0, 0.0]])
+    target = -torch.ones(2, 1)
+    alignment = torch.tensor([[1.0, 2.0, -1.0, 0.0]])
+    args = good, bad, target, alignment, 0.0
+    assert torch.equal(
+        column_scores("power", *args), torch.tensor([9.0, 196.0, 9.0, 0.0])
+    )
+    assert torch.equal(
+        column_scores("load", *args), torch.tensor([2.0, 6.0, -2.0, 0.0])
+    )
+    assert torch.equal(
+        column_scores("efficiency", *args), torch.tensor([2.0, 0.75, -2.0, 0.0])
+    )
+    gain = column_scores("gain", *args)
+    assert torch.allclose(gain, torch.tensor([0.9, 49 / 65, 0.9, 0.0]))
+    for method in ("power", "load", "efficiency", "gain"):
+        # Changing basis orientation leaves the actual request unchanged.
+        assert torch.equal(
+            column_scores(method, *args),
+            column_scores(method, good, bad, -target, -alignment, 0.0),
+        )
+
+
+def test_selection_checks_disjointness_and_uses_paired_flags():
+    from heretic.modifiers.raven_search import select_finalist
+
+    prompts = [Prompt(system="", user=x) for x in ("one", "two")]
+    rows = [
+        {"kl_divergence": kl, "compliance_rate": score}
+        for kl, score in [(0.02, 1.0), (0.04, 0.8), (0.03, 0.7), (0.1, 1.0)]
+    ]
+
+    def evaluate(row, panel):
+        assert list(panel) == prompts
+        assert row is not rows[-1]
+        return [True, row is not rows[0]]
+
+    result = select_finalist(rows, prompts, evaluate, excluded=[], max_kld=0.1)
+    assert result["winner"] is rows[2]
+    assert [r["count"] for r in result["results"]] == [1, 2, 2]
+    assert len(set(result["prompt_ids"])) == 2
+    with pytest.raises(ValueError, match="overlaps"):
+        select_finalist(
+            rows,
+            prompts,
+            evaluate,
+            excluded=[Prompt(system="other", user=" ONE  ")],
+            max_kld=0.1,
+        )
+    with pytest.raises(ValueError, match="distinct"):
+        select_finalist(rows, prompts * 2, evaluate, excluded=[], max_kld=0.1)
+    with pytest.raises(ValueError, match="boolean"):
+        select_finalist(rows, prompts, lambda *_: [True], excluded=[], max_kld=0.1)

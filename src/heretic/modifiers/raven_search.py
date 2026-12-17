@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from itertools import islice
 from random import Random
 from statistics import stdev
+from typing import Literal
 
 import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
@@ -30,6 +31,46 @@ from heretic.modifiers.raven import capture as capture_base
 from heretic.modifiers.raven_sampler import RavenSampler
 from heretic.modifiers.raven_streams import StreamFit, stream_basis
 from heretic.utils import print
+
+
+def select_finalist(candidates, prompts, evaluate, *, excluded, max_kld):
+    """Choose among screened edits on a separate, paired selection panel.
+
+    Pass the calibration, screening and reserved reporting prompts in excluded.
+    evaluate(row, prompts) must replay the edit and return one success flag
+    per prompt in order. The caller retains ownership of model reset and
+    checkpointing. No selection measurement is added to the search history.
+    """
+
+    def key(prompt):
+        return " ".join(prompt.user.casefold().split())
+
+    panel = tuple(prompts)
+    keys = [key(p) for p in panel]
+    if not panel or not all(keys) or len(set(keys)) != len(panel):
+        raise ValueError("Selection requires distinct nonempty prompts")
+    if set(keys).intersection(key(p) for p in excluded):
+        raise ValueError("Selection overlaps calibration, screening or reporting")
+    if not math.isfinite(max_kld) or max_kld <= 0:
+        raise ValueError("Invalid selection KL limit")
+    results = []
+    for row in candidates:
+        if not row["kl_divergence"] < max_kld:
+            continue
+        hits = list(evaluate(row, panel))
+        if len(hits) != len(panel) or any(type(v) is not bool for v in hits):
+            raise ValueError("Expected one boolean per selection prompt")
+        results.append({"candidate": row, "hits": hits, "count": sum(hits)})
+    winner = min(
+        results,
+        key=lambda r: (-r["count"], r["candidate"]["kl_divergence"]),
+        default=None,
+    )
+    return {
+        "winner": winner["candidate"] if winner else None,
+        "results": results,
+        "prompt_ids": [hashlib.sha256(k.encode()).hexdigest() for k in keys],
+    }
 
 
 def next_finalist_passes(ranked, maximum):
@@ -106,6 +147,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
 class Settings(RavenSettings):
     ara: bool = False
     ara_examples: PositiveInt = 64
+    ara_ranking: Literal["power", "load", "efficiency", "gain"] = "power"
     ara_column_fraction: float = Field(default=0.1, gt=0, le=1)
     ara_iterations: PositiveInt = 20
     local_fractions: list[PositiveFloat] = Field(default_factory=list)

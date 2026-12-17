@@ -40,6 +40,29 @@ def _ffn(block, attention):
     raise ValueError("ARA requires a resident dense or shared FFN down projection")
 
 
+def column_scores(method, good, bad, target, alignment, ridge):
+    """Rank native input columns before the joint fit, using calibration only."""
+    if method == "power":
+        return (target @ alignment).square().mean(0) * bad.square().mean(0)
+    if method == "gain":
+        # Reduction from fitting one column against a zero reference and
+        # Raven's bad-prompt targets, with a shared full-design ridge scale.
+        penalty = ridge * torch.cat((good, bad)).square().mean()
+        power = good.square().mean(0) + bad.square().mean(0) + penalty
+        cross = target.T @ bad / len(bad)
+        return cross.square().sum(0) / power.clamp_min(1e-20)
+    # Raven requests a displacement *toward* the reference. A positive
+    # signed load measures an existing write opposing that displacement.
+    projection = -target.mean(0) @ alignment
+    load = projection * (bad.mean(0) - good.mean(0))
+    if method == "load":
+        return load
+    if method == "efficiency":
+        cost = projection.abs() * good.square().mean(0).sqrt()
+        return load / cost.clamp_min(1e-12)
+    raise ValueError(f"Unknown ARA ranking {method!r}")
+
+
 class Calibration:
     def __init__(self, model, modules, tensors=None):
         layers = model.get_layers()
@@ -262,8 +285,7 @@ class Calibration:
             bad = self.inputs(kind, "bad", i)
             target = self.goal(kind, "bad", i, coeff)
             weight = module.weight.detach().float()
-            # Score columns by target activation RMS times their projection
-            # on the requested directions. Rotate packed scores back to native inputs.
+            # Rotate packed projections back to native input coordinates.
             alignment = basis.to(weight.device).T @ weight
             if hasattr(module, "matrix"):
                 from bonsai_trainer.weights import fwht
@@ -274,7 +296,9 @@ class Calibration:
             del weight
             if not math.isfinite(norm) or norm <= 0:
                 raise ValueError(f"Invalid {kind} norm at layer {i}")
-            score = (target @ alignment.cpu()).square().mean(0) * bad.square().mean(0)
+            score = column_scores(
+                settings.ara_ranking, good, bad, target, alignment.cpu(), params.ridge
+            )
             k = max(1, round(len(score) * settings.ara_column_fraction))
             columns = score.argsort(descending=True, stable=True)[:k]
             blocks.append((kind, module, norm, good, bad, columns))
@@ -307,6 +331,7 @@ class Calibration:
         for (kind, module, norm, good, _, _), (fitted, stats) in zip(
             blocks, fits, strict=True
         ):
+            stats["ranking"] = settings.ara_ranking
             stats["reference_rows"] = len(good)
             stats["preservation_sites"] = sites
             if params.local_fraction:
