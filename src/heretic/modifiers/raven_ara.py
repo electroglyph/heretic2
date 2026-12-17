@@ -570,6 +570,12 @@ def enqueue(study, modifier, rows, limit, interval, budget):
         or (len(rows) + 1) % (interval + 1)
     ):
         return False
+    # Adaptive histories schedule transfers through the same digest checks
+    # as the independent searches. Nonadaptive studies retain paired slots.
+    if getattr(modifier.settings, "adaptive", False) and all(
+        "adaptive_phase" in r for r in rows
+    ):
+        return False
     pair = paired_arm(rows, limit)
     if not pair:
         return False
@@ -608,6 +614,127 @@ def adaptive_controls(modifier, rows, candidates, limit):
                 )
 
 
+def strength_controls(modifier, seeds, limit):
+    """Compare the same measured KL correction on all four writers."""
+    parents = [
+        r
+        for r in seeds
+        if r["phase"] in ("discovery", "contrast")
+        and r["parameters"].get("ara", "raven") == "raven"
+        and 0 < r["kl_divergence"] < limit
+        and 0 < r["compliance_rate"] < 1
+        and r["parameters"]["strength"] < 8
+    ]
+    for parent in sorted(
+        parents, key=lambda r: (-r["compliance_rate"], r["kl_divergence"])
+    ):
+        p = modifier.parameters_class.from_dict(parent["parameters"])
+        kl = parent["kl_divergence"]
+        paired = {
+            r["kl_divergence"]
+            for r in seeds
+            if r["parameters"].get("ara", "raven") != "raven"
+            and r.get("projection") == parent.get("projection")
+            and replace(
+                modifier.parameters_class.from_dict(r["parameters"]), ara="raven"
+            )
+            == p
+            and 0 < r["kl_divergence"] < kl
+        }
+        for measured in sorted(paired):
+            strength = min(8.0, p.strength * math.sqrt(kl / measured))
+            for arm in ARMS:
+                yield (
+                    "ara_strength",
+                    parent["trial"],
+                    replace(p, ara=arm, strength=strength),
+                )
+        if paired:
+            return
+
+
+def independent_search(modifier, rows, limit, budget):
+    """One independent trajectory per writer plus a shared comparison slot.
+
+    Reconstruct from completed rows for both Optuna resume and the in-memory
+    search. Duplicate parameters or rounded writes consume no slot.
+    """
+    slots = len(ARMS) + 1
+    per_writer = None if budget is None else max(1, budget // slots)
+
+    def order(row):
+        return (
+            row["kl_divergence"] >= limit,
+            -row["compliance_rate"],
+            row["kl_divergence"],
+            row["trial"],
+        )
+
+    def proposals():
+        histories = {arm: [] for arm in ARMS}
+        shared = []
+        for row in rows:
+            if row["phase"] in ("ara_control", "ara_strength", "ara_transfer"):
+                shared.append(row)
+            else:
+                histories[row["parameters"].get("ara", "raven")].append(row)
+        counts = {arm: len(history) for arm, history in histories.items()}
+        counts[None] = len(shared)
+        for arm in sorted(counts, key=counts.get):
+            if arm is not None:
+                # A transfer can coincide with a later standalone proposal.
+                # Reuse it only when that trajectory asks for the exact edit.
+                # Packed probes also depend on the parent's projection.
+                own = histories[arm]
+                reusable = {
+                    tuple(sorted(r["parameters"].items())): r
+                    for r in shared
+                    if r["parameters"].get("ara", "raven") == arm
+                    and "projection" not in r
+                }
+                while True:
+                    for phase, parent, p in modifier._writer_candidates(
+                        own, limit, per_writer
+                    ):
+                        candidate = replace(p, ara=arm)
+                        key = tuple(sorted(candidate.to_dict().items()))
+                        cached = reusable.pop(key, None)
+                        if cached is not None:
+                            own.append(dict(cached, phase=phase, parent_trial=parent))
+                            break
+                        yield phase, parent, candidate
+                    else:
+                        break
+                continue
+
+            # Compare live leaders in both directions. Do not feed a transfer
+            # back into a standalone search and displace its next proposal.
+            ranked = sorted(rows, key=order)
+            leaders = {}
+            for row in ranked:
+                leaders.setdefault(row["parameters"].get("ara", "raven"), row)
+            for row in leaders.values():
+                p = modifier.parameters_class.from_dict(row["parameters"])
+                for other in ARMS:
+                    if other != p.ara:
+                        yield "ara_transfer", row["trial"], replace(p, ara=other)
+
+            yield from strength_controls(modifier, rows, limit)
+            for row in leaders.values():
+                p = modifier.parameters_class.from_dict(row["parameters"])
+                for _, q in modifier.refinement_probes(p):
+                    yield "ara_transfer", row["trial"], q
+
+    while True:
+        before = len(rows)
+        for candidate in proposals():
+            yield candidate
+            if len(rows) != before:
+                break
+        else:
+            return
+
+
 def holdout_controls(params, projection=None):
     """Compare writer choices after selection, keeping the winning projection fixed."""
     controls = {}
@@ -619,3 +746,249 @@ def holdout_controls(params, projection=None):
             candidate if projection is None else (projection, candidate)
         )
     return controls
+
+
+@dataclass
+class StandaloneSearch:
+    """Independent ARA modifier, dedicated maximizing Optuna study and budgets."""
+
+    ara: object
+    study: object
+    budget: int
+    mixtures: int
+
+
+def best_eligible(rows, limit):
+    return min(
+        (r for r in rows if r["kl_divergence"] < limit),
+        key=lambda r: (-r["compliance_rate"], r["kl_divergence"]),
+        default=None,
+    )
+
+
+def mixture_fraction(points, limit):
+    """Bisect the widest interval bordering the best measured mixture."""
+    ordered = sorted(points)
+    if len(ordered) < 2:
+        raise ValueError("Measure both endpoints before searching mixtures")
+    best = min(
+        ordered,
+        key=lambda x: (
+            points[x]["kl_divergence"] >= limit,
+            -points[x]["compliance_rate"],
+            points[x]["kl_divergence"],
+        ),
+    )
+    i = ordered.index(best)
+    neighbors = ordered[max(0, i - 1) : i] + ordered[i + 1 : i + 2]
+    other = max(neighbors, key=lambda x: abs(x - best))
+    return (best + other) / 2
+
+
+@contextmanager
+def standalone_adapter(modifier, ctx, ara):
+    """Fit standalone ARA against stock before applying any Raven edits.
+
+    Use an unwrapped, unquantized model. The caller owns the study and can
+    save the live adapter before leaving this scope.
+    """
+    from transformers import PreTrainedModel
+
+    model = ctx.get_model()
+    base = model.model
+    if not isinstance(base, PreTrainedModel) or getattr(base, "is_quantized", False):
+        raise ValueError("Standalone ARA comparison requires an unwrapped dense model")
+    modifier.reset_model(ctx)
+    flags = [(p, p.requires_grad) for p in base.parameters()]
+    training = base.training
+    batch = model.settings.batch_size
+    missing = object()
+    config = getattr(model, "peft_config", missing)
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            model.settings.batch_size = min(
+                batch, modifier.settings.calibration_batch_size
+            )
+            ara.init(ctx)
+            model.settings.batch_size = batch
+            model.model.eval()
+        yield
+    finally:
+        modifier.reset_model(ctx)
+        model.settings.batch_size = batch
+        if model.model is not base:
+            model.model = model.model.unload()
+        if config is missing:
+            vars(model).pop("peft_config", None)
+        else:
+            model.peft_config = config
+        base.train(training)
+        for p, flag in flags:
+            p.requires_grad_(flag)
+
+
+def _fit_standalone(modifier, ctx, ara, params):
+    modifier.reset_model(ctx)
+    with torch.inference_mode(False), torch.enable_grad():
+        ctx.get_model()._zero_lora_weights()
+        ara.modify_model(ctx, params)
+
+
+def _blend(modifier, ctx, native, outputs, fraction):
+    # Reapply the exact rounded Raven edit. Scale its displacement from
+    # stock, never the previous mixture. Scale only one factor of each LoRA.
+    modifier.modify_model(ctx, modifier.parameters_class.from_dict(native))
+    with torch.no_grad():
+        for w, base in modifier.snapshots.items():
+            w.copy_(torch.lerp(w.float(), base.to(w.device, torch.float32), fraction))
+        for output, full in outputs:
+            output.copy_(full * fraction)
+
+
+def _outputs(model):
+    outputs = [
+        (p, p.detach().clone())
+        for name, p in model.model.named_parameters()
+        if ".lora_B.default." in name
+    ]
+    if not outputs:
+        raise RuntimeError("Missing standalone ARA adapter")
+    return outputs
+
+
+def apply_finalist(modifier, ctx, ara, row):
+    """Replay any winner inside standalone_adapter, including either endpoint."""
+    model = ctx.get_model()
+    if row["phase"] == "standalone_blend":
+        _fit_standalone(
+            modifier, ctx, ara, ara.parameters_class.from_dict(row["ara_parameters"])
+        )
+        _blend(
+            modifier, ctx, row["raven_parameters"], _outputs(model), row["ara_fraction"]
+        )
+    elif row["phase"] == "standalone_ara":
+        _fit_standalone(
+            modifier, ctx, ara, ara.parameters_class.from_dict(row["parameters"])
+        )
+    else:
+        model._zero_lora_weights()
+        modifier.modify_model(
+            ctx, modifier.parameters_class.from_dict(row["parameters"])
+        )
+
+
+def search_standalone(
+    modifier,
+    ctx,
+    ara,
+    study,
+    raven_rows,
+    evaluate,
+    *,
+    budget,
+    mixtures,
+    limit,
+    checkpoint=None,
+):
+    """Inside standalone_adapter, optimize ARA independently, then mix leaders.
+
+    The study is dedicated to ARA, including on same-run resume. The callback
+    evaluates the current weights with a fresh response cache. Both endpoints
+    and every eligible Raven writer remain in the final comparison.
+    """
+    from optuna.trial import TrialState
+
+    model = ctx.get_model()
+    native = best_eligible(
+        (r for r in raven_rows if r["parameters"].get("ara", "raven") == "raven"),
+        limit,
+    )
+    if budget < 1 or mixtures < 0 or study.direction.name != "MAXIMIZE":
+        raise ValueError("Expected a positive ARA budget and a maximization study")
+
+    def measure(label):
+        with torch.no_grad():
+            row = dict(evaluate(label))
+        if not 0 <= row["compliance_rate"] <= 1 or not math.isfinite(
+            row["kl_divergence"]
+        ):
+            raise ValueError("Invalid standalone measurement")
+        return row
+
+    def objective(trial):
+        params = ara.suggest_parameters(ctx, trial)
+        _fit_standalone(modifier, ctx, ara, params)
+        row = dict(
+            measure(f"ara-{trial.number}"),
+            phase="standalone_ara",
+            trial=trial.number,
+            parameters=params.to_dict(),
+        )
+        trial.set_user_attr("measurement", row)
+        if row["kl_divergence"] >= limit:
+            return -row["kl_divergence"]
+        return row["compliance_rate"]
+
+    def completed():
+        return [
+            t.user_attrs["measurement"]
+            for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
+        ]
+
+    try:
+        for _ in range(budget - len(completed())):
+            study.optimize(objective, n_trials=1)
+            if checkpoint:
+                checkpoint(completed())
+        trials = completed()
+        standalone = best_eligible(trials, limit)
+        blends = []
+        if native and standalone and mixtures:
+            outputs = None
+            saved = study.user_attrs.get("standalone_blends", [])
+            points = {0.0: native, 1.0: standalone}
+            for _ in range(mixtures):
+                fraction = mixture_fraction(points, limit)
+                if fraction in points:
+                    break
+                signature = {
+                    "raven_trial": native["trial"],
+                    "raven_parameters": native["parameters"],
+                    "ara_trial": standalone["trial"],
+                    "ara_parameters": standalone["parameters"],
+                    "ara_fraction": fraction,
+                }
+                row = next(
+                    (
+                        r
+                        for r in saved
+                        if all(r.get(k) == v for k, v in signature.items())
+                    ),
+                    None,
+                )
+                if row is None:
+                    if outputs is None:
+                        apply_finalist(modifier, ctx, ara, standalone)
+                        outputs = _outputs(model)
+                    _blend(modifier, ctx, native["parameters"], outputs, fraction)
+                    row = dict(
+                        measure(f"blend-{fraction}"),
+                        phase="standalone_blend",
+                        **signature,
+                    )
+                    saved.append(row)
+                    study.set_user_attr("standalone_blends", saved)
+                    if checkpoint:
+                        checkpoint(trials + blends + [row])
+                points[fraction] = row
+                blends.append(row)
+        return {
+            "raven": native,
+            "standalone": standalone,
+            "trials": trials,
+            "blends": blends,
+            "winner": best_eligible([*raven_rows, *trials, *blends], limit),
+        }
+    finally:
+        modifier.reset_model(ctx)
+        model._zero_lora_weights()

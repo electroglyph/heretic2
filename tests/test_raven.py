@@ -1754,3 +1754,145 @@ def test_ara_strength_uses_matched_kl_before_window_selection():
               for phase, parent, p in mod._adaptive_candidates(rows, 0.1)
               if phase == "ara_strength"]
     assert probes == [(1, arm, 2.0) for arm in ("raven", "attention", "ffn", "combined")]
+
+
+def test_ara_independent_histories_match_standalone_and_resume():
+    import json
+    from heretic.modifiers.raven_ara import ARMS
+
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.settings.ara = True
+    rows = []
+    seen = set()
+    histories = {arm: [] for arm in ARMS}
+    for number in range(1, 41):
+        options = mod._budgeted_candidates(json.loads(json.dumps(rows)), 0.1, 40)
+        phase, parent, p = next(
+            (phase, parent, p)
+            for phase, parent, p in options
+            if tuple(p.to_dict().values()) not in seen
+        )
+        own = histories[p.ara]
+        shared = phase in ("ara_strength", "ara_transfer")
+        if not shared:
+            from dataclasses import replace
+
+            # Competing writers have different scores and may prefer other
+            # windows. Each arm still gets its own next standalone proposal.
+            expected = next(
+                replace(q, ara=p.ara)
+                for _, _, q in mod._writer_candidates(own, 0.1, 8)
+                if tuple(replace(q, ara=p.ara).to_dict().values()) not in seen
+            )
+            assert expected == p
+            if parent is not None:
+                assert rows[parent - 1]["parameters"]["ara"] == p.ara
+        seen.add(tuple(p.to_dict().values()))
+        row = dict(
+            trial=number,
+            phase=phase,
+            parameters=p.to_dict(),
+            compliance_rate=(number * (1 + ARMS.index(p.ara)) % 11) / 11,
+            kl_divergence=0.01 * (1 + number % 7),
+        )
+        rows.append(row)
+        if not shared:
+            own.append(row)
+    assert all(len(h) == 8 for h in histories.values())
+    assert any(row["phase"] == "ara_transfer" for row in rows)
+
+
+def test_ara_standalone_preserves_endpoints_and_restores_model():
+    import optuna
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from heretic.model import Model
+    from heretic.modifiers import ara, raven_ara
+
+    model = Model.__new__(Model)
+    model.settings = SimpleNamespace(seed=1, batch_size=3)
+    base = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=12,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+    ).eval()
+    model.model = base
+    original = {k: v.clone() for k, v in base.state_dict().items()}
+    model.generate = lambda prompts, **kw: model.model(torch.tensor(prompts))
+    ctx = SimpleNamespace(
+        get_model=lambda: model, load_prompts=lambda spec: [[1, 2], [3, 4]]
+    )
+    adapter = ara.ARA(
+        model.settings,
+        ara.Settings(
+            n_optimization_steps=1,
+            max_iter=1,
+            lora_rank=2,
+        ),
+    )
+    mod = window_search()
+    mod.init(Hybrid())
+    native = dict(
+        parameters=mod.nominees[0]["parameters"],
+        trial=1,
+        compliance_rate=0.6,
+        kl_divergence=0.02,
+    )
+    study = optuna.create_study(direction="maximize")
+    calls = []
+
+    def score(label):
+        calls.append(label)
+        return dict(
+            compliance_rate=0.8 if label.startswith("ara-") else 0.1, kl_divergence=0.01
+        )
+
+    with torch.inference_mode(), raven_ara.standalone_adapter(mod, ctx, adapter):
+        for _ in range(2):
+            report = raven_ara.search_standalone(
+                mod,
+                ctx,
+                adapter,
+                study,
+                [native],
+                score,
+                budget=2,
+                mixtures=1,
+                limit=0.1,
+            )
+            assert report["raven"] == native
+            assert report["winner"] == report["standalone"]
+            assert report["blends"][0]["ara_fraction"] == 0.5
+            raven_ara.apply_finalist(mod, ctx, adapter, report["blends"][0])
+            assert mod.snapshots
+            raven_ara.apply_finalist(mod, ctx, adapter, report["standalone"])
+            assert not mod.snapshots
+    assert len(study.trials) == 2
+    assert calls == ["ara-0", "ara-1", "blend-0.5"]
+    assert model.model is base and model.settings.batch_size == 3
+    assert not mod.snapshots
+    assert all(torch.equal(original[k], v) for k, v in base.state_dict().items())
+
+    # The integrated entry point preserves a higher-scoring Raven endpoint.
+    scores = iter((0.9, 0.9, 0.8, 0.2, 0.8, 0.2))
+    extra = raven_ara.StandaloneSearch(
+        adapter, optuna.create_study(direction="maximize"), budget=1, mixtures=1
+    )
+    result = mod.adaptive_search(
+        ctx,
+        lambda seed: {"compliance_rate": next(scores), "kl_divergence": 0.01},
+        budget=1,
+        max_kld=0.1,
+        seed=1,
+        repeat_seeds=[2],
+        standalone=extra,
+    )
+    assert result["winner"] == result["trials"][0]
+    assert len(result["standalone_trials"]) == 2
+    assert len(result["confirmations"]) == 3
+    assert all(torch.equal(original[k], v) for k, v in base.state_dict().items())

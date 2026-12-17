@@ -1659,6 +1659,12 @@ class RavenSearch(Raven):
         }
 
     def _budgeted_candidates(self, rows, max_kld, budget):
+        if not self.settings.ara:
+            yield from self._writer_candidates(rows, max_kld, budget)
+            return
+        yield from raven_ara.independent_search(self, rows, max_kld, budget)
+
+    def _writer_candidates(self, rows, max_kld, budget):
         if self.stream_fit is None or budget is None:
             return self._adaptive_candidates(rows, max_kld)
         # Match the three extra contrast probes available to single streams.
@@ -1724,36 +1730,7 @@ class RavenSearch(Raven):
             r for r in rows if r["phase"] in ("discovery", "contrast", "ara_control")
         ]
         if self.settings.ara:
-            # Test shared higher strengths before reducing writers to one
-            # leader per window. Only original discoveries can anchor this
-            # comparison, so its own results cannot start another sweep.
-            for parent in sorted(seeds, key=order):
-                p = Parameters.from_dict(parent["parameters"])
-                kl = parent["kl_divergence"]
-                if (
-                    p.ara != "raven"
-                    or parent["phase"] == "ara_control"
-                    or not 0 < kl < max_kld
-                    or not 0 < parent["compliance_rate"] < 1
-                    or p.strength >= 8
-                ):
-                    continue
-                paired = {
-                    r["kl_divergence"]
-                    for r in seeds
-                    if r["phase"] == "ara_control"
-                    and r.get("projection") == parent.get("projection")
-                    and replace(Parameters.from_dict(r["parameters"]), ara="raven") == p
-                    and 0 < r["kl_divergence"] < kl
-                }
-                for measured in sorted(paired):
-                    strength = min(8.0, p.strength * math.sqrt(kl / measured))
-                    for arm in raven_ara.ARMS:
-                        yield "ara_strength", parent["trial"], replace(
-                            p, ara=arm, strength=strength
-                        )
-                if paired:
-                    break
+            yield from raven_ara.strength_controls(self, seeds, max_kld)
             seeds.extend(r for r in rows if r["phase"] == "ara_strength")
         anchors = list(leaders(seeds))
         for scale_index in range(3):
@@ -2059,6 +2036,7 @@ class RavenSearch(Raven):
         repeat_seeds=(),
         finalists=2,
         checkpoint=None,
+        standalone=None,
     ):
         """Run after init. evaluate(seed) scores the currently edited model.
 
@@ -2066,6 +2044,8 @@ class RavenSearch(Raven):
         compliance_rate and kl_divergence plus any per-example evidence.
         Confirmation is separate from the unique screening budget and never
         reranks candidates. checkpoint(report) runs after each observation.
+        Pass a raven_ara.StandaloneSearch for a separate ARA budget and
+        measured mixtures. Its trials never reduce the Raven budget.
         """
         if not self.settings.screen_windows:
             raise ValueError("Adaptive search requires window screening")
@@ -2103,9 +2083,7 @@ class RavenSearch(Raven):
 
         try:
             candidates = self._budgeted_candidates(rows, max_kld, budget)
-            for phase, parent, p in raven_ara.adaptive_controls(
-                self, rows, candidates, max_kld
-            ):
+            for phase, parent, p in candidates:
                 key = tuple(p.to_dict().values())
                 if key in seen:
                     continue
@@ -2149,6 +2127,42 @@ class RavenSearch(Raven):
                         )
                         if checkpoint:
                             checkpoint(report)
+            if standalone is not None:
+
+                def save_extra(observations):
+                    report["standalone_trials"] = observations
+                    if checkpoint:
+                        checkpoint(report)
+
+                with raven_ara.standalone_adapter(self, ctx, standalone.ara):
+                    extra = raven_ara.search_standalone(
+                        self,
+                        ctx,
+                        standalone.ara,
+                        standalone.study,
+                        rows,
+                        lambda label: measure(seed),
+                        budget=standalone.budget,
+                        mixtures=standalone.mixtures,
+                        limit=max_kld,
+                        checkpoint=save_extra,
+                    )
+                    report["winner"] = extra["winner"]
+                    save_extra(extra["trials"] + extra["blends"])
+                    if repeats:
+                        for row in (
+                            extra["standalone"],
+                            raven_ara.best_eligible(extra["blends"], max_kld),
+                        ):
+                            if row is None:
+                                continue
+                            raven_ara.apply_finalist(self, ctx, standalone.ara, row)
+                            for s in repeats:
+                                report["confirmations"].append(
+                                    {"candidate": row, "seed": s, "metrics": measure(s)}
+                                )
+                                if checkpoint:
+                                    checkpoint(report)
             return report
         finally:
             self.reset_model(ctx)
