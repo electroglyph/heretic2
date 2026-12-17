@@ -2032,3 +2032,54 @@ def test_finalist_shortlist_preserves_pairs_and_global_leaders():
     assert finalist_shortlist(reversed(rows), max_kld=0.1) == [
         rows[i] for i in (0, 3, 5, 6)
     ]
+
+
+def test_adaptive_strength_uses_each_measured_fit_and_rank():
+    from dataclasses import replace
+
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.bases = {i: torch.eye(4) for i in mod.bases}
+    p = mod.parameters_class(2, 0.05, 4, 2, 2, 2, 0.5, 1.0, 1.0, 1.0)
+    rows = [
+        dict(
+            trial=1,
+            phase="discovery",
+            parameters=p.to_dict(),
+            compliance_rate=0.5,
+            kl_divergence=0.025,
+        ),
+        dict(
+            trial=2,
+            phase="fit",
+            parameters=replace(p, input_fit=2).to_dict(),
+            compliance_rate=0.8,
+            kl_divergence=0.00625,
+        ),
+        dict(
+            trial=3,
+            phase="rank",
+            parent_trial=2,
+            parameters=replace(p, input_fit=2, rank=3).to_dict(),
+            compliance_rate=0.7,
+            kl_divergence=0.4,
+        ),
+    ]
+
+    def proposals():
+        for phase, parent, candidate in mod._adaptive_candidates(rows, 0.1):
+            if phase in ("fit_strength", "rank_strength"):
+                yield phase, parent, candidate.strength
+            if phase == "rank_strength":
+                break
+
+    expected = [
+        ("fit_strength", 2, 2.0),
+        ("fit_strength", 1, 1.0),
+        ("rank_strength", 3, 0.25),
+    ]
+    assert list(proposals()) == expected
+    rows.append(dict(rows[2], trial=4, phase="rank_strength"))
+    assert list(proposals()) == expected
+    for kl in (0, -1, float("nan"), float("inf")):
+        assert not list(mod._kl_controls([dict(rows[0], kl_divergence=kl)], 0.1, "fit"))

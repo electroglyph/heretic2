@@ -1849,6 +1849,14 @@ class RavenSearch(Raven):
                         replace(p, input_fit=mode, strength=strength),
                     )
 
+        # Re-estimate strength after changing preservation. Keep one measured
+        # parent per fit and exclude adjusted children on history replay.
+        fits = {}
+        for row in sorted(rows, key=order):
+            if row["phase"] in ("fit", "discovery", "contrast", "peak_span"):
+                fits.setdefault(row["parameters"]["input_fit"], row)
+        yield from self._kl_controls(fits.values(), max_kld, "fit_strength")
+
         # Freeze this ranking while scheduling matched controls. A successful
         # child must not displace the other parent's remaining comparisons.
         pool = [
@@ -1859,6 +1867,7 @@ class RavenSearch(Raven):
                 "discovery",
                 "contrast",
                 "fit",
+                "fit_strength",
                 "source_control",
                 "peak_span",
                 "ara_control",
@@ -1867,7 +1876,15 @@ class RavenSearch(Raven):
         ]
         for parent, p, window in leaders(pool):
             trial = parent["trial"]
-            yield "rank", trial, replace(p, rank=1)
+            for field, candidate in self.rank_probes(p):
+                if field == "rank":
+                    yield field, trial, candidate
+            measured = (
+                row
+                for row in rows
+                if row["phase"] == "rank" and row.get("parent_trial") == trial
+            )
+            yield from self._kl_controls(measured, max_kld, "rank_strength")
             if len(window) > 1:
                 # Count actual writers, including models with intervening
                 # convolution layers. Keep each retained request unchanged.
@@ -1939,6 +1956,22 @@ class RavenSearch(Raven):
             for side in (below, above):
                 if j < len(side):
                     yield side[j]
+
+    @staticmethod
+    def _kl_controls(rows, max_kld, phase):
+        """Propose one quadratic KL estimate per measured edit, then rescore."""
+        if not math.isfinite(max_kld) or max_kld <= 0:
+            return
+        for row in rows:
+            kl = row["kl_divergence"]
+            if not math.isfinite(kl) or kl <= 0:
+                continue
+            if kl < max_kld and row["compliance_rate"] == 1:
+                continue
+            p = Parameters.from_dict(row["parameters"])
+            strength = min(8.0, max(0.0625, p.strength * math.sqrt(max_kld / kl)))
+            if strength != p.strength:
+                yield phase, row["trial"], replace(p, strength=strength)
 
     @staticmethod
     def strength_probes(p):
