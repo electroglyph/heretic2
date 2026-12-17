@@ -1474,6 +1474,9 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
                     sites = min(mode, 2) + 1 if stats["layer"] in protected else 0
                     assert stats["reference_rows"] == 15 + 5 * sites
                     assert len(stats["validation_gain"]) == 4
+                    if stats["kind"] == "attention":
+                        assert len(stats["joint_gain"]) == 4
+                        assert torch.isfinite(torch.tensor(stats["joint_rmse"])).all()
             for coeff, _ in mod.factors.values():
                 assert coeff.shape[0] == 1 + int(share > 0)
                 if share:
@@ -1689,3 +1692,30 @@ def test_ara_packed_calibration_excludes_padding_and_validation():
     controls = holdout_controls({"ara": "combined", "rank": 2}, "stochastic")
     assert set(controls) == {"ara_raven", "ara_attention", "ara_ffn"}
     assert all(m == "stochastic" and p["rank"] == 2 for m, p in controls.values())
+
+
+@pytest.mark.parametrize("clean", [0, 1])
+@torch.inference_mode()
+def test_joint_ara_prefers_the_writer_that_preserves_references(clean):
+    from heretic.modifiers.raven_ara import joint_columns
+
+    active = torch.ones(8, 1)
+    silent = torch.zeros_like(active)
+    blocks = [
+        (silent if i == clean else active, active, torch.tensor([0])) for i in range(2)
+    ]
+    fits = joint_columns(blocks, active, None, 0.001, 30, torch.ones(1, 1))
+    assert fits[clean][0].item() > 0.99
+    assert abs(fits[1 - clean][0].item()) < 0.01
+    assert fits[0][1]["target_rmse"] < 0.01
+
+
+def test_joint_ara_respects_orthogonal_streams():
+    from heretic.modifiers.raven_ara import joint_columns
+
+    active = torch.ones(8, 1)
+    blocks = [(torch.zeros_like(active), active, torch.tensor([0]))] * 2
+    mixes = (torch.tensor([[1., 0.]]).expand(8, 2), torch.tensor([[0., 1.]]).expand(8, 2))
+    fits = joint_columns(blocks, active, mixes, 0.001, 30, torch.ones(1, 1))
+    assert fits[0][0].item() > 0.99
+    assert fits[1][0].item() == 0

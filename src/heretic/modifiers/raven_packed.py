@@ -113,7 +113,9 @@ def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
     return updated
 
 
-def project(writer, base, scales, delta, u, v, method, ridges, cap, seed):
+def project(
+    writer, base, scales, delta, u, v, method, ridges, cap, seed, *, probe_residual=None
+):
     """Evaluate candidate codes and binary16 scales. Encode only the selected pair."""
     m = writer.matrix
     codes = base.sign()
@@ -123,7 +125,11 @@ def project(writer, base, scales, delta, u, v, method, ridges, cap, seed):
         if writer.probes is None or not len(writer.probes):
             raise ValueError("Packed selection requires independent validation inputs")
         probe = m.rotate(writer.probes.to(base.device))
-        request = probe @ delta.flatten(1).T
+        request = (
+            probe @ delta.flatten(1).T
+            if probe_residual is None
+            else probe_residual.to(probe)
+        )
         energy = request.square().sum(1)
         valid = energy > 0
     if any(name in ridges or name == "hybrid" for name in options):

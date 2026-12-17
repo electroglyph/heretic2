@@ -402,18 +402,17 @@ class RavenSearch(Raven):
                     ]
                 )
                 sites = [-8, -2, -1]
-                dense_ara = self.ara and not self.ara.packed
                 with (
                     self.ara.collect(
                         model, extra, "preservation", cfg.ara_examples, sites
                     )
-                    if dense_ara
+                    if self.ara
                     else nullcontext()
                 ):
                     self.preservation_inputs = self.capture_preservation(
                         model, extra, sites
                     )
-                if dense_ara:
+                if self.ara:
                     self.ara.attention(
                         "preservation", self.preservation_inputs, cfg.ara_examples
                     )
@@ -1604,15 +1603,39 @@ class RavenSearch(Raven):
                     self.amounts[i] = min(
                         amount, self.settings.max_relative_norm / ratio
                     )
+                    combined = len(writes) == 2 and self.settings.screen_windows
+                    responses = []
+                    if combined:
+                        requested = self.ara.requested(
+                            writes[0], coeff, self.amounts[i]
+                        )
                     for write in writes:
                         slot = i if write.kind == "attention" else i + self.ara.offset
                         self.edits[slot] = write
-                        self._apply_write(slot, write, self.amounts[i])
+                        residual = None
+                        if (
+                            combined
+                            and responses
+                            and self.ara.packed
+                            and responses[0] is not None
+                        ):
+                            residual = requested - responses[0]
+                        responses.append(
+                            self._apply_write(
+                                slot,
+                                write,
+                                self.amounts[i],
+                                combined=combined,
+                                probe_residual=residual,
+                            )
+                        )
+                    if combined and all(x is not None for x in responses):
+                        self.ara.measure_joint(writes, responses, requested)
         except BaseException:
             self.reset_model(ctx)
             raise
 
-    def _apply_write(self, slot, write, amount):
+    def _apply_write(self, slot, write, amount, *, combined=False, probe_residual=None):
         if not self.settings.ara:
             return self._apply(slot, amount)
         w = write.module.weight
@@ -1622,8 +1645,11 @@ class RavenSearch(Raven):
         ).to(w.dtype)
         if not updated.isfinite().all():
             raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
-        self.ara.measure(write, self.factors[write.layer][0], amount, updated)
+        response = self.ara.measure(
+            write, self.factors[write.layer][0], amount, updated, combined
+        )
         w.copy_(updated)
+        return response
 
     def ara_metrics(self):
         return {

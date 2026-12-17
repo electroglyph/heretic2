@@ -55,6 +55,25 @@ def test_packed_selection_matches_actual_binary16_writes():
             assert torch.equal(trits, a) and torch.equal(scale, d)
     assert stats["selected"] == min(losses, key=losses.get)
 
+    # A different encoded candidate exactly fills the residual left by attention.
+    alternative = next(name for name in losses if losses[name] != min(losses.values()))
+    trits, scale, _ = fit(alternative)
+    residual = writer.probes @ (trits * scale[..., None] - base).flatten(1).T
+    _, _, joint = project(
+        writer,
+        base,
+        scales,
+        delta,
+        u,
+        v,
+        "probe_fit",
+        RIDGES,
+        0.4,
+        41,
+        probe_residual=residual,
+    )
+    assert joint["candidates"][joint["selected"]]["relative_mse"] == 0
+
 
 def test_silent_controls_prefer_transfer_and_respect_kl():
     def row(i, kl, gain):

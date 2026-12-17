@@ -19,7 +19,6 @@ class Write:
     coeff: torch.Tensor
     norm: float
     diagnostics: dict
-    share: float = 1.0
 
 
 def _ffn(block, attention):
@@ -82,10 +81,18 @@ class Calibration:
                 x = x.detach()
                 if self.packed:
                     if start not in last:
-                        last[start] = model.last_indices(model.sequences(batch))
-                    selected = x.reshape(-1, x.shape[-1]).index_select(
-                        0, last[start].to(x.device)
-                    )
+                        rows = model.sequences(batch)
+                        positions = model.last_indices(rows)
+                        if offsets:
+                            if max(offsets) >= 0 or min(map(len, rows)) < -min(offsets):
+                                raise ValueError(
+                                    "Invalid packed ARA preservation offset"
+                                )
+                            positions = (
+                                positions[:, None] + positions.new_tensor(offsets) + 1
+                            )
+                        last[start] = positions
+                    selected = x.reshape(-1, x.shape[-1])[last[start].to(x.device)]
                 else:
                     x = x.reshape(len(batch), -1, x.shape[-1])
                     selected = x[:, offsets] if offsets else x[:, -1]
@@ -154,6 +161,7 @@ class Calibration:
                 # FFN's injection direction. Its length is already in the inputs.
                 unit = self.tensors[f"ara.unit.{group}.{i}"]
                 mix = residuals.injection[i][:limit].float()
+                self.tensors[f"ara.mix.{group}.{i}"] = mix.clone()
                 if mix.shape != unit.shape:
                     raise ValueError("Incompatible FFN and attention stream injection")
                 self.tensors[f"ara.transfer.{group}.{i}"] = (unit * mix).sum(
@@ -233,7 +241,7 @@ class Calibration:
             key = f"ara.{kind}.{group}.{i}"
             if key in self.tensors:
                 rows.append(self.tensors[key].flatten(0, 1))
-        if sites and not self.packed:
+        if sites:
             rows.append(self.inputs(kind, "preservation", i)[:, :sites].flatten(0, 1))
         return torch.cat(rows)
 
@@ -247,6 +255,7 @@ class Calibration:
         # Match the live Raven request, including local components, selective
         # protection and parallel stream allocation. Never read scoring rows.
         kinds = ("attention", "ffn") if params.ara == "combined" else (params.ara,)
+        blocks = []
         for kind in kinds:
             module = attention if kind == "attention" else self.ffn[i]
             good = self.references(kind, i, sites)
@@ -268,51 +277,165 @@ class Calibration:
             score = (target @ alignment.cpu()).square().mean(0) * bad.square().mean(0)
             k = max(1, round(len(score) * settings.ara_column_fraction))
             columns = score.argsort(descending=True, stable=True)[:k]
-            initial = coeff if kind == "attention" else None
-            fitted, stats = refine_columns(
-                good,
-                bad,
-                target / len(kinds),
-                columns,
+            blocks.append((kind, module, norm, good, bad, columns))
+
+        if len(blocks) == 2:
+            mixes = self.mixes("bad", i)
+            target = self.goal("attention", "bad", i, coeff)
+            fits = joint_columns(
+                [(g, b, c) for _, _, _, g, b, c in blocks],
+                target,
+                mixes,
                 params.ridge,
                 settings.ara_iterations,
-                initial,
+                coeff,
             )
+        else:
+            fits = [
+                refine_columns(
+                    good,
+                    bad,
+                    target,
+                    columns,
+                    params.ridge,
+                    settings.ara_iterations,
+                    coeff if kind == "attention" else None,
+                )
+            ]
+        for (kind, module, norm, good, _, _), (fitted, stats) in zip(
+            blocks, fits, strict=True
+        ):
             stats["reference_rows"] = len(good)
-            stats["preservation_sites"] = sites if not self.packed else 0
+            stats["preservation_sites"] = sites
             if params.local_fraction:
                 stats["fitted_local_fraction"] = float(
                     fitted[-1].square().sum() / fitted.square().sum().clamp_min(1e-20)
                 )
-            yield Write(i, kind, module, basis, fitted, norm, stats, 1 / len(kinds))
+            yield Write(i, kind, module, basis, fitted, norm, stats)
 
-    def measure(self, write, native, amount, updated):
-        """Project the rounded weight change on validation inputs, before installation."""
+    def mixes(self, group, i):
+        if i not in self.connections:
+            return None
+        return (
+            self.tensors[f"ara.mix.{group}.{i}"],
+            self.tensors[f"ara.unit.{group}.{i}"],
+        )
+
+    def requested(self, attention, native, amount):
+        i = attention.layer
+        x = (
+            attention.module.probes
+            if self.packed
+            else self.inputs("attention", "validation", i)
+        )
+        return ((x @ native.T) @ attention.basis.T) * amount
+
+    def measure(self, write, native, amount, updated, joint):
+        """Measure the rounded change on frozen validation inputs."""
         i, kind = write.layer, write.kind
         if f"ara.attention.validation.{i}" not in self.tensors:
-            return
-        goal = self.goal(kind, "validation", i, native) * (amount * write.share)
-        x = self.inputs(kind, "validation", i).to(updated.device)
+            return None
+        x = self.inputs(kind, "validation", i)
+        goal = x @ write.coeff.T if joint else self.goal(kind, "validation", i, native)
         change = updated.float() - write.module.weight.float()
-        response = x @ change.T
-        requested = goal.to(updated.device) @ write.basis.to(updated.device).T
-        write.diagnostics.update(
-            validation_gain=(
-                (response * requested).sum(1)
-                / requested.square().sum(1).clamp_min(1e-20)
-            ).tolist(),
-            validation_rmse=(response - requested).square().mean(1).sqrt().tolist(),
+        response = (x.to(updated.device) @ change.T).cpu()
+        record_response(
+            write.diagnostics, "validation", response, (goal * amount) @ write.basis.T
         )
+        return response
+
+    def measure_joint(self, writes, responses, requested):
+        mixes = self.mixes("validation", writes[0].layer)
+        if mixes is not None:
+            responses = [expand(x, m) for x, m in zip(responses, mixes, strict=True)]
+            requested = expand(requested, mixes[0])
+        record_response(
+            writes[0].diagnostics, "joint", responses[0] + responses[1], requested
+        )
+
+
+def record_response(stats, prefix, response, requested):
+    stats[prefix + "_gain"] = (
+        (response * requested).sum(1) / requested.square().sum(1).clamp_min(1e-20)
+    ).tolist()
+    stats[prefix + "_rmse"] = (response - requested).square().mean(1).sqrt().tolist()
+
+
+def expand(x, mix):
+    return (x[:, None, :] * mix[:, :, None]).flatten(1)
+
+
+def joint_columns(blocks, target, mixes, ridge, iterations, coeff):
+    """Fit both maps against one displacement. Penalize leakage separately
+    so the solution cannot depend on cancellation on protected examples.
+    """
+    good = [g[:, c] for g, _, c in blocks]
+    bad = [b[:, c] for _, b, c in blocks]
+    penalty = (
+        torch.cat(
+            [
+                torch.cat((g, b)).double().square().mean().expand(b.size(1))
+                for g, b in zip(good, bad, strict=True)
+            ]
+        )
+        * ridge
+    )
+    start = torch.cat(
+        (coeff[:, blocks[0][2]], coeff.new_zeros(len(coeff), bad[1].size(1))), 1
+    )
+    if mixes is not None:
+        # Keep a row per stream. The FFN inputs already include gate and injection norm.
+        def streams(x, mix):
+            return (x[:, None, :] * mix[:, :, None]).flatten(0, 1) * math.sqrt(
+                mix.size(1)
+            )
+
+        target = streams(target, mixes[0])
+        bad = [streams(x, m) for x, m in zip(bad, mixes, strict=True)]
+    design = torch.cat(bad, 1)
+    protected = torch.block_diag(*good) * math.sqrt(len(good))
+    result, stats = refine_columns(
+        protected,
+        design,
+        target,
+        torch.arange(design.size(1)),
+        ridge,
+        iterations,
+        start,
+        penalty=penalty,
+    )
+    fits = []
+    for (g, _, c), part in zip(
+        blocks, result.split([b.size(1) for b in bad], 1), strict=True
+    ):
+        out = g.new_zeros(len(coeff), g.size(1))
+        out[:, c] = part
+        fits.append(
+            (
+                out,
+                dict(
+                    stats,
+                    columns=len(c),
+                    reference_rms=float((g @ out.T).square().mean().sqrt()),
+                ),
+            )
+        )
+    return fits
 
 
 @torch.inference_mode(False)
 @torch.enable_grad()
-def refine_columns(good, bad, target, columns, ridge, iterations, initial=None):
+def refine_columns(
+    good, bad, target, columns, ridge, iterations, initial=None, *, penalty=None
+):
     """Preserve benign writes and match Raven's target shift with a sparse input map."""
     x = torch.cat((good, bad))[:, columns].double().clone()
     goal = target.double().clone()
     scale = goal.square().mean().clamp_min(1e-20)
-    penalty = ridge * x.square().mean()
+    if penalty is None:
+        penalty = ridge * x.square().mean()
+    else:
+        penalty = penalty.clone()
     start = torch.zeros((goal.size(1), len(columns)), dtype=x.dtype)
     if initial is not None:
         start.copy_(initial[:, columns])
@@ -326,7 +449,7 @@ def refine_columns(good, bad, target, columns, ridge, iterations, initial=None):
         return (
             out[: len(good)].square().mean()
             + (out[len(good) :] - goal).square().mean()
-            + penalty * fit.square().sum() / len(fit)
+            + (penalty * fit.square()).sum() / len(fit)
         ) / scale
 
     def closure():
