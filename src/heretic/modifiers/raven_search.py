@@ -40,7 +40,7 @@ def finalist_shortlist(rows, *, max_kld, count=0):
     ranking denotes a single fixed ranking for that writer. Equal applied
     weights can represent multiple pairs with just one classifier pass.
     """
-    if count < 0 or not math.isfinite(max_kld) or max_kld <= 0:
+    if count < 0 or not math.isfinite(max_kld) or max_kld < 0:
         raise ValueError("Invalid finalist count or KL limit")
     ordered = sorted(
         (

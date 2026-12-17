@@ -2002,6 +2002,7 @@ def test_finalist_shortlist_preserves_pairs_and_global_leaders():
         row("ffn", "power", 0.5, 0.01),
         row("combined", "load", 1, float("nan")),
     ]
+    assert finalist_shortlist(rows, count=2, max_kld=0.0) == []
     assert finalist_shortlist(rows, count=2, max_kld=0.1) == [
         rows[i] for i in (0, 2, 3, 5, 6)
     ]
