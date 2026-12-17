@@ -1387,7 +1387,24 @@ def test_parallel_startup_diversifies_before_repeated_fit_sweeps():
     assert [(p.source, p.strength) for p in peak_spans] == [(4, 2.0)]
 
 
-def test_parallel_local_fractions_with_guard_and_all_input_fits():
+def test_ara_winner_drives_adaptive_fit():
+    mod = window_search()
+    mod.init(Hybrid())
+    seed = mod.nominees[0]["parameters"]
+    rows = [
+        dict(trial=1, parameters=seed, phase="discovery",
+             compliance_rate=0.3, kl_divergence=0.02),
+        dict(trial=2, parameters=dict(seed, ara="ffn"), phase="ara_control",
+             compliance_rate=0.8, kl_divergence=0.04),
+    ]
+    assert next(
+        (parent, p.ara) for phase, parent, p in mod._adaptive_candidates(rows, 0.1)
+        if phase == "fit"
+    ) == (2, "ffn")
+
+
+@pytest.mark.parametrize("ara", [False, True])
+def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
     class VaryingStreams(GuardedHybrid):
         def get_logits(self, prompts):
             self.model(
@@ -1400,6 +1417,11 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits():
             for i, m in enumerate(self.projections):
                 h = x.new_tensor([1.5, 0.5, 1.0, 1.0]).expand(len(x), 8, 4)
                 self.layers[i].attn_hyper_connection((x, x, h))
+                if ara:
+                    layer = self.layers[i]
+                    layer.mlp_hyper_connection((x, x, torch.ones_like(h)))
+                    layer.mlp.shared_expert.down_proj(x.flatten(0, 1))
+                    layer.mlp.shared_expert_gate(x.flatten(0, 1))
                 out = m(x)
                 if i == 2:
                     logits = out[:, -1] * 3
@@ -1408,6 +1430,18 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits():
 
     ctx = VaryingStreams()
     mod = window_search()
+    mod.settings.ara = ara
+    if ara:
+        mod.settings.ara_column_fraction = 1
+        mod.settings.ara_iterations = 3
+        for layer in ctx.layers:
+            gate = torch.nn.Linear(2, 1, bias=False)
+            gate.weight.data.zero_()
+            layer.mlp_hyper_connection = torch.nn.Identity()
+            layer.mlp = SimpleNamespace(
+                shared_expert=SimpleNamespace(down_proj=torch.nn.Linear(2, 2, bias=False)),
+                shared_expert_gate=gate,
+            )
     mod.settings.rank = 1
     mod.settings.guard_offset = -8
     mod.settings.compare_input_fits = True
@@ -1418,6 +1452,13 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits():
     mod.init(ctx)
     peak = mod.stream_fit.peak
     params = dict(mod.nominees[0]["parameters"], source=peak, center=2, left=1, right=1)
+    if ara:
+        # The gate halves the input and the four-stream injection has norm two.
+        torch.testing.assert_close(
+            mod.ara.inputs("ffn", "bad", 2), mod.ara.inputs("attention", "bad", 2)
+        )
+        assert (mod.ara.tensors["ara.transfer.bad.2"] == 2).all()
+        params["ara"] = "combined"
     assert len(mod.input_fit_order(peak)) == 6
     for mode in mod.input_fit_order(peak):
         for share in [0.0, *mod.settings.local_fractions]:
@@ -1426,6 +1467,13 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits():
             )
             mod.modify_model(ctx, p)
             assert mod.amounts
+            if ara:
+                protected = mod.protected_writers(p)
+                assert len(mod.ara_metrics()) == 2 * len(mod.amounts)
+                for stats in mod.ara_metrics().values():
+                    sites = min(mode, 2) + 1 if stats["layer"] in protected else 0
+                    assert stats["reference_rows"] == 15 + 5 * sites
+                    assert len(stats["validation_gain"]) == 4
             for coeff, _ in mod.factors.values():
                 assert coeff.shape[0] == 1 + int(share > 0)
                 if share:

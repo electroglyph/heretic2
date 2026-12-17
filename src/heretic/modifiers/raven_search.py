@@ -253,6 +253,10 @@ class RavenSearch(Raven):
         old = model.settings.batch_size
         try:
             model.settings.batch_size = min(old, cfg.calibration_batch_size)
+            guarded = cfg.guard_offset is not None and attention_streams(
+                model, self.modules
+            )
+            offsets = [-1, cfg.guard_offset] if guarded else None
             for spec in (cfg.good_prompts, cfg.bad_prompts):
                 prompts = []
                 for p in ctx.load_prompts(spec):
@@ -276,7 +280,9 @@ class RavenSearch(Raven):
                 probes.extend(prompts[:n])
                 group = "bad" if groups else "good"
                 with (
-                    self.ara.collect(model, prompts[n:], group, cfg.ara_examples)
+                    self.ara.collect(
+                        model, prompts[n:], group, cfg.ara_examples, offsets
+                    )
                     if self.ara
                     else nullcontext()
                 ):
@@ -289,7 +295,9 @@ class RavenSearch(Raven):
                         )
                     )
                 if self.ara:
-                    self.ara.attention(group, groups[-1][0], cfg.ara_examples)
+                    self.ara.attention(
+                        group, groups[-1][0], cfg.ara_examples, groups[-1][1]
+                    )
             if self.ara and not cfg.screen_windows:
                 self.ara.prepare()
             (good, rg, pg), (bad, rb, pb) = groups
@@ -333,14 +341,18 @@ class RavenSearch(Raven):
             )
             if cfg.screen_windows:
                 with (
-                    self.ara.collect(model, probes, "validation", len(probes))
-                    if self.ara and hasattr(next(iter(self.modules.values())), "matrix")
+                    self.ara.collect(model, probes, "validation", len(probes), offsets)
+                    if self.ara
                     else nullcontext()
                 ):
                     validation, residuals, _ = capture(
                         model, self.modules, probes, guard_offset=cfg.guard_offset
                     )
                 if self.ara:
+                    if not self.ara.packed:
+                        self.ara.attention(
+                            "validation", validation, len(probes), residuals
+                        )
                     self.ara.prepare()
                 if streams:
                     self.stream_fit = StreamFit(
@@ -389,9 +401,22 @@ class RavenSearch(Raven):
                         for p in extra
                     ]
                 )
-                self.preservation_inputs = self.capture_preservation(
-                    model, extra, [-8, -2, -1]
-                )
+                sites = [-8, -2, -1]
+                dense_ara = self.ara and not self.ara.packed
+                with (
+                    self.ara.collect(
+                        model, extra, "preservation", cfg.ara_examples, sites
+                    )
+                    if dense_ara
+                    else nullcontext()
+                ):
+                    self.preservation_inputs = self.capture_preservation(
+                        model, extra, sites
+                    )
+                if dense_ara:
+                    self.ara.attention(
+                        "preservation", self.preservation_inputs, cfg.ara_examples
+                    )
             local_targets = {}
             if cfg.local_fractions:
                 if streams:
@@ -1531,6 +1556,7 @@ class RavenSearch(Raven):
         try:
             amounts = self.window_amounts(p)
             joint = self._stream_coefficients(amounts, p) if self.stream_fit else None
+            protected = set(self.protected_writers(p)) if p.ara != "raven" else set()
             for i, amount in amounts.items():
                 coeff = joint[i] if joint else self.coefficients_for(p, i)
                 coeff[1:] *= p.secondary
@@ -1557,7 +1583,13 @@ class RavenSearch(Raven):
                 if p.ara != "raven":
                     writes = list(
                         self.ara.refine(
-                            i, self.modules[i], self.basis, coeff, p, self.settings
+                            i,
+                            self.modules[i],
+                            self.basis,
+                            coeff,
+                            p,
+                            self.settings,
+                            sites=min(2, p.input_fit) + 1 if i in protected else 0,
                         )
                     )
                 ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
@@ -1590,6 +1622,7 @@ class RavenSearch(Raven):
         ).to(w.dtype)
         if not updated.isfinite().all():
             raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
+        self.ara.measure(write, self.factors[write.layer][0], amount, updated)
         w.copy_(updated)
 
     def ara_metrics(self):
@@ -1666,7 +1699,9 @@ class RavenSearch(Raven):
                 if len(seen) == 2:
                     break
 
-        seeds = [r for r in rows if r["phase"] in ("discovery", "contrast")]
+        seeds = [
+            r for r in rows if r["phase"] in ("discovery", "contrast", "ara_control")
+        ]
         anchors = list(leaders(seeds))
         for scale_index in range(3):
             if streams and scale_index == 1:
@@ -1675,7 +1710,11 @@ class RavenSearch(Raven):
                 # two more strength sweeps on the same stream fits.
                 for parent, p, _ in anchors:
                     for source in self.nearby_sources(p):
-                        yield "source_control", parent["trial"], replace(p, source=source)
+                        yield (
+                            "source_control",
+                            parent["trial"],
+                            replace(p, source=source),
+                        )
             for parent, p, _ in anchors:
                 # Back off saturated or over-limit edits. Give less effective
                 # fits enough strength to recover the original response.
@@ -1704,7 +1743,15 @@ class RavenSearch(Raven):
         pool = [
             r
             for r in rows
-            if r["phase"] in ("discovery", "contrast", "fit", "source_control", "peak_span")
+            if r["phase"]
+            in (
+                "discovery",
+                "contrast",
+                "fit",
+                "source_control",
+                "peak_span",
+                "ara_control",
+            )
         ]
         for parent, p, window in leaders(pool):
             trial = parent["trial"]

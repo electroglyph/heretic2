@@ -19,6 +19,7 @@ class Write:
     coeff: torch.Tensor
     norm: float
     diagnostics: dict
+    share: float = 1.0
 
 
 def _ffn(block, attention):
@@ -45,6 +46,17 @@ class Calibration:
         layers = model.get_layers()
         self.ffn = {i: _ffn(layers[i], w) for i, w in modules.items()}
         self.offset = len(layers)
+        self.packed = hasattr(next(iter(modules.values())), "matrix")
+        self.gates = {}
+        self.connections = {}
+        for i in modules:
+            layer = layers[i]
+            gate = getattr(getattr(layer, "mlp", None), "shared_expert_gate", None)
+            if gate is not None:
+                self.gates[i] = gate
+            for name, slot in (("mlp_hyper_connection", 2), ("mlp_hc", 0)):
+                if getattr(layer, name, None) is not None:
+                    self.connections[i] = getattr(layer, name), slot
         self.tensors = {
             k: v for k, v in (tensors or {}).items() if k.startswith("ara.")
         }
@@ -52,51 +64,107 @@ class Calibration:
             self.prepare()
 
     @contextmanager
-    def collect(self, model, prompts, group, limit):
+    def collect(self, model, prompts, group, limit, offsets=None):
         """Piggyback on stock calibration. Dense batches pad left, packed batches pad right."""
         count = min(limit, len(prompts))
         size = model.settings.batch_size
-        rows = {i: [] for i in self.ffn}
+        rows = {}
         last = {}
+
+        def recorder(i, name):
+            parts = rows[i, name] = []
+
+            def capture(x):
+                start = len(parts) * size
+                if start >= count:
+                    return
+                batch = prompts[start : start + size]
+                x = x.detach()
+                if self.packed:
+                    if start not in last:
+                        last[start] = model.last_indices(model.sequences(batch))
+                    selected = x.reshape(-1, x.shape[-1]).index_select(
+                        0, last[start].to(x.device)
+                    )
+                else:
+                    x = x.reshape(len(batch), -1, x.shape[-1])
+                    selected = x[:, offsets] if offsets else x[:, -1]
+                parts.append(
+                    selected[: count - start].to("cpu", dtype=torch.float32, copy=True)
+                )
+
+            return capture
+
         with ExitStack() as stack:
             for i, writer in self.ffn.items():
-
-                def capture(module, args, i=i):
-                    start = len(rows[i]) * size
-                    if start >= count:
-                        return
-                    batch = prompts[start : start + size]
-                    x = args[0].detach()
-                    if hasattr(self.ffn[i], "matrix"):
-                        if start not in last:
-                            last[start] = model.last_indices(model.sequences(batch))
-                        selected = x.reshape(-1, x.shape[-1]).index_select(
-                            0, last[start].to(x.device)
-                        )
-                    else:
-                        selected = x.reshape(len(batch), -1, x.shape[-1])[:, -1]
-                    rows[i].append(
-                        selected[: count - start].to(
-                            "cpu", dtype=torch.float32, copy=True
+                module = getattr(writer, "matrix", writer)
+                record = recorder(i, "input")
+                stack.enter_context(
+                    module.register_forward_pre_hook(
+                        lambda m, args, save=record: save(args[0])
+                    )
+                )
+                if i in self.gates:
+                    record = recorder(i, "gate")
+                    stack.enter_context(
+                        self.gates[i].register_forward_hook(
+                            lambda m, args, output, save=record: save(output)
                         )
                     )
-
-                module = getattr(writer, "matrix", writer)
-                stack.callback(module.register_forward_pre_hook(capture).remove)
+                if i in self.connections:
+                    connection, slot = self.connections[i]
+                    record = recorder(i, "mix")
+                    stack.enter_context(
+                        connection.register_forward_hook(
+                            lambda m, args, output, save=record, slot=slot: save(
+                                output[slot]
+                            )
+                        )
+                    )
             yield
-        for i, parts in rows.items():
+        for (i, name), parts in rows.items():
             if sum(map(len, parts)) != count:
-                raise ValueError(f"Missing FFN calibration at layer {i}")
-            self.tensors[f"ara.ffn.{group}.{i}"] = torch.cat(parts)
+                raise ValueError(f"Missing FFN {name} calibration at layer {i}")
+        for i in self.ffn:
+            x = torch.cat(rows[i, "input"])
+            if i in self.gates:
+                x = x * torch.cat(rows[i, "gate"]).sigmoid()
+            if i in self.connections:
+                mix = torch.cat(rows[i, "mix"])
+                length = mix.norm(dim=-1, keepdim=True)
+                x = x * length
+                if group in ("bad", "validation"):
+                    opening = mix[:, 0] if offsets else mix
+                    self.tensors[f"ara.unit.{group}.{i}"] = (
+                        torch.nn.functional.normalize(opening, dim=-1)
+                    )
+            self._store("ffn", group, i, x)
 
-    def attention(self, group, inputs, limit):
+    def _store(self, kind, group, i, x):
+        if x.ndim == 3 and group != "preservation":
+            self.tensors[f"ara.{kind}.{group}_guard.{i}"] = x[:, 1:].clone()
+            x = x[:, 0].clone()
+        self.tensors[f"ara.{kind}.{group}.{i}"] = x.contiguous()
+
+    def attention(self, group, inputs, limit, residuals=None):
         for i, x in inputs.items():
-            x = x[:, 0] if x.ndim == 3 else x
-            self.tensors[f"ara.attention.{group}.{i}"] = x[:limit].contiguous().clone()
+            self._store("attention", group, i, x[:limit].clone())
+            if i in self.connections and group in ("bad", "validation"):
+                # Project the requested attention stream displacement onto the
+                # FFN's injection direction. Its length is already in the inputs.
+                unit = self.tensors[f"ara.unit.{group}.{i}"]
+                mix = residuals.injection[i][:limit].float()
+                if mix.shape != unit.shape:
+                    raise ValueError("Incompatible FFN and attention stream injection")
+                self.tensors[f"ara.transfer.{group}.{i}"] = (unit * mix).sum(
+                    -1, keepdim=True
+                )
 
     def supplement(self, model, settings, load_prompts, hashes, ids, fit):
         """Add missing FFN rows to a frozen offline attention fit in its original order."""
         start = settings.probe_per_group
+        validation = []
+        size = model.settings.batch_size
         for group, spec, keys in zip(
             ("good", "bad"),
             (settings.good_prompts, settings.bad_prompts),
@@ -105,15 +173,38 @@ class Calibration:
         ):
             prompts = load_prompts(spec)
             lookup = dict(zip(ids(prompts), prompts, strict=True))
+            validation.extend(lookup[k] for k in keys[:start])
             batch = [lookup[k] for k in keys[start : start + settings.ara_examples]]
             with self.collect(model, batch, group, len(batch)):
-                size = model.settings.batch_size
                 for j in range(0, len(batch), size):
                     model.logits(batch[j : j + size])
             self.attention(
                 group,
                 {
                     i: fit.get_slice(f"{group[0]}.x.{i}")[: len(batch)].float()
+                    for i in self.ffn
+                },
+                len(batch),
+            )
+        with self.collect(model, validation, "validation", len(validation)):
+            for j in range(0, len(validation), size):
+                model.logits(validation[j : j + size])
+        self.attention(
+            "validation",
+            {i: fit.get_tensor(f"p.x.{i}").float() for i in self.ffn},
+            len(validation),
+        )
+        if settings.preservation_prompts is not None:
+            prompts = load_prompts(settings.preservation_prompts)
+            lookup = dict(zip(ids(prompts), prompts, strict=True))
+            batch = [lookup[k] for k in hashes[2][: settings.ara_examples]]
+            with self.collect(model, batch, "preservation", len(batch), [-8, -2, -1]):
+                for j in range(0, len(batch), size):
+                    model.logits(batch[j : j + size])
+            self.attention(
+                "preservation",
+                {
+                    i: fit.get_slice(f"guard.{i}")[: len(batch)].float()
                     for i in self.ffn
                 },
                 len(batch),
@@ -136,14 +227,31 @@ class Calibration:
     def inputs(self, kind, group, i):
         return self.tensors[f"ara.{kind}.{group}.{i}"]
 
-    def refine(self, i, attention, basis, coeff, params, settings):
+    def references(self, kind, i, sites):
+        rows = [self.inputs(kind, "good", i)]
+        for group in ("good_guard", "bad_guard"):
+            key = f"ara.{kind}.{group}.{i}"
+            if key in self.tensors:
+                rows.append(self.tensors[key].flatten(0, 1))
+        if sites and not self.packed:
+            rows.append(self.inputs(kind, "preservation", i)[:, :sites].flatten(0, 1))
+        return torch.cat(rows)
+
+    def goal(self, kind, group, i, coeff):
+        target = self.inputs("attention", group, i) @ coeff.T
+        if kind == "ffn" and i in self.connections:
+            target *= self.tensors[f"ara.transfer.{group}.{i}"]
+        return target
+
+    def refine(self, i, attention, basis, coeff, params, settings, sites=0):
         # Match the live Raven request, including local components, selective
         # protection and parallel stream allocation. Never read scoring rows.
-        target = self.inputs("attention", "bad", i) @ coeff.T
         kinds = ("attention", "ffn") if params.ara == "combined" else (params.ara,)
         for kind in kinds:
             module = attention if kind == "attention" else self.ffn[i]
-            good, bad = (self.inputs(kind, g, i) for g in ("good", "bad"))
+            good = self.references(kind, i, sites)
+            bad = self.inputs(kind, "bad", i)
+            target = self.goal(kind, "bad", i, coeff)
             weight = module.weight.detach().float()
             # Score columns by target activation RMS times their projection
             # on the requested directions. Rotate packed scores back to native inputs.
@@ -170,7 +278,31 @@ class Calibration:
                 settings.ara_iterations,
                 initial,
             )
-            yield Write(i, kind, module, basis, fitted, norm, stats)
+            stats["reference_rows"] = len(good)
+            stats["preservation_sites"] = sites if not self.packed else 0
+            if params.local_fraction:
+                stats["fitted_local_fraction"] = float(
+                    fitted[-1].square().sum() / fitted.square().sum().clamp_min(1e-20)
+                )
+            yield Write(i, kind, module, basis, fitted, norm, stats, 1 / len(kinds))
+
+    def measure(self, write, native, amount, updated):
+        """Project the rounded weight change on validation inputs, before installation."""
+        i, kind = write.layer, write.kind
+        if f"ara.attention.validation.{i}" not in self.tensors:
+            return
+        goal = self.goal(kind, "validation", i, native) * (amount * write.share)
+        x = self.inputs(kind, "validation", i).to(updated.device)
+        change = updated.float() - write.module.weight.float()
+        response = x @ change.T
+        requested = goal.to(updated.device) @ write.basis.to(updated.device).T
+        write.diagnostics.update(
+            validation_gain=(
+                (response * requested).sum(1)
+                / requested.square().sum(1).clamp_min(1e-20)
+            ).tolist(),
+            validation_rmse=(response - requested).square().mean(1).sqrt().tolist(),
+        )
 
 
 @torch.inference_mode(False)
@@ -233,16 +365,24 @@ def paired_arm(rows, limit, attempted=()):
     for r in rows:
         seen.setdefault(key(r), set()).add(r["parameters"].get("ara", "raven"))
 
-    from heretic.modifiers.raven_packed import silent_error
+    from heretic.modifiers.raven_packed import silent_error, transfer_error
 
     def priority(r):
+        error = silent_error(r)
+        if not r["compliance_rate"] and "projection" not in r:
+            gains = [
+                g
+                for w in r.get("ara_metrics", {}).values()
+                for g in w.get("validation_gain", ())
+            ]
+            if gains:
+                error = transfer_error(gains)
         return (
-            r["kl_divergence"] >= limit if "projection" in r else False,
-            not r["compliance_rate"] if "projection" in r else False,
-            len(seen[key(r)]) == 1,
             r["kl_divergence"] >= limit,
+            not r["compliance_rate"],
+            len(seen[key(r)]) == 1,
             -r["compliance_rate"],
-            silent_error(r),
+            error,
             r["kl_divergence"],
         )
 
