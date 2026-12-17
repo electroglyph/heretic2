@@ -153,11 +153,13 @@ def record_comparison(row, parent, field, modifier, scale_projections):
     same_projection = row["projection"] == parent["projection"]
     valid = changed == [field]
     if field in ("scale_ridge", "projection"):
+        from heretic.modifiers.raven_packed import methods
+
         valid = (
             not changed
             and not same_projection
-            and row["projection"] in (*scale_projections, "stochastic")
-            and parent["projection"] in (*scale_projections, "stochastic")
+            and row["projection"] in methods(scale_projections)
+            and parent["projection"] in methods(scale_projections)
         )
     if field in ("joint", "fixed_span", "writer_span", "ridge_rank"):
         matched = modifier.refinement_probes(

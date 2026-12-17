@@ -233,11 +233,16 @@ def paired_arm(rows, limit, attempted=()):
     for r in rows:
         seen.setdefault(key(r), set()).add(r["parameters"].get("ara", "raven"))
 
+    from heretic.modifiers.raven_packed import silent_error
+
     def priority(r):
         return (
+            r["kl_divergence"] >= limit if "projection" in r else False,
+            not r["compliance_rate"] if "projection" in r else False,
             len(seen[key(r)]) == 1,
             r["kl_divergence"] >= limit,
             -r["compliance_rate"],
+            silent_error(r),
             r["kl_divergence"],
         )
 
