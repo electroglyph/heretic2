@@ -1948,11 +1948,10 @@ class RavenSearch(Raven):
                 yield "strength", replace(p, strength=strength)
 
     def rank_probes(self, p):
-        """Compare low ranks at the same location, including rank one at each ridge."""
-        if p.rank > 1:
-            yield "rank", replace(p, rank=1)
-        if p.rank > 2:
-            yield "rank", replace(p, rank=2)
+        """Compare all available ranks at the same location, then vary ridge."""
+        for rank in range(1, self.rank_limit(p.source) + 1):
+            if rank != p.rank:
+                yield "rank", replace(p, rank=rank)
         for ridge in self.ridges:
             if ridge != p.ridge:
                 if p.rank > 1:

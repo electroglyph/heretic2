@@ -1344,7 +1344,10 @@ def test_adaptive_refits_each_family_after_cross_and_replays():
         0.35 * 1.125,
     }
     assert any(q.input_fit == 2 and q.ridge == 1 and q.rank == 1 for _, q in first)
-    assert any(q.rank == 2 for _, q in first)
+    assert {q.rank for _, q in first if q.ridge == p.ridge} >= {1, 2, 3}
+    assert {
+        q.rank for field, q in mod.rank_probes(replace(p, rank=1)) if field == "rank"
+    } == {2, 3, 4}
     rows.append(dict(rows[0], trial=5, phase="fit_control", compliance_rate=1.0))
     assert list(controls()) == first
 
