@@ -56,6 +56,7 @@ class StreamFit:
         ).double()
         self.validation = validation
         self.gates = {}
+        self.local_bank = {}
         self.protected_gates = {}
         self.scaled = {}
         self.peak = None
@@ -103,22 +104,31 @@ class StreamFit:
             fit = direction @ (direction.T @ fit)
         return fit.float()
 
-    def fit_gate(self, i, x, n_good, ridge, extra=None):
+    def fit_gate(self, i, x, n_good, ridge, extra=None, *, local_target=None):
         # Each prompt contributes an opening and optionally one earlier
         # position where both groups request zero change. Keep groups balanced.
         sites = x.size(1) if x.ndim == 3 else 1
         x = x.reshape(-1, x.size(-1))
+        references = n_good
         n_good *= sites
         if extra is not None:
             x = torch.cat([extra, x])
             n_good += len(extra)
         labels = x.new_zeros(len(x), 1)
         labels[n_good::sites] = 1
+        if local_target is not None:
+            # Fit the writer-local displacement in the same solve. Earlier
+            # guard positions and reference examples keep zero targets.
+            labels = torch.cat([labels, torch.zeros_like(labels)], dim=1)
+            labels[n_good::sites, 1] = local_target[references:, 0]
         # fit_coefficients scales by feature width. Normalize the ridge by
         # sample count here so it acts on the mean diagonal of the dual Gram.
         gate = fit_coefficients(x, labels, n_good, ridge * x.shape[1] / len(x))
         if not torch.isfinite(gate).all():
             raise ValueError(f"Nonfinite Raven gate at layer {i}")
+        if local_target is not None:
+            self.local_bank[ridge, i] = gate[1:].clone()
+            gate = gate[:1].clone()
         if extra is None:
             self.gates[i, ridge] = gate
         else:

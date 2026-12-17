@@ -167,17 +167,24 @@ def local_displacement(good, bad):
     return axis, target
 
 
+def local_basis(basis, axis):
+    """Append the unit component of the local axis outside the shared span."""
+    orthogonal = axis - basis @ (basis.T @ axis)
+    length = orthogonal.norm()
+    if length <= 1e-6:
+        raise ValueError("Local fit has no independent component")
+    return torch.cat([basis, orthogonal / length], 1)
+
+
 def mix_local(basis, coefficients, axis, local, fraction):
     """Allocate squared Frobenius energy between orthogonal output spaces."""
     if not 0 < fraction <= 1:
         raise ValueError("Local fraction must be in (0, 1]")
-    orthogonal = axis - basis @ (basis.T @ axis)
-    length = orthogonal.norm()
     size = local.norm()
-    if length <= 1e-6 or size <= 1e-12:
+    if size <= 1e-12:
         raise ValueError("Local fit has no independent component")
     scaled = local * (coefficients.norm() * math.sqrt(fraction) / size)
-    return torch.cat([basis, orthogonal / length], 1), torch.cat(
+    return local_basis(basis, axis), torch.cat(
         [coefficients * math.sqrt(1 - fraction), scaled], 0
     )
 
@@ -356,13 +363,16 @@ class RavenSearch(Raven):
             local_targets = {}
             if cfg.local_fractions:
                 if streams:
-                    raise ValueError(
-                        "Local displacement currently requires a single residual stream"
-                    )
+                    self.local_bank = self.stream_fit.local_bank
                 for i in self.modules:
-                    self.local_axes[i], local_targets[i] = local_displacement(
-                        rg[i], rb[i]
-                    )
+                    g, b = rg[i], rb[i]
+                    if streams:
+                        # A writer changes each stream in proportion to its
+                        # injection. Project onto that direction before PCA.
+                        mix = self.stream_fit.mix[self.stream_fit.layers.index(i)].to(b)
+                        mix = mix / mix.norm().clamp_min(1e-12)
+                        g, b = mix @ g, mix @ b
+                    self.local_axes[i], local_targets[i] = local_displacement(g, b)
             del groups, rg, rb
             self.max_rank = max(u.shape[1] for u in self.bases.values())
             widths = [u.shape[1] for u in self.bases.values()]
@@ -374,13 +384,15 @@ class RavenSearch(Raven):
                 self.norms[i] = max(float(m.weight.float().norm()), 1e-12)
                 design_targets = (
                     torch.cat([joined, local_targets[i]], 1)
-                    if local_targets
+                    if local_targets and not streams
                     else joined
                 )
                 for ridge in self.ridges:
                     if streams:
                         stream = self.stream_fit
-                        gate = stream.fit_gate(i, x, len(g), ridge)
+                        gate = stream.fit_gate(
+                            i, x, len(g), ridge, local_target=local_targets.get(i)
+                        )
                         if self.preservation_inputs:
                             if cfg.selective_preservation and len(self.modules) > 1:
                                 openings = b[:, 0] if b.ndim == 3 else b
@@ -1374,12 +1386,22 @@ class RavenSearch(Raven):
         streams = self.stream_fit is not None
         for row in self.nominees if initial is None else initial:
             yield "discovery", None, Parameters.from_dict(row["parameters"])
-        levels = self.normalized_sources
-        if not streams and self.settings.scan_contrast_peak and levels:
-            peak = max(sorted(levels), key=levels.get)
-            for row in self._peak_windows(peak):
-                if not row["parameters"]["input_fit"] and row["mass"] == 2:
-                    yield "contrast", None, Parameters.from_dict(row["parameters"])
+
+        def contrast_probes():
+            levels = self.normalized_sources
+            if self.settings.scan_contrast_peak and levels:
+                peak = max(sorted(levels), key=levels.get)
+                for row in self._peak_windows(peak):
+                    if not row["parameters"]["input_fit"] and row["mass"] == 2:
+                        p = Parameters.from_dict(row["parameters"])
+                        if streams:
+                            # The joint inverse already allocates the window budget.
+                            yield "peak_span", None, replace(p, strength=row["mass"])
+                        else:
+                            yield "contrast", None, p
+
+        if not streams:
+            yield from contrast_probes()
 
         def order(row):
             return (
@@ -1404,6 +1426,7 @@ class RavenSearch(Raven):
         anchors = list(leaders(seeds))
         for scale_index in range(3):
             if streams and scale_index == 1:
+                yield from contrast_probes()
                 # Test the same span with neighboring sources before spending
                 # two more strength sweeps on the same stream fits.
                 for parent, p, _ in anchors:
@@ -1437,7 +1460,7 @@ class RavenSearch(Raven):
         pool = [
             r
             for r in rows
-            if r["phase"] in ("discovery", "contrast", "fit", "source_control")
+            if r["phase"] in ("discovery", "contrast", "fit", "source_control", "peak_span")
         ]
         for parent, p, window in leaders(pool):
             trial = parent["trial"]
@@ -1457,12 +1480,11 @@ class RavenSearch(Raven):
                 )
                 yield "endpoint", trial, shorter
                 yield "endpoint_rank", trial, replace(shorter, rank=1)
-            if self.settings.local_fractions:
-                yield (
-                    "local",
-                    trial,
-                    replace(p, local_fraction=min(self.settings.local_fractions)),
-                )
+            fractions = self.settings.local_fractions
+            if fractions and not streams:
+                fractions = [min(fractions)]
+            for fraction in fractions:
+                yield "local", trial, replace(p, local_fraction=fraction)
             for source in self.nearby_sources(p):
                 yield "source", trial, replace(p, source=source)
         # Cross source and boundary changes before local refinement. Keep

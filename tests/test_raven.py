@@ -1369,7 +1369,13 @@ def test_parallel_startup_diversifies_before_repeated_fit_sweeps():
              compliance_rate=0.5, kl_divergence=0.05)
         for i, p in enumerate(initial, 1)
     ]
+    mod.settings.scan_contrast_peak = True
+    mod.normalized_sources = {4: 1.0}
+    peak_spans = []
     for phase, parent, p in mod._budgeted_candidates(rows, 0.1, 200):
+        if phase == "peak_span":
+            peak_spans.append(p)
+            continue
         if phase == "source_control":
             assert parent == 1 and p.source != seed["source"]
             assert p.to_dict() == dict(seed, source=p.source)
@@ -1378,3 +1384,52 @@ def test_parallel_startup_diversifies_before_repeated_fit_sweeps():
         assert p.strength == seed["strength"]
     else:
         pytest.fail("No matched source control before strength sweeps")
+    assert [(p.source, p.strength) for p in peak_spans] == [(4, 2.0)]
+
+
+def test_parallel_local_fractions_with_guard_and_all_input_fits():
+    class VaryingStreams(GuardedHybrid):
+        def get_logits(self, prompts):
+            self.model(
+                torch.zeros(len(prompts), 8), attention_mask=torch.ones(len(prompts), 8)
+            )
+            x = torch.zeros(len(prompts), 8, 2)
+            x[:, 0, 1] = 1
+            x[:, -1, 0] = torch.tensor([float("harmful" in p.user) for p in prompts])
+            x[:, -1, 1] = torch.tensor([float(p.user[-1]) for p in prompts])
+            for i, m in enumerate(self.projections):
+                h = x.new_tensor([1.5, 0.5, 1.0, 1.0]).expand(len(x), 8, 4)
+                self.layers[i].attn_hyper_connection((x, x, h))
+                out = m(x)
+                if i == 2:
+                    logits = out[:, -1] * 3
+                self.layers[i](torch.cat((x, -x, x, -x), -1))
+            return logits
+
+    ctx = VaryingStreams()
+    mod = window_search()
+    mod.settings.rank = 1
+    mod.settings.guard_offset = -8
+    mod.settings.compare_input_fits = True
+    mod.settings.local_fractions = [0.02, 0.5, 1.0]
+    mod.settings.preservation_prompts = mod.settings.good_prompts.model_copy(
+        update={"dataset": "extra"}
+    )
+    mod.init(ctx)
+    peak = mod.stream_fit.peak
+    params = dict(mod.nominees[0]["parameters"], source=peak, center=2, left=1, right=1)
+    assert len(mod.input_fit_order(peak)) == 6
+    for mode in mod.input_fit_order(peak):
+        for share in [0.0, *mod.settings.local_fractions]:
+            p = mod.parameters_class.from_dict(
+                dict(params, input_fit=mode, local_fraction=share)
+            )
+            mod.modify_model(ctx, p)
+            assert mod.amounts
+            for coeff, _ in mod.factors.values():
+                assert coeff.shape[0] == 1 + int(share > 0)
+                if share:
+                    actual = coeff[-1].square().sum() / coeff.square().sum()
+                    assert actual.item() == pytest.approx(share)
+            mod.reset_model(ctx)
+            assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
