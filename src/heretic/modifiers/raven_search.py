@@ -1351,9 +1351,22 @@ class RavenSearch(Raven):
     def _budgeted_candidates(self, rows, max_kld, budget):
         if self.stream_fit is None or budget is None:
             return self._adaptive_candidates(rows, max_kld)
-        # Keep the stream-specific peak scan and reserve at least half for
-        # comparisons informed by completed scores.
-        initial = self.plan_startup_windows(max(1, budget // 2))
+        # Match the three extra contrast probes available to single streams.
+        # Keep the width winners, then try overlooked sources before repeating
+        # the peak. Small budgets still reserve half for measured follow-ups.
+        limit = min(max(1, budget // 2), len(self.nominees) + 3)
+        initial = self.nominees[:limit]
+        seen = {r["parameters"]["source"] for r in initial}
+        for key in ("verified_shortlist", "original_shortlist"):
+            for row in self.discovery.get(key, ()):
+                source = row["parameters"]["source"]
+                if source not in seen and len(initial) < limit:
+                    initial.append(row)
+                    seen.add(source)
+        if len(initial) < limit:
+            plan = self.plan_startup_windows(limit)
+            extras = plan[len(self.nominees) :]
+            initial.extend(extras[: limit - len(initial)])
         return self._adaptive_candidates(rows, max_kld, initial)
 
     def _adaptive_candidates(self, rows, max_kld, initial=None):
@@ -1390,6 +1403,12 @@ class RavenSearch(Raven):
         seeds = [r for r in rows if r["phase"] in ("discovery", "contrast")]
         anchors = list(leaders(seeds))
         for scale_index in range(3):
+            if streams and scale_index == 1:
+                # Test the same span with neighboring sources before spending
+                # two more strength sweeps on the same stream fits.
+                for parent, p, _ in anchors:
+                    for source in self.nearby_sources(p):
+                        yield "source_control", parent["trial"], replace(p, source=source)
             for parent, p, _ in anchors:
                 # Back off saturated or over-limit edits. Give less effective
                 # fits enough strength to recover the original response.
@@ -1415,7 +1434,11 @@ class RavenSearch(Raven):
 
         # Freeze this ranking while scheduling matched controls. A successful
         # child must not displace the other parent's remaining comparisons.
-        pool = [r for r in rows if r["phase"] in ("discovery", "contrast", "fit")]
+        pool = [
+            r
+            for r in rows
+            if r["phase"] in ("discovery", "contrast", "fit", "source_control")
+        ]
         for parent, p, window in leaders(pool):
             trial = parent["trial"]
             yield "rank", trial, replace(p, rank=1)

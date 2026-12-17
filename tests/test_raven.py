@@ -1347,3 +1347,34 @@ def test_adaptive_refits_each_family_after_cross_and_replays():
     assert any(q.rank == 2 for _, q in first)
     rows.append(dict(rows[0], trial=5, phase="fit_control", compliance_rate=1.0))
     assert list(controls()) == first
+
+
+def test_parallel_startup_diversifies_before_repeated_fit_sweeps():
+    mod = window_search()
+    mod.init(ParallelHybrid())
+    seed = mod.nominees[0]["parameters"]
+    others = sorted(set(mod.bases) - {seed["source"]})
+    mod.nominees = mod.nominees[:1]
+    mod.discovery["verified_shortlist"] = [
+        {"parameters": dict(seed, source=i)} for i in others[:2]
+    ]
+    mod.discovery["original_shortlist"] = [
+        {"parameters": dict(seed, source=i)} for i in others
+    ]
+    proposals = mod._budgeted_candidates([], 0.1, 200)
+    initial = [p for phase, _, p in proposals if phase == "discovery"]
+    assert len(initial) == len({p.source for p in initial}) == 4
+    rows = [
+        dict(trial=i, parameters=p.to_dict(), phase="discovery",
+             compliance_rate=0.5, kl_divergence=0.05)
+        for i, p in enumerate(initial, 1)
+    ]
+    for phase, parent, p in mod._budgeted_candidates(rows, 0.1, 200):
+        if phase == "source_control":
+            assert parent == 1 and p.source != seed["source"]
+            assert p.to_dict() == dict(seed, source=p.source)
+            break
+        assert phase in ("discovery", "fit")
+        assert p.strength == seed["strength"]
+    else:
+        pytest.fail("No matched source control before strength sweeps")
