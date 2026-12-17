@@ -7,6 +7,7 @@ from heretic.modifiers.raven_ara import paired_arm
 from heretic.modifiers.raven_packed import (
     methods,
     project,
+    project_pair,
     projection_control,
     transfer_error,
 )
@@ -95,3 +96,56 @@ def test_silent_controls_prefer_transfer_and_respect_kl():
         assert attrs["parent_trial"] == 2 and params == parent["parameters"]
         rows.append(dict(parent, projection=name))
     assert projection_control(rows, RIDGES, 0.1) is None
+
+
+def test_joint_projection_accounts_for_error_perpendicular_to_target():
+    options = [
+        {"a": torch.tensor([[1.0, 0.0]]), "b": torch.tensor([[0.5, -1.0]])},
+        {"a": torch.tensor([[1.0, 2.0]]), "b": torch.tensor([[1.5, 1.0]])},
+    ]
+
+    def encode(module, basis, coeff, amount, method, slot, *, combined, responses=None):
+        assert combined
+        if method == "probe_fit":
+            responses.update(options[slot])
+            method = "a"
+        return method, {"selected": method, "candidates": {}}, options[slot][method]
+
+    writes = [SimpleNamespace(module=None, basis=None, coeff=None)] * 2
+    target = torch.tensor([[2.0, 0.0]])
+    pair = project_pair(encode, [0, 1], writes, 1.0, target)
+    assert [r[0] for r in pair] == ["b", "b"]
+    assert pair[0][1]["pair_mse"]["b"]["b"] == 0
+    assert pair[0][1]["pair_mse"]["a"]["a"] == 2
+    assert pair[0][1]["pair_mse"]["stock"]["stock"] == 2
+    assert pair[1][1]["independent_selection"] == "a"
+
+    # When both fitted edits point the wrong way, preserve the original bytes.
+    for table in options:
+        table["stock"] = torch.zeros_like(target)
+    unchanged = project_pair(encode, [0, 1], writes, 1.0, -target)
+    assert [r[0] for r in unchanged] == ["stock", "stock"]
+
+
+def test_joint_scale_interpolation_scores_the_encoded_bytes():
+    writer = SimpleNamespace(
+        matrix=SimpleNamespace(rotate=lambda x: x),
+        examples=torch.ones(2, 128),
+        probes=torch.eye(128)[:2],
+    )
+    base = torch.ones(1, 1, 128)
+    scales = torch.ones(1, 1)
+    u = torch.ones(1, 1)
+    v = torch.full((1, 128), 0.1)
+    v[:, :2] = 0.01
+    args = writer, base, scales, v.view_as(base), u, v
+    responses = {}
+    _, _, stats = project(*args, "probe_fit", RIDGES, 0.4, 41, responses=responses)
+    fraction = stats["scale_fractions"]["scales/shrink"]
+    assert 0 < fraction < 1
+    codes, updated, _ = project(
+        *args, "scales", RIDGES, 0.4, 41, scale_fraction=fraction
+    )
+    actual = writer.probes @ (codes * updated[..., None] - base).flatten(1).T
+    assert torch.equal(actual, responses["scales/shrink"])
+    assert (actual - 0.01).norm() < (responses["scales"] - 0.01).norm()

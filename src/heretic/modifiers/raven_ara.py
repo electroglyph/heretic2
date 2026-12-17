@@ -289,6 +289,7 @@ class Calibration:
                 params.ridge,
                 settings.ara_iterations,
                 coeff,
+                local_fraction=params.local_fraction,
             )
         else:
             fits = [
@@ -300,6 +301,7 @@ class Calibration:
                     params.ridge,
                     settings.ara_iterations,
                     coeff if kind == "attention" else None,
+                    local_fraction=params.local_fraction,
                 )
             ]
         for (kind, module, norm, good, _, _), (fitted, stats) in zip(
@@ -349,9 +351,10 @@ class Calibration:
         if mixes is not None:
             responses = [expand(x, m) for x, m in zip(responses, mixes, strict=True)]
             requested = expand(requested, mixes[0])
-        record_response(
-            writes[0].diagnostics, "joint", responses[0] + responses[1], requested
-        )
+        stats = writes[0].diagnostics
+        record_response(stats, "joint", responses[0] + responses[1], requested)
+        # Leaving both matrices unchanged delivers zero displacement.
+        stats["stock_rmse"] = requested.square().mean(1).sqrt().tolist()
 
 
 def record_response(stats, prefix, response, requested):
@@ -365,7 +368,9 @@ def expand(x, mix):
     return (x[:, None, :] * mix[:, :, None]).flatten(1)
 
 
-def joint_columns(blocks, target, mixes, ridge, iterations, coeff):
+def joint_columns(
+    blocks, target, mixes, ridge, iterations, coeff, *, local_fraction=0.0
+):
     """Fit both maps against one displacement. Penalize leakage separately
     so the solution cannot depend on cancellation on protected examples.
     """
@@ -403,6 +408,7 @@ def joint_columns(blocks, target, mixes, ridge, iterations, coeff):
         iterations,
         start,
         penalty=penalty,
+        local_fraction=local_fraction,
     )
     fits = []
     for (g, _, c), part in zip(
@@ -426,7 +432,16 @@ def joint_columns(blocks, target, mixes, ridge, iterations, coeff):
 @torch.inference_mode(False)
 @torch.enable_grad()
 def refine_columns(
-    good, bad, target, columns, ridge, iterations, initial=None, *, penalty=None
+    good,
+    bad,
+    target,
+    columns,
+    ridge,
+    iterations,
+    initial=None,
+    *,
+    penalty=None,
+    local_fraction=0.0,
 ):
     """Preserve benign writes and match Raven's target shift with a sparse input map."""
     x = torch.cat((good, bad))[:, columns].double().clone()
@@ -444,34 +459,65 @@ def refine_columns(
         [fit], max_iter=iterations, line_search_fn="strong_wolfe"
     )
 
-    def objective():
-        out = x @ fit.T
-        return (
-            out[: len(good)].square().mean()
-            + (out[len(good) :] - goal).square().mean()
-            + (penalty * fit.square()).sum() / len(fit)
-        ) / scale
+    def cost(weights, out):
+        return out[: len(good)].square().mean() + (
+            penalty * weights.square()
+        ).sum() / len(weights)
+
+    def objective(weights):
+        out = x @ weights.T
+        return (cost(weights, out) + (out[len(good) :] - goal).square().mean()) / scale
+
+    def constrained(weights):
+        # The last output axis is orthogonal to the shared basis. Use one energy
+        # budget across both writers, then solve the scalar quadratic for strength.
+        if not local_fraction:
+            return weights
+        direction = torch.zeros_like(weights)
+        for rows, energy in (
+            (slice(None, -1), 1 - local_fraction),
+            (slice(-1, None), local_fraction),
+        ):
+            if energy:
+                norm = weights[rows].norm()
+                if not norm:
+                    return torch.zeros_like(weights)
+                direction[rows] = weights[rows] * (math.sqrt(energy) / norm)
+        out = x @ direction.T
+        prediction = out[len(good) :]
+        curvature = cost(direction, out) + prediction.square().mean()
+        gain = (prediction * goal).mean() / curvature.clamp_min(1e-30)
+        return direction * gain
 
     def closure():
         optimizer.zero_grad()
-        loss = objective()
+        loss = objective(fit)
         loss.backward()
         return loss
 
-    before = float(optimizer.step(closure).detach())
+    optimizer.step(closure)
     with torch.no_grad():
-        after = float(objective())
+        start = constrained(start)
+        fit = constrained(fit)
+        before = float(objective(start))
+        after = float(objective(fit))
         if not math.isfinite(after) or after > before:
             fit, after = start, before
         out = torch.zeros((len(fit), good.size(1)), dtype=good.dtype)
         out[:, columns] = fit.to(out)
-        return out, {
+        stats = {
             "columns": len(columns),
             "initial_loss": before,
             "loss": after,
             "reference_rms": (good @ out.T).square().mean().sqrt().item(),
             "target_rmse": (bad @ out.T - target).square().mean().sqrt().item(),
         }
+        if local_fraction:
+            energy = out.square().sum()
+            stats["allocated_local_fraction"] = (
+                float(out[-1].square().sum() / energy) if energy else None
+            )
+        return out, stats
 
 
 def paired_arm(rows, limit, attempted=()):

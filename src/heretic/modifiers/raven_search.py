@@ -1603,39 +1603,34 @@ class RavenSearch(Raven):
                     self.amounts[i] = min(
                         amount, self.settings.max_relative_norm / ratio
                     )
-                    combined = len(writes) == 2 and self.settings.screen_windows
-                    responses = []
-                    if combined:
+                    slots = [
+                        i if w.kind == "attention" else i + self.ara.offset
+                        for w in writes
+                    ]
+                    self.edits.update(zip(slots, writes, strict=True))
+                    if len(writes) == 2 and self.settings.screen_windows:
                         requested = self.ara.requested(
                             writes[0], coeff, self.amounts[i]
                         )
-                    for write in writes:
-                        slot = i if write.kind == "attention" else i + self.ara.offset
-                        self.edits[slot] = write
-                        residual = None
-                        if (
-                            combined
-                            and responses
-                            and self.ara.packed
-                            and responses[0] is not None
-                        ):
-                            residual = requested - responses[0]
-                        responses.append(
-                            self._apply_write(
-                                slot,
-                                write,
-                                self.amounts[i],
-                                combined=combined,
-                                probe_residual=residual,
-                            )
+                        responses = self._apply_pair(
+                            slots, writes, self.amounts[i], requested
                         )
-                    if combined and all(x is not None for x in responses):
-                        self.ara.measure_joint(writes, responses, requested)
+                        if all(x is not None for x in responses):
+                            self.ara.measure_joint(writes, responses, requested)
+                    else:
+                        for slot, write in zip(slots, writes, strict=True):
+                            self._apply_write(slot, write, self.amounts[i])
         except BaseException:
             self.reset_model(ctx)
             raise
 
-    def _apply_write(self, slot, write, amount, *, combined=False, probe_residual=None):
+    def _apply_pair(self, slots, writes, amount, requested):
+        return [
+            self._apply_write(slot, write, amount, combined=True)
+            for slot, write in zip(slots, writes, strict=True)
+        ]
+
+    def _apply_write(self, slot, write, amount, *, combined=False):
         if not self.settings.ara:
             return self._apply(slot, amount)
         w = write.module.weight

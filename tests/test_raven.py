@@ -1473,9 +1473,11 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
                 for stats in mod.ara_metrics().values():
                     sites = min(mode, 2) + 1 if stats["layer"] in protected else 0
                     assert stats["reference_rows"] == 15 + 5 * sites
+                    if share:
+                        assert stats["allocated_local_fraction"] == pytest.approx(share)
                     assert len(stats["validation_gain"]) == 4
                     if stats["kind"] == "attention":
-                        assert len(stats["joint_gain"]) == 4
+                        assert len(stats["joint_gain"]) == len(stats["stock_rmse"]) == 4
                         assert torch.isfinite(torch.tensor(stats["joint_rmse"])).all()
             for coeff, _ in mod.factors.values():
                 assert coeff.shape[0] == 1 + int(share > 0)
@@ -1719,3 +1721,17 @@ def test_joint_ara_respects_orthogonal_streams():
     fits = joint_columns(blocks, active, mixes, 0.001, 30, torch.ones(1, 1))
     assert fits[0][0].item() > 0.99
     assert fits[1][0].item() == 0
+
+
+@pytest.mark.parametrize("fraction", [0.02, 0.5, 1.0])
+def test_ara_sparse_local_energy(fraction):
+    from heretic.modifiers.raven_ara import refine_columns
+
+    bad = torch.eye(2)
+    good = torch.zeros_like(bad)
+    target = torch.diag(torch.tensor([1.0, 3.0]))
+    out, stats = refine_columns(
+        good, bad, target, torch.arange(2), 0.01, 20, local_fraction=fraction
+    )
+    assert out[-1].square().sum() / out.square().sum() == pytest.approx(fraction)
+    assert stats["loss"] <= stats["initial_loss"]

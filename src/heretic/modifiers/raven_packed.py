@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Compare packed Raven writes on stock validation inputs before generation."""
 
+import math
 from statistics import median
 
 import torch
@@ -114,11 +115,26 @@ def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
 
 
 def project(
-    writer, base, scales, delta, u, v, method, ridges, cap, seed, *, probe_residual=None
+    writer,
+    base,
+    scales,
+    delta,
+    u,
+    v,
+    method,
+    ridges,
+    cap,
+    seed,
+    *,
+    probe_residual=None,
+    responses=None,
+    scale_fraction=1.0,
 ):
     """Evaluate candidate codes and binary16 scales. Encode only the selected pair."""
     m = writer.matrix
     codes = base.sign()
+    if method == "stock":
+        return codes, scales.half(), {"selected": method}
     limit = cap * base.norm()
     options = methods(ridges)[1:] if method == "probe_fit" else (method,)
     if method == "probe_fit":
@@ -137,6 +153,7 @@ def project(
         desired = u @ (v @ x.T)
     rounded = None
     results = {}
+    fractions = {}
     best = None
     for name in options:
         trits = codes
@@ -154,9 +171,27 @@ def project(
         else:
             raise ValueError(name)
         if method != "probe_fit":
+            if scale_fraction != 1:
+                if name not in ridges or not 0 < scale_fraction < 1:
+                    raise ValueError("Invalid packed scale interpolation")
+                d = torch.lerp(scales, d.float(), scale_fraction).half()
             return trits, d, {"selected": name}
         actual = trits * d[..., None] - base
         predicted = probe @ actual.flatten(1).T
+        if responses is not None:
+            responses[name] = predicted.cpu()
+            if name in ridges:
+                # Minimize probe error along the segment from stock to this fit.
+                # Re-evaluate after binary16 rounding before comparing pairs.
+                fraction = (
+                    predicted * request
+                ).sum() / predicted.square().sum().clamp_min(1e-20)
+                if 0 < fraction < 1:
+                    label = name + "/shrink"
+                    fractions[label] = float(fraction)
+                    smaller = torch.lerp(scales, d.float(), fractions[label]).half()
+                    change = codes * smaller[..., None] - base
+                    responses[label] = (probe @ change.flatten(1).T).cpu()
         gains = (predicted * request).sum(1) / energy.clamp_min(1e-20)
         error = (predicted - request).square().sum() / energy.sum().clamp_min(1e-20)
         if not torch.isfinite(error):
@@ -174,4 +209,62 @@ def project(
         if best is None or key < best[0]:
             best = key, name, trits, d
     _, selected, trits, d = best
-    return trits, d, {"selected": selected, "candidates": results}
+    stats = {"selected": selected, "candidates": results}
+    if fractions:
+        stats["scale_fractions"] = fractions
+    return trits, d, stats
+
+
+def project_pair(encode, slots, writes, amount, requested):
+    """Compare every pair on the same frozen rows before installing either matrix."""
+    candidates = [{}, {}]
+    outputs = [
+        encode(
+            w.module,
+            w.basis,
+            w.coeff,
+            amount,
+            "probe_fit",
+            slot,
+            combined=True,
+            responses=table,
+        )
+        for slot, w, table in zip(slots, writes, candidates, strict=True)
+    ]
+    for table in candidates:
+        table["stock"] = torch.zeros_like(requested)
+    # The denominator is common to all pairs. Score the full displacement,
+    # including orthogonal errors that a near-unit projection gain misses.
+    scores = {
+        (a, b): float((x + y - requested).double().square().mean())
+        for a, x in candidates[0].items()
+        for b, y in candidates[1].items()
+    }
+    if not scores or not all(math.isfinite(v) for v in scores.values()):
+        raise ValueError("Missing or nonfinite joint projection measurements")
+    chosen = min(scores, key=scores.get)
+    for j, name in enumerate(chosen):
+        _, stats, _ = outputs[j]
+        if name != stats["selected"]:
+            # Retain only the small observed responses during enumeration.
+            w = writes[j]
+            fraction = stats.get("scale_fractions", {}).get(name)
+            kwargs = {"scale_fraction": fraction} if fraction is not None else {}
+            outputs[j] = encode(
+                w.module,
+                w.basis,
+                w.coeff,
+                amount,
+                name.removesuffix("/shrink"),
+                slots[j],
+                combined=True,
+                **kwargs,
+            )
+            outputs[j][1].update(selected=name, candidates=stats["candidates"])
+            if "scale_fractions" in stats:
+                outputs[j][1]["scale_fractions"] = stats["scale_fractions"]
+        outputs[j][1]["independent_selection"] = stats["selected"]
+    outputs[0][1]["pair_mse"] = {
+        a: {b: scores[a, b] for b in candidates[1]} for a in candidates[0]
+    }
+    return outputs
