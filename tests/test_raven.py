@@ -1110,12 +1110,20 @@ def test_adaptive_sparse_omission_and_ineligible_search():
     assert report["winner"] is None and not report["confirmations"]
 
 
-def test_adaptive_optuna_default_and_resume():
+def test_adaptive_optuna_default_and_resume(monkeypatch):
     import optuna
 
     ctx = Hybrid()
     mod = window_search()
     mod.init(ctx)
+    histories = []
+    propose = mod.next_adaptive_probe
+
+    def capture(ctx, rows, *args, **kwargs):
+        histories.append(rows)
+        return propose(ctx, rows, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "next_adaptive_probe", capture)
     names = ["Compliance phrase matches", "KL divergence"]
     study = optuna.create_study()
     assert mod.adaptive_startup(study, 6, ctx, names[:1]) is None
@@ -1141,6 +1149,12 @@ def test_adaptive_optuna_default_and_resume():
     assert len(study.trials) == 6
     assert len({t.user_attrs["adaptive_digest"] for t in study.trials}) == 6
     assert "fit" in {t.user_attrs["adaptive_phase"] for t in study.trials}
+    assert any(row["parent_trial"] for row in histories[-1])
+    for row in histories[-1]:
+        assert (
+            row["parent_trial"]
+            == study.trials[row["trial"] - 1].user_attrs["parent_trial"]
+        )
     assert not mod.snapshots
     legacy = optuna.create_study()
     mod.enqueue_startup_windows(legacy, 2)

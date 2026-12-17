@@ -1514,6 +1514,7 @@ class RavenSearch(Raven):
                     {
                         "trial": trial.number + 1,
                         "phase": attrs["adaptive_phase"],
+                        "parent_trial": attrs.get("parent_trial"),
                         "adaptive_digest": attrs["adaptive_digest"],
                         "parameters": attrs["parameters"],
                         "compliance_rate": scores[compliance],
