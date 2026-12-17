@@ -1460,9 +1460,6 @@ def test_stream_exploration_recovers_kl_and_covers_sources():
         row(2, seed, 0.22, [10, 10, 9, 10]),
         row(3, dict(seed, strength=1.75), 0.12, [9, 9, 3, 10]),
     ]
-    replay, info = mod.replay_stream_probes(ctx, rows[:1], [dict(seed, source=-1), seed])
-    assert replay == seed and info["adaptive_phase"] == "stream_replay"
-    assert mod.replay_stream_probes(ctx, rows, [seed]) is None
     params, attrs = mod.next_stream_probe(ctx, rows, 0.1, diversify=False)
     assert attrs["adaptive_phase"] == "stream_backoff"
     assert attrs["parent_trial"] == 2
@@ -1482,3 +1479,49 @@ def test_stream_exploration_recovers_kl_and_covers_sources():
     assert not sources
     assert not mod.snapshots
     assert all(torch.equal(mod.modules[i].weight, w) for i, w in original.items())
+
+
+@pytest.mark.parametrize("layers", [(1, 4, 9), (0, 2, 3, 7, 8, 11, 15)])
+def test_stream_probes_follow_layout_and_prompt_scores(layers):
+    mod = window_search()
+    mod.init(ParallelHybrid())
+    mod.modules = dict.fromkeys(layers)
+    mod.radius = max(layers) - min(layers)
+    source, other = layers[:2]
+    mod.bases = {source: torch.eye(2), other: torch.ones(2, 1)}
+    mod.normalized_sources = {}
+    seed = dict(
+        mod.nominees[0]["parameters"],
+        source=source,
+        center=layers[-1],
+        left=0,
+        right=0,
+        rank=2,
+        input_fit=0,
+    )
+    rows = [
+        {
+            "trial": 1,
+            "parameters": seed,
+            "kl_divergence": 0.04,
+            "hits_by_prompt": [5, 0, 5],
+            "compliance_rate": 10 / 15,
+        },
+        {
+            "trial": 2,
+            "parameters": dict(seed, strength=1.5),
+            "kl_divergence": 0.05,
+            "hits_by_prompt": [3, 3, 3],
+            "compliance_rate": 9 / 15,
+        },
+    ]
+    for _ in range(3):
+        phase, parent, p = next(mod._stream_probes(rows, 0.1, False))
+        assert (phase, parent) == ("stream_span", 2)
+        assert tuple(mod.window_amounts(p)) == layers
+        phase, parent, p = next(mod._stream_probes(rows, 0.1, True))
+        assert (phase, parent) == ("stream_source_joint", 2)
+        assert (p.source, p.rank) == (other, 1)
+        for row in rows:
+            hits = row["hits_by_prompt"]
+            row["hits_by_prompt"] = hits[1:] + hits[:1]

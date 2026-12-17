@@ -1157,30 +1157,6 @@ class RavenSearch(Raven):
         candidates = self._budgeted_candidates(rows, max_kld, budget)
         return self._unique_probe(ctx, rows, candidates)
 
-    def replay_stream_probes(self, ctx, rows, seeds):
-        """Re-evaluate compatible prior parameters without importing their scores."""
-
-        def probes():
-            for params in seeds:
-                p = Parameters.from_dict(params)
-                if (
-                    p.source in self.bases
-                    and p.center in self.modules
-                    and p.rank <= self.rank_limit(p.source)
-                    and p.input_fit <= self.input_fit_limit(p.source)
-                    and p.ridge in self.ridges
-                    and max(p.left, p.right) <= self.radius
-                    and p.center - p.left >= min(self.modules)
-                    and p.center + p.right <= max(self.modules)
-                    and (
-                        not p.local_fraction
-                        or p.local_fraction in self.settings.local_fractions
-                    )
-                ):
-                    yield "stream_replay", None, p
-
-        return self._unique_probe(ctx, rows, probes())
-
     def next_stream_probe(self, ctx, rows, max_kld, *, diversify):
         """Use the same rounded-weight checks as adaptive startup."""
         return self._unique_probe(
@@ -1213,14 +1189,36 @@ class RavenSearch(Raven):
                 self.bases, key=lambda i: (counts[i], -levels.get(i, 0), i)
             )
             for source in sources:
+                rank_limit = self.rank_limit(source)
+                fit_limit = self.input_fit_limit(source)
+                if rank_limit < 1:
+                    continue
                 for row in eligible:
                     p = Parameters.from_dict(row["parameters"])
                     if (
                         source != p.source
-                        and p.rank <= self.rank_limit(source)
-                        and p.input_fit <= self.input_fit_limit(source)
+                        and p.rank <= rank_limit
+                        and p.input_fit <= fit_limit
                     ):
                         yield "stream_source", row["trial"], replace(p, source=source)
+                # An unseen source may support none of the leaders' ranks or
+                # peak-only fits. Label the joint change separately.
+                if not counts[source]:
+                    parent = eligible[0]
+                    p = Parameters.from_dict(parent["parameters"])
+                    if p.rank > rank_limit or p.input_fit > fit_limit:
+                        yield (
+                            "stream_source_joint",
+                            parent["trial"],
+                            replace(
+                                p,
+                                source=source,
+                                rank=min(p.rank, rank_limit),
+                                input_fit=p.input_fit
+                                if p.input_fit <= fit_limit
+                                else 0,
+                            ),
+                        )
             return
 
         best = max(
@@ -1241,7 +1239,7 @@ class RavenSearch(Raven):
                 r.get("adaptive_phase")
                 for r in reversed(rows)
                 if r.get("adaptive_phase", "").startswith("stream_")
-                and r["adaptive_phase"] != "stream_source"
+                and not r["adaptive_phase"].startswith("stream_source")
             ),
             None,
         )
@@ -1282,9 +1280,9 @@ class RavenSearch(Raven):
         for row in [*over[:1], *eligible]:
             p = Parameters.from_dict(row["parameters"])
             stop = layers.index(max(self.window_amounts(p))) + 1
-            for width in dict.fromkeys((stop, 4, 8, 16, 2, 1)):
-                if width > stop:
-                    continue
+            # Halve the available span down to a single writer.
+            for shift in range(stop.bit_length()):
+                width = stop >> shift
                 lo, hi = layers[stop - width], layers[stop - 1]
                 center = layers[stop - (width + 1) // 2]
                 if max(center - lo, hi - center) <= self.radius:
