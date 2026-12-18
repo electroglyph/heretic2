@@ -288,6 +288,52 @@ def discovery(modifier, rows, seed, projections=()):
     return params, dict(phase="coverage", adaptive_phase="independent_coverage")
 
 
+def _defer_matched(rows, params, attrs, interval):
+    """Back off repeated Pareto losses, using only this evidence history."""
+    if attrs.get("phase") != "matched":
+        return False
+    parents = {r["trial"]: r for r in rows}
+    parent = parents.get(attrs.get("parent_trial"))
+    field = attrs.get("changed_field")
+    if not parent or field not in parent["parameters"] or field not in params:
+        return False
+    before, after = parent["parameters"][field], params[field]
+    projection = parent.get("projection")
+    arm = parent["parameters"].get("ara", "raven")
+    if before == after or params.get("projection", projection) != projection:
+        return False
+
+    # One vote per distinct parent. A retry that buys either metric restores
+    # normal priority immediately, even when the other metric gets worse.
+    losses = []
+    seen = set()
+    for age, row in enumerate(reversed(rows)):
+        if row.get("phase") != "matched" or row.get("projection") != projection:
+            continue
+        p = parents.get(row.get("parent_trial"))
+        if not p or p["trial"] in seen or p.get("projection") != projection:
+            continue
+        original = p["parameters"]
+        if original.get("ara", "raven") != arm or original.get(field) != before:
+            continue
+        if row["parameters"] != dict(original, **{field: after}):
+            continue
+        if row.get("scale_ridge") != p.get("scale_ridge"):
+            continue
+        if row.get("weights_sha256") and row["weights_sha256"] == p.get("weights_sha256"):
+            continue
+        hits = row["compliance_rate"] - p["compliance_rate"]
+        kl = row["kl_divergence"] - p["kl_divergence"]
+        lost = hits <= 0 and kl >= 0 and (hits < 0 or kl > 0)
+        if not losses and (not lost or age + 1 >= 6 * interval):
+            return False
+        seen.add(p["trial"])
+        losses.append(lost)
+        if len(losses) == 5:
+            return sum(losses) >= 4
+    return False
+
+
 def schedule(
     study,
     modifier,
@@ -324,6 +370,10 @@ def schedule(
         return explore()
 
     def submit(params, user_attrs):
+        if _defer_matched(same, params, user_attrs, interval):
+            # Reuse the startup slot for discovery. After startup an empty
+            # queue lets the optimizer propose the next trial normally.
+            return explore() if len(singles) < budget else None
         # Matched controls bypass the normal adaptive packed digest check.
         if (
             projections

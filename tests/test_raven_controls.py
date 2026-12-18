@@ -218,3 +218,100 @@ def test_adaptive_allocation_dedup_and_kl():
     assert run() == [] and calls == [0]
     row["compliance_rate"] = 1.
     assert run() == [] and calls == [0]
+
+
+@pytest.mark.parametrize("projection", [None, "hybrid"])
+def test_matched_backoff_uses_only_recent_comparable_parents(projection):
+    import json
+
+    from heretic.modifiers.raven_controls import _defer_matched
+
+    rows = []
+    for i in range(5):
+        params = {"center": i, "preservation": "native", "ara": "combined"}
+        parent = {
+            "trial": 2 * i,
+            "phase": "adaptive",
+            "parameters": params,
+            "compliance_rate": 0.8,
+            "kl_divergence": 0.05,
+            "projection": projection,
+        }
+        child = dict(
+            parent,
+            trial=2 * i + 1,
+            phase="matched",
+            parent_trial=2 * i,
+            parameters=dict(params, preservation="adaptive"),
+            compliance_rate=0.7,
+            kl_divergence=0.06,
+        )
+        rows.extend([parent, child])
+
+    def defer(history, field="preservation"):
+        attrs = {"phase": "matched", "changed_field": field, "parent_trial": 8}
+        return _defer_matched(
+            history, dict(child["parameters"], projection=projection), attrs, 4
+        )
+
+    assert defer(json.loads(json.dumps(rows)))
+    assert not defer(rows[2:])
+    assert not defer(rows + [parent] * 23)
+    assert not defer(rows, "strength")
+    for change in (
+        {"kl_divergence": 0.04},
+        {"compliance_rate": 0.9},
+        {"compliance_rate": 0.8, "kl_divergence": 0.05},
+    ):
+        assert not defer(rows[:-1] + [dict(child, **change)])
+    for change in (
+        {"projection": "other"},
+        {"scale_ridge": 0.25},
+        {"parameters": dict(rows[1]["parameters"], center=99)},
+    ):
+        assert not defer([rows[0], dict(rows[1], **change), *rows[2:]])
+    assert not defer(rows[2:] + [child])
+    rows[1]["kl_divergence"] = 0.03
+    assert defer(rows)
+    rows[3]["kl_divergence"] = 0.03
+    assert not defer(rows)
+
+
+@pytest.mark.parametrize("startup", [False, True])
+def test_deferred_slot_returns_to_search(monkeypatch, startup):
+    from heretic.modifiers import raven_controls as controls
+
+    rows = [
+        {"trial": i, "evidence_id": "a", "phase": "coverage", "parameters": {}}
+        for i in range(5)
+    ]
+    rows.append(dict(rows[0], trial=10, evidence_id="other"))
+    queued = []
+    study = SimpleNamespace(
+        enqueue_trial=lambda p, user_attrs: queued.append(user_attrs)
+    )
+
+    def ordinary(queue, *args):
+        queue.enqueue_trial({}, user_attrs={"phase": "matched"})
+
+    def defer(history, params, attrs, interval):
+        assert history == rows[:-1]
+        return True
+
+    monkeypatch.setattr(controls, "_defer_matched", defer)
+    monkeypatch.setattr(
+        controls, "discovery", lambda *args: ({}, {"phase": "coverage"})
+    )
+    controls.schedule(
+        study,
+        None,
+        rows,
+        "a",
+        None,
+        ordinary,
+        budget=10 if startup else 5,
+        interval=4,
+        seed=1,
+        limit=0.1,
+    )
+    assert queued == ([{"phase": "coverage"}] if startup else [])
