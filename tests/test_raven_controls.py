@@ -141,3 +141,80 @@ def test_joint_allocation_slots_preserve_packed_parent(monkeypatch):
     rows.append(dict(queued[0], parameters={"allocation": queued[0]["allocation"]}))
     next(controls.allocation_probes(mod, None, rows, 0.1))
     assert calls == ["joint", "sparse"]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_adaptive_allocation_resume_and_budget(packed):
+    import json
+    from collections import Counter
+    from heretic.modifiers.raven_controls import adaptive_allocations
+
+    p = Parameters(2, 1., 2, 2, 1, 1, 1., 1., 1., 1.)
+    row = dict(trial=1, parameters=p.to_dict(), compliance_rate=.8, kl_divergence=.05)
+    if packed:
+        row["projection"] = "hybrid"
+    mod = SimpleNamespace(
+        parameters_class=Parameters, method="original", active=None,
+        window_amounts=lambda p: {1: 1., 2: 1., 3: 1.},
+        modify_model=lambda ctx, q: setattr(mod, "active", q),
+        reset_model=lambda ctx: setattr(mod, "active", None),
+    )
+    events = []
+    state = {}
+    seeds = list(range(10, 17))
+
+    def evaluate(seed, initial):
+        assert (mod.method == "hybrid") == packed
+        assert initial == (seed == seeds[0])
+        weights = json.loads(mod.active.allocation)
+        assert sum(weights.values()) == pytest.approx(3)
+        events.append((seed, mod.active.allocation))
+        return dict(compliance_rate=weights['1']/2, kl_divergence=.05)
+
+    def stop(s):
+        if len(events) == 26:
+            raise InterruptedError
+
+    def run(current, checkpoint=None):
+        return adaptive_allocations(
+            mod, None, [row], .1, seeds, evaluate, lambda m: m.active.allocation,
+            state=current, checkpoint=checkpoint,
+        )
+
+    with pytest.raises(InterruptedError):
+        run(state, stop)
+    assert not mod.active and mod.method == "original"
+    resume = json.loads(json.dumps(state))
+    selected = run(resume)
+    assert Counter(s for s, _ in events) == dict(zip(seeds, [20, 5, 5, 2, 2, 2, 2]))
+    assert len(set(events)) == 38
+    assert run(resume) == selected
+    assert len(events) == 38
+    assert len(selected) == 2 and all(len(r["draws"]) == 7 for r in selected)
+    assert run({}) == selected
+    assert not mod.active and mod.method == "original"
+    row["trial"] += 1
+    with pytest.raises(ValueError, match="different search"):
+        run(resume)
+
+
+def test_adaptive_allocation_dedup_and_kl():
+    from heretic.modifiers.raven_controls import adaptive_allocations
+    p = Parameters(2, 1., 2, 2, 1, 1, 1., 1., 1., 1.)
+    row = dict(trial=1, parameters=p.to_dict(), compliance_rate=.8, kl_divergence=.05)
+    calls = []
+    mod = SimpleNamespace(
+        parameters_class=Parameters, window_amounts=lambda p: {1: 1., 2: 1.},
+        modify_model=lambda *args: None, reset_model=lambda *args: None,
+    )
+
+    def evaluate(seed, initial):
+        calls.append(seed)
+        return dict(compliance_rate=1., kl_divergence=.1)
+
+    def run():
+        return adaptive_allocations(mod, None, [row], .1, list(range(7)), evaluate, lambda m: "same")
+
+    assert run() == [] and calls == [0]
+    row["compliance_rate"] = 1.
+    assert run() == [] and calls == [0]

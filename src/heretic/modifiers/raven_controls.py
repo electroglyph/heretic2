@@ -783,3 +783,216 @@ def allocation_probes(modifier, ctx, rows, limit):
         proposal = probe(modifier, ctx, rows, limit)
         if proposal:
             yield proposal
+
+
+def _allocation_candidates(modifier, parent, seed):
+    """Paired redistributions across coarse to fine partitions of the live window."""
+    import json
+    from dataclasses import replace
+
+    spec = parent["parameters"].copy()
+    spec.pop("recipe", None)
+    p = modifier.parameters_class.from_dict(spec)
+    layers = sorted(modifier.window_amounts(p))
+    current = json.loads(p.allocation or "{}")
+    base = [current.get(str(i), 0.0) if current else 1.0 for i in layers]
+    if len(layers) < 2 or sum(base) <= 0:
+        return
+    rng = random.Random(seed)
+    # Alternate contiguous and shuffled groups. Preserve total requested gain.
+    for step in range(40):
+        groups = min(len(layers), 2 ** (1 + step % max(1, math.ceil(math.log2(len(layers))))))
+        values = [rng.gauss(0, 1) for _ in range(groups)]
+        direction = [values[j * groups // len(layers)] for j in range(len(layers))]
+        if step % 2:
+            rng.shuffle(direction)
+        mean = sum(direction) / len(layers)
+        peak = max(abs(v - mean) for v in direction)
+        if not peak:
+            continue
+        radius = 2 ** rng.uniform(-4, -1)
+        for sign in (1, -1):
+            raw = [max(0, a + sign * radius * (v - mean) / peak)
+                   for a, v in zip(base, direction, strict=True)]
+            factor = sum(base) / sum(raw)
+            weights = {i: v * factor for i, v in zip(layers, raw, strict=True) if v}
+            yield replace(p, allocation=json.dumps(weights, sort_keys=True))
+
+
+def adaptive_allocations(
+    modifier, ctx, rows, limit, seeds, evaluate, digest, *, state=None, checkpoint=None
+):
+    """Screen 20 distinct allocations, repeat five twice and confirm two four times.
+
+    evaluate(seed, initial) returns fresh metrics, including KL on the first pass.
+    The returned two candidates still need independent finalist scoring.
+    """
+    import hashlib
+    import json
+
+    if not rows or any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows):
+        return []
+    candidates = [
+        r for r in rows if r["compliance_rate"] > 0
+        and not r["parameters"].get("companion")
+        and r["parameters"].get("recipe", "base") == "base"
+        and r["parameters"]["left"] + r["parameters"]["right"] > 0
+    ]
+    if not candidates:
+        return []
+    if len(set(seeds)) != 7 or len(seeds) != 7:
+        raise ValueError("Allocation search requires seven distinct seeds")
+    parent = min(candidates, key=lambda r: (
+        r["kl_divergence"] >= limit, -r["compliance_rate"], r["kl_divergence"], r["trial"]
+    ))
+    state = {} if state is None else state
+    signature = hashlib.sha256(json.dumps(
+        [parent["trial"], parent["parameters"], parent.get("projection"), list(seeds), limit],
+        sort_keys=True
+    ).encode()).hexdigest()
+    if state.setdefault("signature", signature) != signature:
+        raise ValueError("Allocation checkpoint belongs to a different search")
+    records = state.setdefault("records", {})
+    seen = {r.get("weights_sha256") for r in rows}
+    seen.add(hashlib.sha256().hexdigest())
+    original = getattr(modifier, "method", None)
+    offset = max(r["trial"] for r in rows)
+    packed = "projection" in parent
+
+    def observe(p, index, passes):
+        key = str(index)
+        record = records.get(key)
+        if record is not None and record["parameters"] != p.to_dict():
+            raise ValueError("Changed allocation proposal on resume")
+        if record and len(record["draws"]) >= passes:
+            return record
+        try:
+            modifier.modify_model(ctx, p)
+            sha = digest(modifier)
+            if record is None:
+                if sha in seen:
+                    return
+                record = dict(trial=offset + index, parameters=p.to_dict(), weights_sha256=sha,
+                              parent_trial=parent["trial"], phase="allocation", draws=[])
+                if packed:
+                    record["projection"] = parent["projection"]
+            elif sha != record["weights_sha256"]:
+                raise RuntimeError("Allocation replay changed weights")
+            while len(record["draws"]) < passes:
+                i = len(record["draws"])
+                result = evaluate(seeds[i], i == 0)
+                rate = result["compliance_rate"]
+                if not 0 <= rate <= 1:
+                    raise ValueError("Invalid allocation compliance")
+                if not i:
+                    if not math.isfinite(result["kl_divergence"]):
+                        raise ValueError("Invalid allocation KL")
+                    record["screen"] = result
+                    records[key] = record
+                record["draws"].append(dict(seed=seeds[i], rate=rate,
+                                            hits=result.get("hit_indices")))
+                if checkpoint:
+                    checkpoint(state)
+            return record
+        finally:
+            modifier.reset_model(ctx)
+
+    def rank(r, passes):
+        return (-sum(d["rate"] for d in r["draws"][:passes]), r["screen"]["kl_divergence"], r["trial"])
+
+    try:
+        if packed:
+            modifier.method = parent["projection"]
+        pool = []
+        screened = 0
+        for index, p in enumerate(_allocation_candidates(modifier, parent, seeds[0]), 1):
+            r = observe(p, index, 1)
+            if r is None:
+                continue
+            seen.add(r["weights_sha256"])
+            if r["screen"]["kl_divergence"] < limit:
+                pool.append(r)
+            screened += 1
+            if screened >= 20:
+                break
+        previous = 1
+        for keep, passes in ((5, 3), (2, 7)):
+            pool = sorted(pool, key=lambda r: rank(r, previous))[:keep]
+            for r in pool:
+                p = modifier.parameters_class.from_dict(r["parameters"])
+                observe(p, r["trial"] - offset, passes)
+            previous = passes
+        return [
+            dict(r["screen"], **r, allocation_rate=-rank(r, 7)[0] / 7)
+            for r in sorted(pool, key=lambda r: rank(r, 7))
+        ]
+    finally:
+        if packed:
+            modifier.method = original
+
+
+def allocation_finalists(ctx, modifier, compliance, kl, archive, history, root, *,
+                         seeds, limit, score, divergence, digest, scale_ridges=None):
+    """Add generation-guided challengers without displacing regular finalists."""
+    import gzip
+    import json
+
+    prefix = root + "/allocations/"
+    paths = [k for k in archive.index if k.startswith(prefix)]
+    state = {}
+    if paths:
+        state = json.loads(gzip.decompress(archive.path(max(paths)).read_bytes()))
+
+    def count():
+        return sum(len(r["draws"]) for r in state.get("records", {}).values())
+
+    saved = count()
+
+    def checkpoint(current, final=False):
+        nonlocal saved
+        n = count()
+        if n > saved and (final or n - saved >= 10):
+            archive.stage(f"{prefix}{n:04d}.json.gz", current)
+            if not final:
+                archive.flush()
+            saved = n
+
+    def evaluate(seed, initial):
+        metrics, _ = score(ctx, compliance, seed)
+        metrics["response_lengths"] = [len(text) for text in metrics.pop("responses")]
+        if initial:
+            args = () if scale_ridges is None else (min(modifier.amounts, default=0),)
+            metrics["kl_divergence"] = divergence(ctx, kl, metrics, *args)
+            metrics.update(
+                requested_amounts=modifier.requested_amounts.copy(),
+                amounts=modifier.amounts.copy(),
+                ara_metrics=modifier.ara_metrics(),
+                fitted_relative_norm={
+                    i: a * modifier.factors[i][1] for i, a in modifier.amounts.items()
+                },
+                clipped_writers=[
+                    i for i, a in modifier.amounts.items()
+                    if a < modifier.requested_amounts[i] * (1 - 1e-6)
+                ],
+            )
+            if scale_ridges is not None:
+                metrics.update(
+                    scale_ridge=scale_ridges.get(modifier.method),
+                    projection_stats=modifier.metrics.copy(),
+                    packed_near_cap=[
+                        i for i, stat in modifier.metrics.items()
+                        if stat["relative_norm"] >= 0.975 * stat["packed_norm_cap"]
+                    ],
+                )
+        return metrics
+
+    results = adaptive_allocations(
+        modifier, ctx, history, limit, seeds, evaluate, digest,
+        state=state, checkpoint=checkpoint,
+    )
+    checkpoint(state, final=True)
+    for result in results:
+        params = modifier.parameters_class.from_dict(result["parameters"])
+        result["ara_ranking"] = params.ranking or modifier.settings.ara_ranking
+        result["protected_writers"] = modifier.protected_writers(params)
+    return results
