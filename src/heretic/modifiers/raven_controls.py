@@ -200,6 +200,8 @@ def complementary(rows, limit):
     seen = set()
     candidates = {}
     for r in rows:
+        if r["parameters"].get("allocation"):
+            continue
         if r["parameters"].get("companion"):
             ids = r.get("pair_trials", ())
             if len(ids) == 2 and all(i in by_trial for i in ids):
@@ -302,7 +304,12 @@ def schedule(
 ):
     """Keep paired trials out of single-window optimizer histories."""
     same = [r for r in rows if r["evidence_id"] == evidence_id]
-    singles = [r for r in same if not r["parameters"].get("companion")]
+    singles = [
+        r
+        for r in same
+        if not r["parameters"].get("companion")
+        and not r["parameters"].get("allocation")
+    ]
     n = len(same)
 
     def explore():
@@ -328,6 +335,8 @@ def schedule(
             method = values.pop("projection")
             if "companion" in user_attrs:
                 values["companion"] = user_attrs["companion"]
+            if "allocation" in user_attrs:
+                values["allocation"] = user_attrs["allocation"]
             p = modifier.parameters_class.from_dict(values)
             proposal = modifier._unique_probe(
                 ctx, same, [(user_attrs["phase"], None, p)], projection=method
@@ -340,6 +349,10 @@ def schedule(
             )
         study.enqueue_trial(params, user_attrs=user_attrs)
 
+    if n and n % (4 * interval) == interval + 2:
+        plan = sensitivity_probe(modifier, ctx, same, limit)
+        if plan:
+            return submit(*plan)
     if projections and 0 < n < budget and n % (4 * interval) in (1, 3 * interval + 1):
         from .raven_packed import projection_control
 
@@ -388,3 +401,184 @@ def offline_group_pair(rows, book, seeds, groups, limit):
             dict(row, parameters=params, hits_by_prompt=list(counts.values()))
         )
     return offline_pair(observed, limit)
+
+
+def sparse_weights(costs, norms, cap, *, maximum=None):
+    """Concentrate relative movement on writers with low KL per squared unit.
+
+    The effective number of inverse-cost weights sets the support. Keep
+    ties together. Redistribute overflow without crossing the writer cap.
+    """
+    if (
+        not math.isfinite(cap)
+        or cap <= 0
+        or set(costs) != set(norms)
+        or any(
+            not math.isfinite(x) or x < 0 for x in (*costs.values(), *norms.values())
+        )
+    ):
+        raise ValueError("Invalid writer sensitivity")
+    active = [i for i in norms if norms[i] > 0]
+    if len(active) < 2:
+        return {}
+    price = {i: costs[i] / norms[i] ** 2 for i in active}
+    if max(price.values()) == min(price.values()):
+        return {}
+    floor = max(price.values()) * 1e-6
+    weights = {i: 1 / max(price[i], floor) for i in active}
+    count = max(
+        1, int(sum(weights.values()) ** 2 / sum(w * w for w in weights.values()))
+    )
+    if maximum is not None:
+        count = min(count, max(1, maximum))
+    threshold = sorted(weights.values(), reverse=True)[count - 1]
+    remaining = {i: norms[i] for i in active if weights[i] >= threshold}
+    if len(remaining) == len(active):
+        return {}
+    budget = min(sum(norms.values()), cap * len(remaining))
+    result = {}
+    while remaining:
+        scale = budget / sum(remaining.values())
+        capped = [i for i, n in remaining.items() if n * scale >= cap]
+        if not capped:
+            result.update(dict.fromkeys(remaining, scale))
+            break
+        for i in capped:
+            result[i] = cap / remaining.pop(i)
+            budget -= cap
+    return result
+
+
+def sensitivity_probe(modifier, ctx, rows, limit):
+    """Fit on disjoint preservation rows. Store the allocation for exact replay."""
+    import hashlib
+    import json
+    from dataclasses import replace
+
+    import torch
+
+    cfg = modifier.settings
+    if not getattr(cfg, "preservation_prompts", None) or ctx is None:
+        return
+    if any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows):
+        return
+    tried = {r.get("parent_trial") for r in rows if r["parameters"].get("allocation")}
+    candidates = [
+        r
+        for r in rows
+        if r["trial"] not in tried
+        and r["compliance_rate"] > 0
+        and not r["parameters"].get("companion")
+        and r["parameters"].get("recipe", "base") == "base"
+        and r["parameters"]["left"] + r["parameters"]["right"] > 0
+        and (
+            not r["parameters"].get("allocation")
+            or (
+                r["kl_divergence"] >= limit
+                and r.get("sensitivity", {}).get("stage") == "sparse"
+            )
+        )
+    ]
+    if not candidates:
+        return
+    parent = max(candidates, key=lambda r: (r["compliance_rate"], -r["kl_divergence"]))
+    params = parent["parameters"].copy()
+    params.pop("recipe", None)
+    p = modifier.parameters_class.from_dict(params)
+    attrs = {"phase": "sensitivity", "parent_trial": parent["trial"]}
+    if "projection" in parent:
+        params["projection"] = parent["projection"]
+    if p.allocation:
+        # Reuse the original isolated costs. A close miss keeps the support
+        # and backs off gently. Larger misses can test a smaller writer set.
+        previous = json.loads(p.allocation)
+        ratio = limit / parent["kl_divergence"]
+        maximum = max(1, round(len(previous) * ratio))
+        evidence = parent["sensitivity"]
+        allocation = {}
+        if maximum < len(previous):
+            norms = {int(i): v for i, v in evidence["norms"].items()}
+            costs = {
+                int(i): max(0.0, sum(v) / len(v))
+                for i, v in evidence["kl_by_layer"].items()
+            }
+            allocation = sparse_weights(
+                costs, norms, cfg.max_relative_norm * p.boost, maximum=maximum
+            )
+        if allocation and len(allocation) < len(previous):
+            attrs["sensitivity"] = evidence
+        else:
+            scale = math.sqrt(ratio)
+            allocation = {i: a * scale for i, a in previous.items()}
+            attrs["sensitivity"] = {"stage": "backoff", "scale": scale}
+            if cfg.ara and cfg.explore_preservation and p.preservation == "native":
+                params["preservation"] = "adaptive"
+    else:
+        ids = modifier.prompt_hashes[2]
+        cached = getattr(modifier, "_sensitivity_baseline", None)
+        packed = "projection" in parent
+        model = ctx.get_model()
+
+        def logits(prompts, first):
+            if packed:
+                return model.get_logits_batched(prompts, first)
+            if hasattr(model, "get_logits_batched") or not hasattr(model, "logits"):
+                return ctx.get_logits(prompts)
+            size = model.settings.batch_size
+            return torch.cat(
+                [
+                    model.logits(prompts[i : i + size])
+                    for i in range(0, len(prompts), size)
+                ]
+            )
+
+        if cached is None or cached[0] != ids:
+            lookup = {
+                hashlib.sha256(
+                    json.dumps([r.system, r.user], ensure_ascii=False).encode()
+                ).hexdigest(): r
+                for r in ctx.load_prompts(cfg.preservation_prompts)
+            }
+            prompts = [lookup[h] for h in ids]
+            modifier.reset_model(ctx)
+            with torch.no_grad():
+                stock = (
+                    logits(prompts, max(modifier.modules))
+                    .detach()
+                    .float()
+                    .cpu()
+                    .log_softmax(-1)
+                )
+            modifier._sensitivity_baseline = list(ids), stock, prompts
+        _, stock, prompts = modifier._sensitivity_baseline
+        costs, norms, per_row = {}, {}, {}
+        original = getattr(modifier, "method", None)
+        try:
+            if packed:
+                modifier.method = parent["projection"]
+            for i in modifier.window_amounts(p):
+                single = replace(p, allocation=json.dumps({i: 1.0}))
+                modifier.modify_model(ctx, single)
+                if i not in modifier.amounts:
+                    continue
+                norms[i] = modifier.amounts[i] * modifier.factors[i][1]
+                with torch.no_grad():
+                    lp = logits(prompts, i).detach().float().cpu().log_softmax(-1)
+                    values = (stock.exp() * (stock - lp)).sum(-1)
+                per_row[i] = values.tolist()
+                costs[i] = max(sum(per_row[i]) / len(per_row[i]), 0.0)
+        finally:
+            modifier.reset_model(ctx)
+            if packed:
+                modifier.method = original
+        allocation = sparse_weights(costs, norms, cfg.max_relative_norm * p.boost)
+        if not allocation:
+            return
+        attrs["sensitivity"] = {
+            "stage": "sparse",
+            "norms": norms,
+            "kl_by_layer": per_row,
+        }
+    attrs["allocation"] = json.dumps(allocation, sort_keys=True)
+    params.pop("allocation", None)
+    return params, attrs

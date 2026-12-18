@@ -2473,3 +2473,137 @@ def test_complementary_disjoint_exact_replay_and_reset(model_type):
         mod.modify_model(ctx,replace(pair,center=max(mod.modules)))
     assert not mod.snapshots
     assert complementary(rows+[dict(rows[0],trial=3,parameters=pair.to_dict(),pair_trials=[1,2])],.1) is None
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+def test_sensitivity_isolation_keeps_joint_fit_and_resets(model_type):
+    import json
+    from dataclasses import replace
+
+    ctx = model_type()
+    mod = window_search()
+    mod.init(ctx)
+    base = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    p = replace(
+        base, center=min(mod.modules), left=0, right=max(mod.modules) - min(mod.modules)
+    )
+    mod.modify_model(ctx, p)
+    expected = {i: mod.modules[i].weight.detach().clone() for i in mod.amounts}
+    mod.reset_model(ctx)
+    assert len(expected) >= 2
+    for i, weight in expected.items():
+        single = replace(p, allocation=json.dumps({i: 1.0}))
+        mod.modify_model(ctx, mod.parameters_class.from_dict(single.to_dict()))
+        assert set(mod.amounts) == {i}
+        assert torch.equal(mod.modules[i].weight, weight)
+        mod.reset_model(ctx)
+    with pytest.raises(ValueError, match="allocation"):
+        mod.modify_model(ctx, replace(p, allocation='{"999": 1}'))
+    assert not mod.snapshots
+
+
+def test_sensitivity_disjoint_calibration_and_recovery():
+    import hashlib
+    import json
+    from dataclasses import replace
+    from heretic.modifiers.raven_controls import sensitivity_probe, sparse_weights
+
+    ctx = Hybrid()
+    mod = window_search()
+    mod.init(ctx)
+    cfg = mod.settings
+    cfg.preservation_prompts = cfg.good_prompts.model_copy(update={"dataset": "extra"})
+    panel = ctx.load_prompts(cfg.preservation_prompts)[2:]
+    mod.prompt_hashes.append(
+        [
+            hashlib.sha256(json.dumps([p.system, p.user]).encode()).hexdigest()
+            for p in panel
+        ]
+    )
+    p = replace(
+        mod.parameters_class.from_dict(mod.nominees[0]["parameters"]),
+        center=min(mod.modules),
+        left=0,
+        right=max(mod.modules) - min(mod.modules),
+    )
+    parent = dict(
+        trial=1, parameters=p.to_dict(), compliance_rate=0.75, kl_divergence=0.2
+    )
+    calls = []
+
+    def logits(prompts):
+        assert prompts == panel
+        calls.append(len(mod.snapshots))
+        if mod.snapshots:
+            assert len(mod.amounts) == 1
+            i = next(iter(mod.amounts))
+            shift = 0.0 if i == min(mod.modules) else 1.0
+        else:
+            shift = 0.0
+        return torch.tensor([[shift, 0.0]] * len(prompts))
+
+    ctx.get_logits = logits
+    spec, attrs = sensitivity_probe(mod, ctx, [parent], 0.1)
+    assert calls[0] == 0 and len(calls) == len(mod.modules) + 1
+    assert not mod.snapshots
+    assert json.loads(attrs["allocation"]).keys() == {str(min(mod.modules))}
+    child = dict(
+        trial=2,
+        parameters=dict(spec, allocation=attrs["allocation"]),
+        parent_trial=1,
+        compliance_rate=0.75,
+        kl_divergence=0.4,
+        sensitivity=attrs["sensitivity"],
+    )
+    _, follow = sensitivity_probe(mod, ctx, [parent, child], 0.1)
+    assert follow["sensitivity"]["scale"] == 0.5
+    assert (
+        sensitivity_probe(mod, ctx, [parent, dict(child, kl_divergence=0.09)], 0.1)
+        is None
+    )
+    ctx.get_logits = lambda _: (_ for _ in ()).throw(RuntimeError("failed logits"))
+    with pytest.raises(RuntimeError, match="failed logits"):
+        sensitivity_probe(mod, ctx, [parent], 0.1)
+    assert not mod.snapshots
+    assert sparse_weights({0: 1.0, 1: 1.0}, {0: 0.1, 1: 0.1}, 0.4) == {}
+    assert sparse_weights({0: 0.0, 1: 1.0}, {0: 0.3, 1: 0.2}, 0.4) == {0: 0.4 / 0.3}
+
+
+def test_sensitive_window_narrows_from_checkpoint_without_new_forwards():
+    import json
+    from heretic.modifiers.raven_controls import sensitivity_probe
+    from heretic.modifiers.raven_search import Parameters
+
+    mod = window_search()
+    mod.settings.preservation_prompts = mod.settings.good_prompts
+    p = Parameters(
+        3,
+        0.05,
+        1,
+        1,
+        1,
+        2,
+        0.5,
+        1.0,
+        1.0,
+        1.0,
+        allocation=json.dumps({0: 1.0, 1: 1.0, 2: 1.0}),
+    )
+    row = dict(
+        trial=2,
+        parent_trial=1,
+        parameters=p.to_dict(),
+        projection="hybrid",
+        kl_divergence=0.3,
+        compliance_rate=0.8,
+        sensitivity=dict(
+            stage="sparse",
+            norms=dict.fromkeys(range(4), 0.01),
+            kl_by_layer={i: [cost] for i, cost in enumerate([0.02, 0.01, 0.03, 0.04])},
+        ),
+    )
+    params, attrs = sensitivity_probe(mod, object(), json.loads(json.dumps([row])), 0.1)
+    assert attrs["parent_trial"] == 2
+    assert json.loads(attrs["allocation"]) == {"1": 4.0}
+    assert params["projection"] == "hybrid"
+    assert "allocation" not in params

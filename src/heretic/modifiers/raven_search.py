@@ -234,11 +234,14 @@ class Parameters:
     ranking: str = ""
     boost: float = 1.0
     companion: str = ""
+    allocation: str = ""
 
     def to_dict(self):
         data = asdict(self)
         if not self.companion:
             data.pop("companion")
+        if not self.allocation:
+            data.pop("allocation")
         return data
 
     def split_windows(self):
@@ -368,6 +371,7 @@ class RavenSearch(Raven):
             raise ValueError("Raven guard requires window screening")
         n = cfg.probe_per_group
         groups, probes, seen = [], [], set()
+        self._sensitivity_baseline = None
         self.prompt_hashes = []
         self.probe_rows = []
         rng = Random(0)
@@ -1647,12 +1651,28 @@ class RavenSearch(Raven):
                         "phase": attrs["adaptive_phase"],
                         "parent_trial": attrs.get("parent_trial"),
                         "adaptive_digest": attrs["adaptive_digest"],
+                        "sensitivity": attrs.get("sensitivity", {}),
                         "parameters": attrs["parameters"],
                         "compliance_rate": scores[compliance],
                         "kl_divergence": scores[kl],
                     }
                 )
-            if len(rows) % 4 == 3:
+            count = len(rows)
+            if count % 16 == 6 and self.settings.explore_preservation:
+                from .raven_controls import sensitivity_probe
+
+                plan = sensitivity_probe(self, ctx, rows, saved["max_kld"])
+                if plan:
+                    spec, attrs = plan
+                    p = Parameters.from_dict(dict(spec, allocation=attrs["allocation"]))
+                    proposal = self._unique_probe(
+                        ctx, rows, [("sensitivity", attrs["parent_trial"], p)]
+                    )
+                    if proposal:
+                        active.enqueue_trial(spec, user_attrs={**attrs, **proposal[1]})
+                        return
+            rows = [r for r in rows if not r["parameters"].get("allocation")]
+            if count % 4 == 3:
                 from .raven_controls import discovery
 
                 params, _ = discovery(
@@ -1752,6 +1772,7 @@ class RavenSearch(Raven):
             and "boost" in getattr(trial, "_fixed_params", {})
             else 1.0,
             getattr(trial, "user_attrs", {}).get("companion", ""),
+            getattr(trial, "user_attrs", {}).get("allocation", ""),
         )
 
     def window_amounts(self, p):
@@ -1784,6 +1805,7 @@ class RavenSearch(Raven):
         self.reset_model(ctx)
         self.factors.clear()
         self.amounts = {}
+        self.requested_amounts = {}
         self.edits = {}
         if not parameters.companion:
             return self._write_window(ctx, parameters)
@@ -1827,9 +1849,24 @@ class RavenSearch(Raven):
             raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
+            # Fit the original full window even for isolated measurements.
+            # Changing the stream inverse would also change every retained writer.
             joint = self._stream_coefficients(amounts, p) if self.stream_fit else None
+            allocation = None
+            if p.allocation:
+                allocation = {
+                    int(i): float(v) for i, v in json.loads(p.allocation).items()
+                }
+                if (
+                    not allocation
+                    or not allocation.keys() <= amounts.keys()
+                    or any(not math.isfinite(v) or v <= 0 for v in allocation.values())
+                ):
+                    raise ValueError("Invalid Raven writer allocation")
             protected = set(self.protected_writers(p)) if p.ara != "raven" else set()
             for i, amount in amounts.items():
+                if allocation is not None and i not in allocation:
+                    continue
                 coeff = joint[i] if joint else self.coefficients_for(p, i)
                 coeff[1:] *= p.secondary
                 self.basis = shared
@@ -1886,6 +1923,9 @@ class RavenSearch(Raven):
                         amount *= (
                             target / ratio
                         ) ** p.profile_mix * p.boost**p.profile_mix
+                    if allocation is not None:
+                        amount = min(amount, self.edit_cap / ratio) * allocation[i]
+                    self.requested_amounts[i] = amount
                     self.amounts[i] = min(amount, self.edit_cap / ratio)
                     slots = [
                         i if w.kind == "attention" else i + self.ara.offset
@@ -2559,8 +2599,18 @@ class RavenSearch(Raven):
                         break
 
             if explore_compliance:
-                from .raven_controls import offline_pair
+                from .raven_controls import offline_pair, sensitivity_probe
 
+                plan = sensitivity_probe(self, ctx, rows, max_kld)
+                if plan:
+                    spec, attrs = plan
+                    yield (
+                        "sensitivity",
+                        attrs["parent_trial"],
+                        Parameters.from_dict(
+                            dict(spec, allocation=attrs["allocation"])
+                        ),
+                    )
                 pair = offline_pair(rows, max_kld)
                 if pair:
                     yield "complementary", None, Parameters.from_dict(pair)
@@ -2585,7 +2635,7 @@ class RavenSearch(Raven):
                         phase=phase,
                         parent_trial=parent,
                         parameters=p.to_dict(),
-                        requested=self.window_amounts(p),
+                        requested=self.requested_amounts.copy(),
                         applied=self.amounts.copy(),
                         ara_metrics=self.ara_metrics(),
                         ara_ranking=p.ranking or self.settings.ara_ranking,
