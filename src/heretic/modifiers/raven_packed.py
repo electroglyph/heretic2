@@ -65,7 +65,7 @@ def projection_control(rows, ridges, limit):
         if len(chosen) == 1:
             observed.update(chosen)
     # Compare distinct mechanisms before repeating a ridge family.
-    controls = (*selectors(ridges)[1:], "stochastic", "hybrid", "response_hybrid", *ridges)
+    controls = (*selectors(ridges)[1:], "hybrid", "response_hybrid", "stochastic", *ridges)
     for method in controls:
         if method not in methods(ridges):
             continue

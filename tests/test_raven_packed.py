@@ -90,7 +90,7 @@ def test_silent_controls_prefer_transfer_and_respect_kl():
     rows = [row(1, 0.001, 0.03), row(2, 0.05, 0.92), row(3, 0.2, 1)]
     parent, _ = paired_arm(rows, 0.1)
     assert parent["trial"] == 2
-    for name in ("stochastic", "hybrid", *RIDGES):
+    for name in ("hybrid", "stochastic", *RIDGES):
         params, attrs = projection_control(rows, RIDGES, 0.1)
         assert params.pop("projection") == name
         assert attrs["parent_trial"] == 2 and params == parent["parameters"]
@@ -313,7 +313,7 @@ def test_response_hybrid_scheduled_after_ordinary_hybrid():
     rows = [
         dict(trial=i, parameters={"source": 1}, projection=method,
              compliance_rate=.5, kl_divergence=.05)
-        for i, method in enumerate(("probe_fit", "probe_reconstruct", "stochastic", "hybrid"))
+        for i, method in enumerate(("probe_fit", "probe_reconstruct", "hybrid"))
     ]
     params, attrs = projection_control(rows, ridges, .1)
     assert params == dict(source=1, projection="response_hybrid")

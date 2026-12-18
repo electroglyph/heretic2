@@ -217,6 +217,11 @@ def suggest(settings, trial):
     ), trial.suggest_categorical("ranking", ("", *RANKINGS[1:]))
 
 
+# Keep the categorical domain stable for replay. Compare row restoration
+# against native writes before trying more restrictive projections.
+_COMPARISON_ORDER = ("native", "row", *(m for m in OPTIONS if m not in ("native", "row")))
+
+
 def comparisons(rows, limit):
     """Rotate through matched controls using only the current study's measurements."""
     seen = set()
@@ -244,7 +249,7 @@ def comparisons(rows, limit):
         for r in rows
     )
     tasks = []
-    for mode in OPTIONS:
+    for mode in _COMPARISON_ORDER:
         for (arm, method), r in leaders.items():
             p = dict(r["parameters"], preservation=mode)
             if key(p, method) not in seen:
@@ -270,11 +275,11 @@ def comparisons(rows, limit):
 
 def offline_options(paired):
     """One-factor controls on the activation nominees of this calibration."""
-    for name, p in paired.items():
-        if p["input_fit"]:
-            continue
-        for mode in OPTIONS[1:]:
+    base = [(name, p) for name, p in paired.items() if not p["input_fit"]]
+    for mode in _COMPARISON_ORDER[1:]:
+        for name, p in base:
             yield f"{name}-{mode}", dict(p, preservation=mode)
+    for name, p in base:
         if p["ara"] != "raven":
             for rank in RANKINGS[1:]:
                 yield f"{name}-{rank}", dict(p, ranking=rank)

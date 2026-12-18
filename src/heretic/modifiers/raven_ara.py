@@ -949,7 +949,13 @@ def independent_search(modifier, rows, limit, budget):
             )
             for r in shared
         )
-        for arm in sorted(counts, key=counts.get):
+        # Preserve standalone budgets. Within a round, use only that
+        # writer's own measured frontier, with shared controls last on ties.
+        def priority(arm):
+            own = histories.get(arm, ())
+            return counts[arm], arm is None, min(map(order, own), default=())
+
+        for arm in sorted(counts, key=priority):
             if arm is not None:
                 # A transfer can coincide with a later standalone proposal.
                 # Reuse it only when that trajectory asks for the exact edit.
@@ -984,7 +990,7 @@ def independent_search(modifier, rows, limit, budget):
                 leaders.setdefault(row["parameters"].get("ara", "raven"), row)
             for row in leaders.values():
                 p = modifier.parameters_class.from_dict(row["parameters"])
-                for other in ARMS:
+                for other in dict.fromkeys((*leaders, *ARMS)):
                     if other != p.ara:
                         yield "ara_transfer", row["trial"], replace(p, ara=other)
 

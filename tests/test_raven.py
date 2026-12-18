@@ -2797,3 +2797,35 @@ def test_joint_reference_correction_balances_target_drift_and_benign_energy():
         rows = torch.tensor([[2., sign], [0., 0.]])
         _, gain = calibrated_correction(coeff, corrected, rows, 1)
         assert gain == expected
+
+
+def test_ara_budget_ties_follow_eligible_standalone_leader():
+    from heretic.modifiers.raven_ara import ARMS, independent_search
+
+    mod = window_search()
+    mod.init(Hybrid())
+    mod.settings.ara = True
+    phase, _, p = next(mod._writer_candidates([], 0.1, 8))
+    rows = [
+        dict(trial=i, phase=phase, parameters=dict(p.to_dict(), ara=arm),
+             compliance_rate=i / len(ARMS), kl_divergence=0.1 if arm == ARMS[-1] else 0.04)
+        for i, arm in enumerate(ARMS, 1)
+    ]
+    rows.append(dict(rows[0], trial=len(rows) + 1, phase="ara_transfer",
+                     compliance_rate=1.0, parameters=dict(rows[0]["parameters"], strength=0.2)))
+    assert next(independent_search(mod, rows, 0.1, 40))[2].ara == ARMS[-2]
+
+
+def test_preservation_order_covers_writers_before_more_modes():
+    from heretic.modifiers.raven_options import comparisons, offline_options
+
+    paired = {
+        arm: dict(ara=arm, input_fit=0, preservation="native", ranking="")
+        for arm in ("attention", "combined")
+    }
+    rows = [
+        dict(parameters=p, compliance_rate=rate, kl_divergence=0.05)
+        for p, rate in zip(paired.values(), (0.5, 0.8), strict=True)
+    ]
+    assert next(comparisons(rows, 0.1))[1] == dict(paired["combined"], preservation="row")
+    assert [name for name, _ in offline_options(paired)][:2] == ["attention-row", "combined-row"]
