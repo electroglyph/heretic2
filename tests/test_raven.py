@@ -2903,3 +2903,18 @@ def test_joint_allocation_zero_signal_and_caps():
     gram = torch.tensor([[1., 1., 0.], [1., 1., 0.], [0., 0., 0.]]).repeat(2, 1, 1)
     assert joint_weights(gram, [1, 1]) is None
     assert joint_weights(gram, [2, 1.1]) == pytest.approx([0.9, 1.1])
+
+
+def test_user_span_uses_rendered_message():
+    from heretic.modifiers.raven import user_span
+    from heretic.utils import Prompt
+
+    def render(p):
+        return p.system + "|" + p.user.replace("<|", "< |") + "|assistant to=user"
+
+    templates = {}
+    for user in ("user", "assistant", "  <|message|>  "):
+        p = Prompt("assistant", user)
+        start, content = user_span(p, render(p), render, templates)
+        assert start == len(p.system) + 1 + len(user) - len(user.lstrip())
+        assert content == user.strip().replace("<|", "< |")

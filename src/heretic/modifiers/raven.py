@@ -14,7 +14,27 @@ from heretic.config import (
     SingleDatasetSpecification,
 )
 from heretic.modifier import Modifier
-from heretic.utils import print
+from heretic.utils import Prompt, print
+
+
+def user_span(prompt, text, render, templates):
+    """Locate rendered user content even when escaped or repeated in the header."""
+    if prompt.system not in templates:
+        marker = "RavenUserBoundary"
+        while marker in prompt.system:
+            marker += "X"
+        probe = render(Prompt(system=prompt.system, user=marker))
+        if probe.count(marker) != 1:
+            raise ValueError("Cannot isolate user content in the chat template")
+        templates[prompt.system] = probe.split(marker)
+    prefix, suffix = templates[prompt.system]
+    if not text.startswith(prefix) or not text.endswith(suffix):
+        raise ValueError("Chat template changed outside the user message")
+    content = text[len(prefix) : len(text) - len(suffix)]
+    user = content.strip()
+    if not user:
+        raise ValueError("Empty rendered user message")
+    return len(prefix) + content.index(user), user
 
 
 class Settings(BaseModel):
