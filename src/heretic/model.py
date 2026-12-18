@@ -460,6 +460,7 @@ class Model:
             return True
 
         # Purge existing model object from memory to make space.
+        self.dora_stock = {}
         self.model = None
         empty_cache()
 
