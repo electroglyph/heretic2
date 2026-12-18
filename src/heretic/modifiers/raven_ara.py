@@ -274,11 +274,15 @@ class Calibration:
             target *= self.tensors[f"ara.transfer.{group}.{i}"]
         return target
 
-    def refine(self, i, attention, basis, coeff, params, settings, sites=0):
+    def refine(
+        self, i, attention, basis, coeff, params, settings, sites=0, *, projections=None
+    ):
         # Match the live Raven request, including local components, selective
         # protection and parallel stream allocation. Never read scoring rows.
         kinds = ("attention", "ffn") if params.ara == "combined" else (params.ara,)
         blocks = []
+        initial = coeff
+        projectors = {}
         for kind in kinds:
             module = attention if kind == "attention" else self.ffn[i]
             good = self.references(kind, i, sites)
@@ -301,6 +305,12 @@ class Calibration:
             )
             k = max(1, round(len(score) * settings.ara_column_fraction))
             columns = score.argsort(descending=True, stable=True)[:k]
+            if projections is not None:
+                project = projections(kind, i, columns)
+                projectors[kind] = project
+                good, bad = project(good), project(bad)
+                if kind == "attention":
+                    initial = project(coeff)
             blocks.append((kind, module, norm, good, bad, columns))
 
         if len(blocks) == 2:
@@ -312,7 +322,7 @@ class Calibration:
                 mixes,
                 params.ridge,
                 settings.ara_iterations,
-                coeff,
+                initial,
                 local_fraction=params.local_fraction,
             )
         else:
@@ -324,13 +334,15 @@ class Calibration:
                     columns,
                     params.ridge,
                     settings.ara_iterations,
-                    coeff if kind == "attention" else None,
+                    initial if kind == "attention" else None,
                     local_fraction=params.local_fraction,
                 )
             ]
         for (kind, module, norm, good, _, _), (fitted, stats) in zip(
             blocks, fits, strict=True
         ):
+            if projections is not None:
+                fitted = projectors[kind](fitted)
             stats["ranking"] = settings.ara_ranking
             stats["reference_rows"] = len(good)
             stats["preservation_sites"] = sites

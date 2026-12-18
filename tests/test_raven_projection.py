@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from heretic.modifiers.raven_ara import Calibration
+from heretic.modifiers.raven_projection import InputProjection, projected_fit
+
+
+def test_projection_preserves_span_and_rejects_full_rank():
+    guard = torch.tensor([[1.0, 2.0, 0.0], [2.0, 4.0, 0.0]])
+    project = InputProjection(guard)
+    assert len(project.axes) == 1
+    inputs = torch.eye(3)
+    for extra in (None, inputs[:1]):
+        y = torch.tensor([[0.0], [0.0], [1.0]])
+        w = projected_fit(project, inputs[:2], inputs[2:], y, 0.1, extra)
+        assert w[0, 2] > 0
+        torch.testing.assert_close(guard @ w.T, torch.zeros(2, 1))
+        torch.testing.assert_close(w, project(w))
+    with pytest.raises(ValueError, match="No unprotected"):
+        InputProjection(torch.eye(3))
+
+
+@pytest.mark.parametrize("kind", ["attention", "ffn", "combined"])
+def test_ara_projection_keeps_column_support(kind):
+    cal = object.__new__(Calibration)
+    module = torch.nn.Linear(6, 2, bias=False)
+    cal.ffn = {0: module}
+    cal.connections = {}
+    x = torch.eye(6)
+    cal.references = lambda *_: x
+    cal.inputs = lambda *_: x
+    cal.goal = lambda *_: torch.arange(6.0).reshape(6, 1)
+    guard = torch.ones(1, 6)
+    columns = {}
+
+    def project(k, i, c):
+        columns[k] = c
+        return InputProjection(guard, c)
+
+    p = SimpleNamespace(ara=kind, ridge=0.1, local_fraction=0.0)
+    cfg = SimpleNamespace(ara_ranking="gain", ara_column_fraction=0.5, ara_iterations=5)
+    writes = list(
+        cal.refine(
+            0,
+            module,
+            torch.eye(2)[:, :1],
+            torch.ones(1, 6),
+            p,
+            cfg,
+            projections=project,
+        )
+    )
+    assert len(writes) == (2 if kind == "combined" else 1)
+    for w in writes:
+        assert w.coeff.norm() > 0
+        assert torch.count_nonzero(w.coeff) == torch.count_nonzero(
+            w.coeff[:, columns[w.kind]]
+        )
+        torch.testing.assert_close(guard @ w.coeff.T, torch.zeros(1, 1))
