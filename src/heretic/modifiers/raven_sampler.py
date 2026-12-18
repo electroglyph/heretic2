@@ -28,3 +28,57 @@ class RavenSampler(GPSampler):
         # Heretic disables gradients for model evaluation. GP fitting needs them on CPU.
         with torch.enable_grad():
             return super().sample_relative(study, trial, search_space)
+
+
+def compliance_draw(study, rows, seed):
+    """Fit a separate, transient TPE solely to completed screen hit rates.
+
+    Replay actual draws, including conditional fields, from this study only.
+    The main GP keeps its constrained objective and its persistent journal.
+    """
+    import optuna
+
+    history = {r["trial"] - 1: r for r in rows}
+    observations = [
+        t
+        for t in study.get_trials(
+            deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)
+        )
+        if t.number in history and t.params
+    ]
+    if not observations or not any(r["compliance_rate"] for r in rows):
+        return None
+    # Learn jointly from boosted and ordinary screens. Draw boost only
+    # from gains already measured by the matched strength scheduler.
+    space = {}
+    for t in observations:
+        space.update(t.distributions)
+    space.pop("boost", None)
+    gains = sorted({t.params.get("boost", 1.0) for t in observations})
+    if gains != [1.0]:
+        space["boost"] = optuna.distributions.CategoricalDistribution(gains)
+    if not space:
+        return None
+    sampler = optuna.samplers.TPESampler(
+        seed=(seed + len(rows)) % (2**32), n_startup_trials=0, multivariate=True
+    )
+    shadow = optuna.create_study(direction="maximize", sampler=sampler)
+    seen = set()
+    for t in observations:
+        row = history[t.number]
+        # Fixed startup trials omit default preservation and ranking.
+        values = {"boost": 1.0, **row["parameters"], **t.params}
+        if not space.keys() <= values.keys():
+            continue
+        params = {k: values[k] for k in space}
+        seen.add(tuple(params.items()))
+        shadow.add_trial(
+            optuna.trial.create_trial(
+                params=params, distributions=space, value=row["compliance_rate"]
+            )
+        )
+    if not seen:
+        return None
+    proposal = shadow.ask(fixed_distributions=space).params
+    if tuple((k, proposal[k]) for k in space) not in seen:
+        return proposal

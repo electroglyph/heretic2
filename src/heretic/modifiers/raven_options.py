@@ -5,7 +5,16 @@ import torch
 
 RANKINGS = ("power", "load", "efficiency", "gain")
 RESTORE = ("row", "slice", "rank3", "rankfit")
-OPTIONS = ("native", "input", "orth", "dual", *RESTORE, "input_row", "dual_row")
+OPTIONS = (
+    "native",
+    "input",
+    "orth",
+    "dual",
+    *RESTORE,
+    "input_row",
+    "dual_row",
+    "adaptive",
+)
 
 
 def clip_residuals(groups):
@@ -42,8 +51,68 @@ def projector(calibration, kind, i, columns):
     return InputProjection(rows[:count], columns)
 
 
+def adaptive_protect(calibration, write):
+    """Find the benign input directions most affected by this particular edit.
+
+    Use calibration only. Weight the sample covariance by squared output
+    displacement, then protect its effective rank inside the active columns.
+    """
+    panel = calibration.tensors.get(f"ara.{write.kind}.preservation.{write.layer}")
+    rows = (
+        panel[:, -1]
+        if panel is not None
+        else calibration.inputs(write.kind, "good", write.layer)
+    )
+    coeff = write.coeff
+    columns = coeff.ne(0).any(0).nonzero().flatten()
+    if len(columns) < 2 or not len(rows):
+        return None
+    x = rows.to(coeff)[:, columns].float()
+    c = coeff[:, columns].float()
+    response = x @ c.T
+    energy = (
+        ((response @ (write.basis.float().T @ write.basis.float()).to(x)) * response)
+        .sum(1)
+        .clamp_min(0)
+    )
+    if not torch.isfinite(energy).all():
+        raise ValueError("Nonfinite preservation response")
+    if not energy.max():
+        return None
+    weighted = (
+        torch.nn.functional.normalize(x, dim=1)
+        * (energy / energy.max()).sqrt()[:, None]
+    )
+    # The panel is much narrower than the FFN. Work in sample space.
+    values, vectors = torch.linalg.eigh((weighted @ weighted.T).double())
+    keep = values > values[-1] * max(weighted.shape) * torch.finfo(x.dtype).eps
+    values = values[keep]
+    if not len(values):
+        return None
+    rank = min(
+        len(columns) - 1,
+        len(values),
+        max(1, round(float(values.sum().square() / values.square().sum()))),
+    )
+    axes = (vectors[:, -rank:].T @ weighted.double()) / values[-rank:].sqrt()[:, None]
+    axes = torch.linalg.qr(axes.T, mode="reduced").Q.T.float()
+    protected = c - (c @ axes.T) @ axes
+    write.coeff = coeff.clone()
+    write.coeff[:, columns] = protected.to(coeff)
+    write.diagnostics["adaptive_rank"] = rank
+    if hasattr(write.module, "matrix"):
+        # Preserve the scale of observed inputs when augmenting packed regression.
+        guard = x.new_zeros(rank, coeff.shape[1])
+        guard[:, columns] = axes * (x @ axes.T).norm(dim=0)[:, None]
+        return guard
+    return None
+
+
 def protect(calibration, p, write):
     mode = p.preservation
+    guards = adaptive_protect(calibration, write) if mode == "adaptive" else None
+    if hasattr(write.module, "matrix"):
+        write.module.adaptive_guards = guards
     if mode.startswith(("orth", "dual")):
         a = calibration.tensors[f"ara.reference.{p.source}"].to(write.basis)
         write.basis = write.basis - a.T @ (a @ write.basis)
@@ -447,3 +516,19 @@ def enqueue_strength(study, total):
         study.enqueue_trial(params, user_attrs={
             "origin": "strength_control", "parent_trial": parent["trial"]
         })
+
+
+def compliance_refinements(rows):
+    """KL-independent local comparisons for screens without an Optuna study."""
+    seen = [row["parameters"] for row in rows]
+    leaders = {}
+    for row in sorted(rows, key=lambda r: (-r["compliance_rate"], r["kl_divergence"])):
+        if row["compliance_rate"] > 0:
+            leaders.setdefault(row["parameters"].get("ara", "raven"), row)
+    for parent in leaders.values():
+        p = parent["parameters"]
+        for factor in (0.875, 1.125):
+            spec = dict(p, strength=p["strength"] * factor)
+            if 0.0625 <= spec["strength"] <= 8 and spec not in seen:
+                seen.append(spec)
+                yield parent, spec

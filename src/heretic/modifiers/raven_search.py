@@ -1816,6 +1816,8 @@ class RavenSearch(Raven):
                     if p.preservation != "native":
                         raven_options.protect(self.ara, p, write)
                     if hasattr(write.module, "matrix"):
+                        if p.preservation != "adaptive":
+                            write.module.adaptive_guards = None
                         write.module.preservation = p.preservation
                         write.module.edit_cap = self.edit_cap
                 ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
@@ -2407,6 +2409,7 @@ class RavenSearch(Raven):
         checkpoint=None,
         standalone=None,
         refinement_budget=0,
+        explore_compliance=False,
     ):
         """Run after init. evaluate(seed) scores the currently edited model.
 
@@ -2481,6 +2484,9 @@ class RavenSearch(Raven):
                     if len(rows) - start >= self.settings.preservation_budget:
                         break
                     yield "preservation", parent["trial"], Parameters.from_dict(params)
+            if explore_compliance:
+                for parent, spec in raven_options.compliance_refinements(rows):
+                    yield "compliance", parent["trial"], Parameters.from_dict(spec)
             if refinement_budget:
                 start = len(rows)
                 report["refinement_start"] = start

@@ -167,3 +167,56 @@ The report compares actual and predicted Frobenius norms per writer and across t
 Write cosines use the reported layer order. They compare changes applied to fixed inputs and exclude downstream feedback. The exact CPU eigendecompositions are intended for saved evidence outside the trial loop.
 
 For PTQ1_0, use `heretic.modifiers.ternary_geometry.packed_delta(original, edited)` on arrays shaped [row, block, byte]. Supply the continuous prediction and probes in the same rotated input coordinates as the decoded blocks. The packed files alone cannot establish preservation of a requested subspace. For partial row slices the report describes only those rows.
+
+### Raven V4 search and packed projection experiments
+
+The production notebooks pass a run seed to `raven_ara.enqueue`. With the
+default follow-up interval of four, the first compliance proposal is due
+after nine observations. A transient multivariate TPE fits the raw measured
+compliance of completed trials from the current study, including trials
+above the KL limit. It reconstructs its observations from the journal on
+resume. It skips empty, all-zero and duplicate proposals. The original
+constrained optimizer still uses its existing objective. Neither pathway
+changes finalist eligibility. Compare both on identical screening panels
+and remeasure shortlisted candidates on fresh samples. Report full screens
+above the cutoff separately from eligible finalists.
+
+The in-memory and offline searches use local strength comparisons around
+each writer family's highest-compliance observed edit. These paths have no
+Optuna journal. The MiniCPM5 overnight experiment excludes historical
+diagnostic controls from these comparisons.
+
+`adaptive` preservation estimates the benign directions most affected by
+each proposed write. It weights normalized calibration inputs by the
+magnitude of the predicted output change, estimates effective rank from
+the resulting spectrum and projects within the active columns. It uses
+the separate preservation panel when available and otherwise benign fit
+inputs. Packed regression receives additional zero-target constraints on
+these directions. This is a soft penalty after encoding. Compare native
+and protected writes at fixed projection, window and gain. Measure KL and
+coverage on disjoint examples. Never use evaluation examples to fit guards.
+
+For PTQ1_0, `bounded_scales` interpolates between the fixed-code weight
+projection and the activation ridge fit. It checks the decoded binary16
+update against both the requested Frobenius norm and the writer cap.
+`probe_reconstruct` minimizes validation output error with directional
+gain error as a tie-breaker. `probe_fit` retains gain-first selection.
+Joint writers retain the existing combined residual comparison. Compare
+the selectors on identical requests and track packed norms, response
+error and hit rate alongside KL. Lower reconstruction error alone does
+not establish better generated responses.
+
+### Follow-up experiments
+
+1. **Coordinated trit rounding.** Compare joint changes chosen by their
+   remaining activation error against stochastic rounding and hybrid
+   refitting under equal displacement budgets. Retain the method only
+   if it improves held-out reconstruction and the measured KL frontier.
+2. **Cross-layer residual compensation.** Propagate the measured error
+   from each packed layer into the next fit. Compare with independent
+   per-layer projection using the same windows, activations and prompts.
+   Check whether downstream errors shrink without increasing benign KL.
+3. **Full-compliance compression.** Once a run produces a perfect screen,
+   try writer deletion, rank reduction and gain reduction independently.
+   Retain smaller edits that preserve coverage on fresh repeats and reduce
+   KL. Keep the original result available as a control.

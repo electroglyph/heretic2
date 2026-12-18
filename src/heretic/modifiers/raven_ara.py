@@ -612,7 +612,7 @@ def paired_arm(rows, limit, attempted=()):
                 return r, arm
 
 
-def enqueue(study, modifier, rows, limit, interval, budget):
+def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=None):
     # Start after one discovery cycle. Keep projection, preservation and
     # ordinary follow-up slots available throughout the search.
     n = len(rows)
@@ -644,6 +644,66 @@ def enqueue(study, modifier, rows, limit, interval, budget):
                     "adaptive_phase": "strength_control",
                     "parent_trial": parent["trial"],
                     "changed_field": "boost",
+                },
+            )
+            return True
+    if (
+        compliance_seed is not None
+        and n >= 2 * interval
+        and offset % (2 * interval) == 1
+    ):
+        from .raven_sampler import compliance_draw
+
+        params = compliance_draw(study, rows, compliance_seed)
+        if params:
+            study.enqueue_trial(
+                params,
+                user_attrs={
+                    "phase": "compliance",
+                    "origin": "compliance_tpe",
+                    "adaptive_phase": "compliance",
+                },
+            )
+            return True
+    if (
+        getattr(modifier.settings, "explore_preservation", False)
+        and modifier.settings.ara
+        and interval < n < budget
+        and n % (2 * interval) == interval + 1
+    ):
+        # Compare an identical request with and without adaptive protection.
+        # Alternate between the constrained leader and the raw hit-rate leader.
+        candidates = sorted(
+            rows,
+            key=lambda r: (
+                (n // (2 * interval)) % 2 == 0 and r["kl_divergence"] >= limit,
+                -r["compliance_rate"],
+                r["kl_divergence"],
+                r["trial"],
+            ),
+        )
+        seen = {
+            (r.get("projection"), tuple(sorted(r["parameters"].items()))) for r in rows
+        }
+        for row in candidates:
+            if (
+                not row["compliance_rate"]
+                or row["parameters"].get("preservation") != "native"
+            ):
+                continue
+            params = dict(row["parameters"], preservation="adaptive")
+            if (row.get("projection"), tuple(sorted(params.items()))) in seen:
+                continue
+            if "projection" in row:
+                params["projection"] = row["projection"]
+            study.enqueue_trial(
+                params,
+                user_attrs={
+                    "phase": "matched",
+                    "origin": "adaptive_preservation",
+                    "adaptive_phase": "preservation_control",
+                    "parent_trial": row["trial"],
+                    "changed_field": "preservation",
                 },
             )
             return True
@@ -785,14 +845,24 @@ def independent_search(modifier, rows, limit, budget):
         histories = {arm: [] for arm in ARMS}
         shared = []
         for row in rows:
-            if row["phase"] in ("ara_control", "ara_strength", "ara_transfer", "strength_control"):
+            if row["phase"] in (
+                "ara_control",
+                "ara_strength",
+                "ara_transfer",
+                "strength_control",
+                "compliance",
+                "preservation_control",
+            ):
                 shared.append(row)
             else:
                 histories[row["parameters"].get("ara", "raven")].append(row)
         counts = {arm: len(history) for arm, history in histories.items()}
         # Boosts have their own scheduled slots. Charging them to the shared
         # arm would starve transfers when boosts run every fourth trial.
-        counts[None] = sum(r["phase"] != "strength_control" for r in shared)
+        counts[None] = sum(
+            r["phase"] not in ("strength_control", "compliance", "preservation_control")
+            for r in shared
+        )
         for arm in sorted(counts, key=counts.get):
             if arm is not None:
                 # A transfer can coincide with a later standalone proposal.

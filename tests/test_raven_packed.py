@@ -149,3 +149,84 @@ def test_joint_scale_interpolation_scores_the_encoded_bytes():
     actual = writer.probes @ (codes * updated[..., None] - base).flatten(1).T
     assert torch.equal(actual, responses["scales/shrink"])
     assert (actual - 0.01).norm() < (responses["scales"] - 0.01).norm()
+
+
+def test_bounded_fit_and_reconstruction_replay():
+    rng = torch.Generator().manual_seed(712)
+    rand = lambda *shape: torch.randn(*shape, generator=rng)
+    ridges = {**RIDGES, "bounded_scales": 0.1}
+    scales = rand(10, 6).abs().half().float()
+    codes = rand(10, 6, 128).round().clamp(-1, 1)
+    base = codes * scales[..., None]
+    writer = SimpleNamespace(
+        matrix=SimpleNamespace(rotate=lambda x: x),
+        examples=rand(8, 768),
+        probes=rand(14, 768),
+    )
+    delta = rand(*base.shape) * 0.012
+
+    def run(method, cap=0.4, target=delta):
+        return project(writer, base, scales, target, None, None, method, ridges, cap, 1)
+
+    for cap in (0.4, 0.003):
+        trits, d, _ = run("bounded_scales", cap)
+        update = trits * d.float()[..., None] - base
+        assert 0 < update.norm() <= min(delta.norm(), base.norm() * cap)
+        assert torch.equal(trits, codes)
+    assert torch.equal(run("bounded_scales", target=delta * 0)[1], scales.half())
+    trits, d, stats = run("probe_reconstruct")
+    selected = stats["selected"]
+    assert selected == min(
+        stats["candidates"], key=lambda k: stats["candidates"][k]["relative_mse"]
+    )
+    assert torch.equal(trits, run(selected)[0])
+    assert torch.equal(d, run(selected)[1])
+    assert "probe_reconstruct" in methods(ridges)
+    assert "probe_reconstruct" not in stats["candidates"]
+
+
+def test_adaptive_guards_survive_packing_regression():
+    from heretic.modifiers.raven_options import protect
+
+    writer = SimpleNamespace(
+        matrix=SimpleNamespace(rotate=lambda x: x), preservation="adaptive"
+    )
+    rows = torch.eye(128)[:3]
+    panel = rows[:, None].clone()
+    panel[0] *= 20
+    cal = SimpleNamespace(tensors={"ara.attention.preservation.1": panel})
+    coeff = torch.zeros(1, 128)
+    coeff[0, :3] = 1
+    write = SimpleNamespace(
+        layer=1,
+        kind="attention",
+        coeff=coeff,
+        basis=torch.ones(1, 1),
+        module=writer,
+        diagnostics={},
+    )
+    protect(cal, SimpleNamespace(preservation="adaptive"), write)
+    assert write.diagnostics["adaptive_rank"] == 1
+    assert write.coeff[0, 0] == 0 and torch.equal(write.coeff[:, 1:], coeff[:, 1:])
+    assert coeff[0, 0] == 1
+    writer.examples = rows[1:]
+    base = torch.ones(1, 1, 128)
+
+    def displacement():
+        codes, d, _ = project(
+            writer,
+            base,
+            torch.ones(1, 1),
+            write.coeff.view_as(base),
+            None,
+            None,
+            "scales",
+            RIDGES,
+            0.4,
+            1,
+        )
+        return (codes * d[..., None] - base).norm()
+
+    guarded = displacement()
+    writer.preservation = "native"
+    assert guarded < displacement()

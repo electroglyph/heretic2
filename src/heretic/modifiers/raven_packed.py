@@ -7,8 +7,16 @@ from statistics import median
 import torch
 
 
+def selectors(ridges):
+    return (
+        ("probe_fit", "probe_reconstruct")
+        if "bounded_scales" in ridges
+        else ("probe_fit",)
+    )
+
+
 def methods(ridges):
-    return ("probe_fit", *ridges, "stochastic", "hybrid")
+    return (*selectors(ridges), *ridges, "stochastic", "hybrid")
 
 
 def transfer_error(gains):
@@ -56,7 +64,7 @@ def projection_control(rows, ridges, limit):
         if len(chosen) == 1:
             observed.update(chosen)
     # Compare distinct mechanisms before repeating a ridge family.
-    for method in ("stochastic", "hybrid", *ridges):
+    for method in (*selectors(ridges)[1:], "stochastic", "hybrid", *ridges):
         if method not in observed:
             return dict(parent["parameters"], projection=method), {
                 "phase": "matched",
@@ -86,6 +94,36 @@ def _round(codes, scales, target, limit, seed, nearest):
     return rounded
 
 
+def bounded_fit(codes, scales, change, delta, limit):
+    """Constrain the realized update in the metric of the decoded matrix.
+
+    The orthogonal projection of delta onto fixed codes is feasible after
+    scale clamping and cap rescaling. Move from there toward the activation
+    ridge optimum up to the intersection with the requested norm ball.
+    """
+    radius = torch.minimum(limit, delta.norm())
+    mass = codes.square().sum(-1)
+    start = (codes * delta).sum(-1) / mass.clamp_min(1)
+    start = start.maximum(-scales)
+    norm = (mass * start.square()).sum().sqrt()
+    start = start * (radius / norm.clamp_min(1e-20)).clamp_max(1)
+    direction = change - start
+    a = (mass * direction.square()).sum()
+    b = (mass * start * direction).sum()
+    slack = (radius.square() - (mass * start.square()).sum()).clamp_min(0)
+    root = ((b.square() + a * slack).sqrt() - b) / a.clamp_min(1e-30)
+    step = start + direction * root.clamp(0, 1)
+    # Binary16 rounding can move even a feasible solution outside the ball.
+    # Shrink in scale space and check the actual decoded displacement.
+    for _ in range(12):
+        updated = (scales + step).clamp_min(0).half()
+        size = (mass * (updated.float() - scales).square()).sum().sqrt()
+        if size <= radius:
+            return updated
+        step = step * (radius / size).clamp_max(0.99)
+    return scales.half()
+
+
 def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
     """Regress the remaining output error after any trit changes."""
     design = torch.bmm(codes.transpose(0, 1), x.view(len(x), -1, 128).permute(1, 2, 0))
@@ -104,6 +142,8 @@ def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
         limit = torch.minimum(limit, delta.norm())
     change = torch.linalg.solve(gram, rhs).squeeze(-1)
     change = (scales + change).clamp_min(0) - scales
+    if method == "bounded_scales":
+        return bounded_fit(codes, scales, change, delta, limit)
     if method == "hybrid":
         # Triangle inequality bounds the complete write, including the trits.
         limit = (limit - offset.norm()).clamp_min(0)
@@ -136,8 +176,9 @@ def project(
     if method == "stock":
         return codes, scales.half(), {"selected": method}
     limit = cap * base.norm()
-    options = methods(ridges)[1:] if method == "probe_fit" else (method,)
-    if method == "probe_fit":
+    automatic = method in selectors(ridges)
+    options = (*ridges, "stochastic", "hybrid") if automatic else (method,)
+    if automatic:
         if writer.probes is None or not len(writer.probes):
             raise ValueError("Packed selection requires independent validation inputs")
         probe = m.rotate(writer.probes.to(base.device))
@@ -151,6 +192,13 @@ def project(
     if any(name in ridges or name == "hybrid" for name in options):
         x = m.rotate(writer.examples.to(base.device))
         desired = delta.flatten(1) @ x.T if u is None else u @ (v @ x.T)
+        guards = getattr(writer, "adaptive_guards", None)
+        if guards is not None and getattr(writer, "preservation", None) == "adaptive":
+            # Protect the same directions after packing, in rotated coordinates.
+            x = torch.cat((x, m.rotate(guards.to(x))))
+            desired = torch.cat(
+                (desired, desired.new_zeros(len(desired), len(guards))), 1
+            )
     rounded = None
     results = {}
     fractions = {}
@@ -170,7 +218,7 @@ def project(
             d = scales.half()
         else:
             raise ValueError(name)
-        if method != "probe_fit":
+        if not automatic:
             if scale_fraction != 1:
                 if name not in ridges or not 0 < scale_fraction < 1:
                     raise ValueError("Invalid packed scale interpolation")
@@ -205,7 +253,11 @@ def project(
             "gain": median(values) if values else 0.0,
             "median_gain_error": loss,
         }
-        key = loss, float(error)
+        key = (
+            (float(error), loss)
+            if method == "probe_reconstruct"
+            else (loss, float(error))
+        )
         if best is None or key < best[0]:
             best = key, name, trits, d
     _, selected, trits, d = best
