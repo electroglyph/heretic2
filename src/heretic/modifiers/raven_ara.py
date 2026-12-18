@@ -822,6 +822,12 @@ def holdout_controls(params, projection=None):
         controls[f"ara_{arm}"] = (
             candidate if projection is None else (projection, candidate)
         )
+    for key, baseline in (("ranking", ""), ("preservation", "native")):
+        if params.get(key, baseline) != baseline:
+            candidate = dict(params, **{key: baseline})
+            controls[f"default_{key}"] = (
+                candidate if projection is None else (projection, candidate)
+            )
     return controls
 
 
