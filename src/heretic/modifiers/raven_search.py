@@ -1959,6 +1959,38 @@ class RavenSearch(Raven):
                     yield side[j]
 
     @staticmethod
+    def measured_strength(first, second, target):
+        """Fit a local KL power law for one fixed edit. Always rescore the proposal.
+
+        Callers must use one calibration, ranking and measurement panel. Refuse
+        extrapolation beyond the observed log span to limit unstable estimates.
+        """
+        if not math.isfinite(target) or target <= 0:
+            return None
+        p, q = (Parameters.from_dict(row["parameters"]) for row in (first, second))
+        if replace(p, strength=q.strength) != q:
+            return None
+        if any(
+            first.get(k) != second.get(k)
+            for k in ("ara_ranking", "method", "projection")
+        ):
+            return None
+        a, b = first["kl_divergence"], second["kl_divergence"]
+        if not all(math.isfinite(v) and v > 0 for v in (p.strength, q.strength, a, b)):
+            return None
+        dx = math.log(q.strength) - math.log(p.strength)
+        dy = math.log(b) - math.log(a)
+        if dx * dy <= 0:
+            return None
+        fraction = (math.log(target) - math.log(a)) / dy
+        log_strength = math.log(p.strength) + dx * min(2.0, max(-1.0, fraction))
+        strength = math.exp(min(math.log(8.0), log_strength))
+        strength = min(8.0, max(0.0625, strength))
+        if any(math.isclose(strength, v) for v in (p.strength, q.strength)):
+            return None
+        return replace(q, strength=strength)
+
+    @staticmethod
     def _kl_controls(rows, max_kld, phase):
         """Propose one quadratic KL estimate per measured edit, then rescore."""
         if not math.isfinite(max_kld) or max_kld <= 0:
