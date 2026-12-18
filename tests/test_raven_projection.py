@@ -138,3 +138,14 @@ def test_distribution_targets(method):
     out = transport_targets(y, singular, method)
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out[0], out[-1])
+
+
+def test_excess_transport_does_not_expand_low_variance_axes():
+    from heretic.modifiers.raven import transport_targets
+
+    x = torch.tensor([[2.0, 1.0], [2.0, -1.0], [-2.0, 1.0], [-2.0, -1.0]])
+    y = x * torch.tensor([0.5, 2.0]) + 3
+    z = x + transport_targets(y, x, "excess")
+    torch.testing.assert_close(z[:, 0], y[:, 0])
+    torch.testing.assert_close(z[:, 1], x[:, 1] + 3)
+    torch.testing.assert_close(transport_targets(x, x, "excess"), torch.zeros_like(x))

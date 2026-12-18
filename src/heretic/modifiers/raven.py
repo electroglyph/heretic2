@@ -113,11 +113,20 @@ def transport_targets(reference, inputs, geometry):
             )
             out[:, j] = mapped[inverse]
         return (out - x).to(inputs)
-    if geometry != "covariance":
+    if geometry not in ("covariance", "excess"):
         raise ValueError("Unknown Raven target geometry")
     x0, y0 = x - mu, y - goal
     cx = x0.T @ x0 / len(x)
     cy = y0.T @ y0 / len(y)
+    if geometry == "excess":
+        # Preserve shared variation. Shrink only the excess input variance
+        # along positive eigenvectors of the calibration covariance gap.
+        gap, axes = torch.linalg.eigh(cx - cy)
+        active = axes[:, gap > 0]
+        src = (x0 @ active).square().mean(0)
+        dst = (y0 @ active).square().mean(0)
+        ratio = (dst / src.clamp_min(torch.finfo(src.dtype).tiny)).clamp(0, 1).sqrt()
+        return (goal - mu + ((x0 @ active) * (ratio - 1)) @ active.T).to(inputs)
     # Symmetric Gaussian transport on the numerically supported input space.
     eig, u = torch.linalg.eigh(cx)
     keep = eig > eig.max() * len(eig) * torch.finfo(eig.dtype).eps
