@@ -613,17 +613,25 @@ def paired_arm(rows, limit, attempted=()):
 
 
 def enqueue(study, modifier, rows, limit, interval, budget):
-    # Take one optimizer slot per two follow-up cycles. Leave startup,
-    # preservation comparisons and lower-strength follow-ups intact.
+    # Start after one discovery cycle. Keep projection, preservation and
+    # ordinary follow-up slots available throughout the search.
+    n = len(rows)
+    offset = n if n < budget else n - budget
+    # Move alternate startup probes off the stream diversification slot.
+    slot = interval // 2
+    if n < budget and getattr(modifier, "stream_fit", None) is not None:
+        slot = (slot + (n // interval) % 2) % interval
     if (
         getattr(modifier.settings, "explore_strength", False)
         and rows
-        and len(rows) >= budget
-        and (len(rows) - budget) % (2 * interval) == interval // 2
+        and (n >= budget or n >= interval)
+        and offset % interval == slot
     ):
-        from .raven_options import stronger
+        from .raven_options import frontier, stronger
 
-        pair = next(stronger(rows), None)
+        # Keep the original balanced controls interleaved after startup.
+        balanced = n >= budget and (offset // interval) % 2 == 1
+        pair = next((stronger if balanced else frontier)(rows), None)
         if pair:
             parent, params = pair
             if "projection" in parent:
@@ -633,6 +641,7 @@ def enqueue(study, modifier, rows, limit, interval, budget):
                 user_attrs={
                     "phase": "matched",
                     "origin": "strength_control",
+                    "adaptive_phase": "strength_control",
                     "parent_trial": parent["trial"],
                     "changed_field": "boost",
                 },
@@ -776,12 +785,14 @@ def independent_search(modifier, rows, limit, budget):
         histories = {arm: [] for arm in ARMS}
         shared = []
         for row in rows:
-            if row["phase"] in ("ara_control", "ara_strength", "ara_transfer"):
+            if row["phase"] in ("ara_control", "ara_strength", "ara_transfer", "strength_control"):
                 shared.append(row)
             else:
                 histories[row["parameters"].get("ara", "raven")].append(row)
         counts = {arm: len(history) for arm, history in histories.items()}
-        counts[None] = len(shared)
+        # Boosts have their own scheduled slots. Charging them to the shared
+        # arm would starve transfers when boosts run every fourth trial.
+        counts[None] = sum(r["phase"] != "strength_control" for r in shared)
         for arm in sorted(counts, key=counts.get):
             if arm is not None:
                 # A transfer can coincide with a later standalone proposal.
@@ -1080,6 +1091,12 @@ def search_standalone(
 
     try:
         for _ in range(budget - len(completed())):
+            if getattr(ara, "supports_strength", False) and getattr(
+                modifier.settings, "explore_strength", True
+            ):
+                from .raven_options import enqueue_strength
+
+                enqueue_strength(study, budget)
             study.optimize(objective, n_trials=1)
             if checkpoint:
                 checkpoint(completed())

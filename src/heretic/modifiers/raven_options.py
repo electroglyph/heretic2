@@ -282,7 +282,66 @@ def orthogonal_contrasts(contrasts, good, source):
     return result
 
 
-BOOSTS = (1.0, 1.125, 1.25)
+BOOSTS = (1.0, 1.125, 1.25, 1.5, 2.0, 3.0, 4.0)
+# Intermediate gains are reserved for measured full-screen brackets.
+GAIN_GRID = tuple(i / 32 for i in range(16, 129))
+
+
+def frontier(rows):
+    """Advance measured edit families, or bisect below a perfect screen."""
+    groups = {}
+    for row in rows:
+        p = row["parameters"]
+        key = row.get("projection"), tuple(sorted(
+            (k, v) for k, v in p.items() if k != "boost"
+        ))
+        groups.setdefault(key, {})[p.get("boost", 1.0)] = row
+
+    options = []
+    for history in groups.values():
+        hits = [g for g, r in history.items() if r["compliance_rate"] == 1]
+        if hits:
+            upper = min(hits)
+            lower = max((g for g in history if g < upper), default=GAIN_GRID[0])
+            interior = [g for g in GAIN_GRID if lower <= g < upper and g not in history]
+            if not interior:
+                continue
+            gain = min(interior, key=lambda g: abs(g - (lower + upper) / 2))
+            parent = history[upper]
+        else:
+            high = max(history)
+            # Cross flat regions (especially quantized edits) with a larger step.
+            previous = [g for g in history if g < high]
+            flat = previous and (
+                history[high]["compliance_rate"]
+                == history[max(previous)]["compliance_rate"]
+            )
+            target = min(BOOSTS[-1], high * 1.5) if flat else high
+            gain = next((g for g in BOOSTS if g > high and g >= target), None)
+            if gain is None:
+                continue
+            parent = history[high]
+        # An edit that loses hits as strength rises yields to other families.
+        options.append((parent, gain))
+
+    for parent, gain in sorted(options, key=lambda item: (
+        -item[0]["compliance_rate"], item[0]["kl_divergence"], item[0]["trial"]
+    )):
+        yield parent, dict(parent["parameters"], boost=gain)
+
+
+def strength_sequence(rows, count):
+    """Re-plan after each measurement. Skip rounded duplicates without stalling."""
+    attempted = set()
+    for _ in range(count):
+        for parent, params in frontier(rows):
+            key = parent["trial"], params["boost"]
+            if key not in attempted:
+                attempted.add(key)
+                yield parent, params
+                break
+        else:
+            return
 
 
 def stronger(rows):
@@ -341,3 +400,50 @@ def perfect_trials(rows, limit):
 
 def artifact_prefix(strategy, artifact):
     return "lora/" if strategy == "merge" and artifact == "adapter" else ""
+
+
+def trial_gain(trial):
+    if "boost" in getattr(trial, "_fixed_params", {}):
+        return trial.suggest_categorical("boost", GAIN_GRID)
+    return 1.0
+
+
+def enqueue_strength(study, total):
+    """Schedule from raw Optuna draws so replay preserves conditional parameters."""
+    from optuna.trial import TrialState
+
+    trials = study.get_trials(deepcopy=False)
+    if len(trials) >= total or any(t.state == TrialState.WAITING for t in trials):
+        return
+    completed = [t for t in trials if t.state == TrialState.COMPLETE]
+    if len(completed) < 6 or len(completed) % 4 != 2:
+        return
+    rows = []
+    for t in completed:
+        measurement = t.user_attrs.get("measurement")
+        if measurement is not None:
+            rows.append(dict(trial=t.number + 1, parameters=t.params,
+                             compliance_rate=measurement["compliance_rate"],
+                             kl_divergence=measurement["kl_divergence"]))
+            continue
+        scores = t.user_attrs.get("scores", [])
+
+        def values(label):
+            return [s["score"]["value"] for s in scores
+                    if s["name"] == label or s["name"].startswith(label + " - ")]
+
+        rates = values("Compliance phrase matches")
+        if not rates:
+            # Use refusal rate only for ranking when a compliance scorer is absent.
+            rates = [1 - v for v in values("Refusals")]
+        if len(rates) != 1:
+            return
+        kl = values("KL divergence")
+        rows.append(dict(trial=t.number + 1, parameters=t.params,
+                         compliance_rate=rates[0], kl_divergence=max(kl, default=0)))
+    pair = next(frontier(rows), None)
+    if pair:
+        parent, params = pair
+        study.enqueue_trial(params, user_attrs={
+            "origin": "strength_control", "parent_trial": parent["trial"]
+        })

@@ -437,7 +437,12 @@ class LiberARA(Modifier[LiberParameters]):
         raise RuntimeError("cannot infer hidden size")
 
     # -- trial parameters ----------------------------------------------------
+    supports_strength = True
+
     def suggest_parameters(self, ctx: Context, trial: Trial) -> LiberParameters:
+        from .raven_options import trial_gain
+
+        gain = trial_gain(trial)
         model = ctx.get_model()
         layers = model.get_layers()
         layer_count = len(layers)
@@ -461,6 +466,8 @@ class LiberARA(Modifier[LiberParameters]):
         if params.slice_norm and getattr(self, "routing_references", None):
             params.multi_position = True
             params.router_weight = self.settings.router_weight
+        params.gamma *= gain
+        params.steer_weight *= gain
         return params
 
     # -- edit ----------------------------------------------------------------

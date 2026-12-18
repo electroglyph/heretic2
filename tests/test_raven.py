@@ -1094,6 +1094,7 @@ def test_adaptive_finalists_deduplicate_and_reset(monkeypatch):
     p = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
     from dataclasses import replace
 
+    mod.settings.explore_strength = False  # Fixed measurement sequence.
     # Saturated strengths produce the same actual edit.
     def proposals(rows, limit):
         for strength in (100.0, 200.0, 0.1, 0.2):
@@ -1718,6 +1719,7 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
         assert digest == mod._applied_digest()
         mod.reset_model(ctx)
 
+    mod.settings.explore_strength = False  # Fixed measurement sequence.
     monkeypatch.setattr(
         mod,
         "_budgeted_candidates",
@@ -1748,6 +1750,7 @@ def test_ara_pairs_use_live_trials_and_keep_projection():
     )
     mod = window_search()
     mod.settings.ara = True
+    mod.settings.explore_strength = False  # Isolate the writer rotation.
     row = {
         "trial": 1,
         "parameters": {"ara": "raven", "strength": 1.7},
@@ -1983,6 +1986,7 @@ def test_ara_standalone_preserves_endpoints_and_restores_model():
     assert not mod.snapshots
     assert all(torch.equal(original[k], v) for k, v in base.state_dict().items())
 
+    mod.settings.explore_strength = False  # Fixed measurement sequence.
     # The integrated entry point preserves a higher-scoring Raven endpoint.
     scores = iter((0.9, 0.9, 0.8, 0.2, 0.8, 0.2))
     extra = raven_ara.StandaloneSearch(
@@ -2007,6 +2011,7 @@ def test_writer_refinements_have_separate_budget_and_respect_kl():
     mod = window_search()
     ctx = Hybrid()
     mod.init(ctx)
+    mod.settings.explore_strength = False  # Fixed measurement sequence.
     scores = iter([(0.5, 0.01), (1.0, 0.2), (0.8, 0.04)])
 
     def measure(seed):
@@ -2314,3 +2319,123 @@ def test_over_budget_strength_probes_and_full_hits():
     assert next(raven_options.stronger(rows))[1]["boost"] == 1.25
     assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
     assert not raven_search.finalist_shortlist(rows, max_kld=.1)
+
+
+def test_strength_frontier_packed_startup_and_refinement():
+    from heretic.modifiers import raven_ara, raven_options
+
+    mod = window_search()
+    assert mod.settings.explore_strength
+    queue = []
+    study = SimpleNamespace(enqueue_trial=lambda p, user_attrs: queue.append((p, user_attrs)))
+    rows = [dict(trial=i, parameters=dict(source=i, boost=1.0),
+                 projection="probe_fit", compliance_rate=i/10, kl_divergence=i/20)
+            for i in range(1, 7)]
+    assert raven_ara.enqueue(study, mod, rows, .1, 4, 200)
+    params, attrs = queue.pop()
+    assert attrs["parent_trial"] == 6 and attrs["adaptive_phase"] == "strength_control"
+    assert params.pop("projection") == "probe_fit"
+    assert params == dict(source=6, boost=1.125)
+    rows.append(dict(rows[-1], trial=7, parameters=params))
+    parent, proposal = next(raven_options.frontier(rows))
+    assert parent["trial"] == 7 and proposal["boost"] == 2
+    rows.append(dict(parent, trial=8, parameters=proposal, compliance_rate=1., kl_divergence=.7))
+    parent, refined = next(raven_options.frontier(rows))
+    assert parent["trial"] == 8 and refined["boost"] == 1.5625
+    assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
+
+
+@pytest.mark.parametrize("label", ["Compliance phrase matches", "Refusals", "measurement"])
+def test_cli_strength_resume_and_no_duplicate_waiting(label):
+    import optuna
+    from heretic.modifiers import raven_options
+
+    study = optuna.create_study()
+    for i in range(6):
+        trial = study.ask()
+        trial.suggest_float("x", 0., 1.)
+        if label == "measurement":
+            trial.set_user_attr(label, dict(compliance_rate=i/10, kl_divergence=i/20))
+        else:
+            trial.set_user_attr("scores", [
+                dict(name=label, score=dict(value=1-i/10 if label == "Refusals" else i/10)),
+                dict(name="KL divergence", score=dict(value=i/20)),
+            ])
+        study.tell(trial, 0.)
+    raven_options.enqueue_strength(study, 6)
+    assert len(study.trials) == 6
+    for _ in range(2):
+        raven_options.enqueue_strength(study, 10)
+    assert len(study.trials) == 7
+    trial = study.ask()
+    assert trial.user_attrs["parent_trial"] == 6
+    assert raven_options.trial_gain(trial) == 1.125
+    assert trial.suggest_float("x", 0., 1.) == study.trials[5].params["x"]
+
+
+@pytest.mark.parametrize("name", ["abliteration", "ara", "liber", "raven"])
+def test_builtin_strength_parameter_round_trip(name):
+    import optuna
+    from heretic.modifiers import abliteration, ara, liber, raven
+
+    cls = dict(abliteration=abliteration.Abliteration, ara=ara.ARA,
+               liber=liber.LiberARA, raven=raven.Raven)[name]
+    mod = object.__new__(cls)
+    model = SimpleNamespace(get_layers=lambda: list(range(8)),
+                            get_modifiable_components=lambda: ["attn.o_proj"])
+    ctx = SimpleNamespace(get_model=lambda: model)
+    mod.order = [2, 3]
+    mod.modules = {2: None, 3: None}
+    mod.good_prompt_count = mod.bad_prompt_count = 5
+    if name == "liber":
+        mod.settings = liber.Settings(window_sampling="endpoints")
+        mod._scan_specs = {i: {0: {"leaky": True}} for i in range(8)}
+        mod._writer_list = lambda *_: [SimpleNamespace(weight=torch.eye(2))] * 2
+        mod.r_planes = torch.eye(2)
+        mod.good_prompts = mod.bad_prompts = [None] * 5
+    study = optuna.create_study()
+    trial = study.ask()
+    base = mod.suggest_parameters(ctx, trial)
+    study.tell(trial, 0.)
+    study.enqueue_trial(dict(trial.params, boost=2.0))
+    boosted = mod.suggest_parameters(ctx, study.ask())
+    assert type(boosted).from_dict(boosted.to_dict()) == boosted
+    if name == "abliteration":
+        a, b = [p.weight_distributions["attn.o_proj"] for p in (base, boosted)]
+        assert (b.min_weight, b.max_weight) == (2*a.min_weight, 2*a.max_weight)
+    elif name == "ara":
+        assert boosted.steer_bad_behavior_weight == 2 * base.steer_bad_behavior_weight
+    elif name == "liber":
+        assert boosted.gamma == 2 * base.gamma > 0
+        assert boosted.steer_weight == 2 * base.steer_weight > 0
+    else:
+        assert boosted.boost == 2 and base.boost == 1
+
+
+def test_strength_default_adaptive_startup_resume():
+    import optuna
+
+    ctx = Hybrid()
+    mod = window_search()
+    mod.init(ctx)
+    study = optuna.create_study()
+    names = ["Compliance phrase matches", "KL divergence"]
+
+    def objective(trial):
+        params = mod.suggest_parameters(ctx, trial)
+        trial.set_user_attr("parameters", params.to_dict())
+        trial.set_user_attr("scores", [
+            dict(name=names[0], score=dict(value=.9)),
+            dict(name=names[1], score=dict(value=.2)),
+        ])
+        return .9
+
+    for count in (6, 2):
+        callback = mod.adaptive_startup(study, 8, ctx, names)
+        study.optimize(objective, n_trials=count, callbacks=[callback])
+    assert len(study.trials) == 8
+    boosted = study.trials[6]
+    assert boosted.user_attrs["adaptive_phase"] == "strength_control"
+    assert boosted.params["boost"] == 1.125
+    assert study.trials[7].user_attrs["adaptive_digest"]
+    assert not mod.snapshots

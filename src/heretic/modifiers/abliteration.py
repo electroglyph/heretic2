@@ -224,7 +224,12 @@ class Abliteration(Modifier[Parameters]):
         # so we don't need to do anything manually.
         model.apply_lora(self.lora_rank)
 
+    supports_strength = True
+
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+        from .raven_options import trial_gain
+
+        gain = trial_gain(trial)
         model = ctx.get_model()
 
         direction_scope = trial.suggest_categorical(
@@ -296,9 +301,9 @@ class Abliteration(Modifier[Parameters]):
             )
 
             weight_distributions[component] = WeightDistribution(
-                max_weight=max_weight,
+                max_weight=max_weight * gain,
                 max_weight_position=max_weight_position,
-                min_weight=(min_weight * max_weight),
+                min_weight=(min_weight * max_weight * gain),
                 min_weight_distance=min_weight_distance,
             )
 

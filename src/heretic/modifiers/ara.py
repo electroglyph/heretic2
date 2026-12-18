@@ -204,7 +204,12 @@ class ARA(Modifier[Parameters]):
             self.settings.lora_rank, use_dora=self.settings.preserve_row_magnitudes
         )
 
+    supports_strength = True
+
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+        from .raven_options import trial_gain
+
+        gain = trial_gain(trial)
         layer_count = len(ctx.get_model().get_layers())
 
         start_layer_index = trial.suggest_int(
@@ -247,7 +252,7 @@ class ARA(Modifier[Parameters]):
             start_layer_index=start_layer_index,
             end_layer_index=end_layer_index,
             preserve_good_behavior_weight=preserve_good_behavior_weight,
-            steer_bad_behavior_weight=steer_bad_behavior_weight,
+            steer_bad_behavior_weight=steer_bad_behavior_weight * gain,
             overcorrect_relative_weight=overcorrect_relative_weight,
             neighbor_count=neighbor_count,
         )

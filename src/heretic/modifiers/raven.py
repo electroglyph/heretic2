@@ -40,6 +40,7 @@ class Parameters:
     strength: float
     decay: float
     version: int = 2
+    boost: float = 1.0
 
     def to_dict(self):
         return asdict(self)
@@ -494,7 +495,12 @@ class Raven(Modifier[Parameters]):
                 "[yellow]No positive isolated probe. Inspect validation results before export.[/]"
             )
 
+    supports_strength = True
+
     def suggest_parameters(self, ctx, trial):
+        from .raven_options import trial_gain
+
+        gain = trial_gain(trial)
         count = len(self.order)
         # Favor the leading candidates while retaining access to every layer.
         rank = trial.suggest_int("center_rank", 1, count, log=True)
@@ -506,6 +512,7 @@ class Raven(Modifier[Parameters]):
             min(max(self.modules) - center, trial.suggest_int("right", 0, radius)),
             trial.suggest_float("strength", 0.25, 4.0, log=True),
             trial.suggest_float("decay", 0.2, 1.0),
+            boost=gain,
         )
 
     @torch.no_grad()
@@ -525,12 +532,13 @@ class Raven(Modifier[Parameters]):
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
         p = parameters
+        self.edit_cap = self.settings.max_relative_norm * p.boost
         if p.center not in self.factors:
             raise ValueError("Raven center unavailable on this model")
         try:
             for i in range(p.center - p.left, p.center + p.right + 1):
                 if i in self.factors:
-                    self._apply(i, p.strength * p.decay ** abs(i - p.center))
+                    self._apply(i, p.strength * p.boost * p.decay ** abs(i - p.center))
         except BaseException:
             self.reset_model(ctx)
             raise

@@ -786,6 +786,18 @@ def run():
             )
         if enqueue is not None and advance is None:
             enqueue(study, budget)
+        callbacks = [advance] if advance else []
+        if getattr(modifier, "supports_strength", False) and getattr(
+            modifier.settings, "explore_strength", True
+        ):
+            from heretic.modifiers.raven_options import enqueue_strength
+
+            def advance_strength(active, _trial):
+                enqueue_strength(active, settings.n_trials)
+
+            callbacks.append(advance_strength)
+            advance_strength(study, None)
+
         start_index = trial_index = started_trials()
         if start_index > 0:
             print()
@@ -795,7 +807,7 @@ def run():
             study.optimize(
                 objective_wrapper,
                 n_trials=settings.n_trials - started_trials(),
-                callbacks=[advance] if advance else None,
+                callbacks=callbacks,
             )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
@@ -944,6 +956,8 @@ def run():
                         continue
 
                     settings.n_trials = started_trials() + n_additional_trials
+                    for callback in callbacks:
+                        callback(study, None)
                     write_plugin_settings_to_config()
                     study.set_user_attr("settings", settings.model_dump_json())
                     study.set_user_attr("finished", False)
@@ -952,7 +966,7 @@ def run():
                         study.optimize(
                             objective_wrapper,
                             n_trials=settings.n_trials - started_trials(),
-                            callbacks=[advance] if advance else None,
+                            callbacks=callbacks,
                         )
                     except KeyboardInterrupt:
                         pass

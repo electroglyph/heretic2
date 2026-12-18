@@ -186,7 +186,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 class Settings(RavenSettings):
     explore_preservation: bool = False
-    explore_strength: bool = False
+    explore_strength: bool = True
     preservation_budget: NonNegativeInt = 0
     clip_residuals: bool = False
     project_reference_inputs: bool = False
@@ -1632,6 +1632,16 @@ class RavenSearch(Raven):
                         "kl_divergence": scores[kl],
                     }
                 )
+            if self.settings.explore_strength and len(rows) >= 6 and len(rows) % 4 == 2:
+                candidates = (
+                    ("strength_control", parent["trial"], Parameters.from_dict(params))
+                    for parent, params in raven_options.frontier(rows)
+                )
+                proposal = self._unique_probe(ctx, rows, candidates)
+                if proposal:
+                    params, attrs = proposal
+                    active.enqueue_trial(params, user_attrs=attrs)
+                    return
             proposal = self.next_adaptive_probe(
                 ctx, rows, saved["max_kld"], budget=saved["budget"]
             )
@@ -1702,7 +1712,7 @@ class RavenSearch(Raven):
             if self.settings.ara
             else "raven",
             *raven_options.suggest(self.settings, trial),
-            trial.suggest_categorical("boost", raven_options.BOOSTS)
+            trial.suggest_categorical("boost", raven_options.GAIN_GRID)
             if self.settings.explore_strength
             and "boost" in getattr(trial, "_fixed_params", {})
             else 1.0,
@@ -1749,7 +1759,7 @@ class RavenSearch(Raven):
             raise ValueError("Unknown Raven preservation or ranking")
         if p.preservation != "native" and not self.settings.ara:
             raise ValueError("Writer preservation requires ARA calibration")
-        if p.boost not in raven_options.BOOSTS:
+        if p.boost not in raven_options.GAIN_GRID:
             raise ValueError("Unsupported Raven strength multiplier")
         self.edit_cap = self.settings.max_relative_norm * p.boost
         self.preservation = p.preservation
@@ -2452,8 +2462,8 @@ class RavenSearch(Raven):
                 if len(rows) >= budget:
                     break
             if self.settings.explore_strength:
-                for parent, params in islice(
-                    raven_options.stronger(rows), 2 * len(raven_ara.ARMS)
+                for parent, params in raven_options.strength_sequence(
+                    rows, 2 * len(raven_ara.ARMS)
                 ):
                     yield (
                         "strength_control",
