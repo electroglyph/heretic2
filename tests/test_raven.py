@@ -1046,6 +1046,40 @@ def test_single_stream_preservation_and_peak_windows():
     )
 
 
+def test_projected_search_combines_preservation_and_reset():
+    class Guarded(Hybrid):
+        def __init__(self):
+            super().__init__()
+            self.model = MaskedInput()
+
+        def get_logits(self, prompts):
+            n = len(prompts)
+            self.model(torch.zeros(n, 8), attention_mask=torch.ones(n, 8))
+            x = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
+            sequence = x[:, None].expand(-1, 8, -1)
+            for i, module in enumerate(self.projections):
+                out = module(sequence)
+                self.layers[i](sequence)
+            return out[:, -1] * 3
+
+    ctx = Guarded()
+    mod = window_search()
+    mod.settings.preservation_prompts = mod.settings.good_prompts.model_copy(
+        update={"dataset": "extra"}
+    )
+    with pytest.raises(ValueError, match="independent"):
+        mod.init(ctx, projection_prompts=ctx.load_prompts(mod.settings.good_prompts))
+    mod.init(ctx, projection_prompts=[Prompt(system="", user="guard")])
+    assert mod.projection_inputs
+    for bank in (mod.bank, mod.preservation_bank):
+        assert bank
+        for key, block in bank.items():
+            guard = mod.projection_inputs["attention", key[-1]]
+            assert not torch.count_nonzero(guard @ block.T)
+    mod.init(ctx)
+    assert not mod.projection_inputs
+
+
 def test_adaptive_finalists_deduplicate_and_reset(monkeypatch):
     ctx = Hybrid()
     mod = window_search()

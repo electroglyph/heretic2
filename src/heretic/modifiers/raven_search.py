@@ -28,6 +28,7 @@ from heretic.modifiers.raven import (
 )
 from heretic.modifiers.raven import Settings as RavenSettings
 from heretic.modifiers.raven import capture as capture_base
+from heretic.modifiers.raven_projection import InputProjection, projected_fit
 from heretic.modifiers.raven_sampler import RavenSampler
 from heretic.modifiers.raven_streams import StreamFit, stream_basis
 from heretic.utils import print
@@ -287,7 +288,10 @@ class RavenSearch(Raven):
     sampler_class = RavenSampler
 
     @torch.no_grad()
-    def init(self, ctx, *, excluded_prompts=()):
+    def init(self, ctx, *, excluded_prompts=(), projection_prompts=()):
+        """Optionally fit the entire adaptive search outside a separate benign span."""
+        projection_prompts = list(projection_prompts)
+        self.projection_inputs = {}
         model = ctx.get_model()
         if self.heretic_settings.quantization != QuantizationMethod.NONE or getattr(
             model.model, "is_quantized", False
@@ -459,6 +463,26 @@ class RavenSearch(Raven):
                     for i, u in self.bases.items()
                 }
                 del residuals
+            if projection_prompts:
+                if streams or (self.ara and self.ara.packed):
+                    raise ValueError(
+                        "Input projection requires dense single-stream writers"
+                    )
+                keys = [(p.system, p.user) for p in projection_prompts]
+                if len(set(keys)) != len(keys) or seen.intersection(keys):
+                    raise ValueError(
+                        "Projection prompts must be unique and independent"
+                    )
+                seen.update(keys)
+                modules = {"attention": self.modules}
+                if self.ara:
+                    modules["ffn"] = self.ara.ffn
+                for kind, writers_by_layer in modules.items():
+                    rows, _, _ = capture_base(
+                        model, writers_by_layer, projection_prompts, input_offsets=[-1]
+                    )
+                    for i, values in rows.items():
+                        self.projection_inputs[kind, i] = values[:, 0].contiguous()
             if cfg.preservation_prompts is not None:
                 if not cfg.screen_windows:
                     raise ValueError("Preservation fits require window screening")
@@ -497,6 +521,15 @@ class RavenSearch(Raven):
                     self.ara.attention(
                         "preservation", self.preservation_inputs, cfg.ara_examples
                     )
+            if projection_prompts:
+                self.prompt_hashes.append(
+                    [
+                        hashlib.sha256(
+                            json.dumps([p.system, p.user], ensure_ascii=False).encode()
+                        ).hexdigest()
+                        for p in projection_prompts
+                    ]
+                )
             local_targets = {}
             if cfg.local_fractions:
                 if streams:
@@ -524,6 +557,11 @@ class RavenSearch(Raven):
                     if local_targets and not streams
                     else joined
                 )
+                project = (
+                    self._input_projection("attention", i)
+                    if projection_prompts
+                    else None
+                )
                 for ridge in self.ridges:
                     if streams:
                         stream = self.stream_fit
@@ -544,7 +582,11 @@ class RavenSearch(Raven):
                         if self.stream_fit.peak is not None:
                             self.stream_fit.fit_scaled_inputs(i, x, len(g), ridge)
                         continue
-                    fit = fit_coefficients(x, design_targets, len(g), ridge)
+                    fit = (
+                        projected_fit(project, g, b, design_targets, ridge)
+                        if project is not None
+                        else fit_coefficients(x, design_targets, len(g), ridge)
+                    )
                     if not torch.isfinite(fit).all():
                         raise ValueError(f"Nonfinite coefficients at layer {i}")
                     if local_targets:
@@ -557,7 +599,7 @@ class RavenSearch(Raven):
                     if self.preservation_inputs:
                         if cfg.selective_preservation and len(self.modules) > 1:
                             self._measure_risk(i, b, fit, widths, ridge)
-                        self._fit_preservation(i, g, b, joined, widths, ridge)
+                        self._fit_preservation(i, g, b, joined, widths, ridge, project)
             if cfg.screen_windows:
                 contrast = (pg - pb) / (pg + pb).clamp_min(1e-12)
                 if not torch.isfinite(contrast).all():
@@ -644,13 +686,19 @@ class RavenSearch(Raven):
         )
         return sorted(ranked[: len(layers) // 2])
 
-    def _fit_preservation(self, i, g, b, targets, widths, ridge):
+    def _input_projection(self, kind, layer, columns=None):
+        return InputProjection(self.projection_inputs[kind, layer], columns)
+
+    def _fit_preservation(self, i, g, b, targets, widths, ridge, project=None):
         # Reuse all output directions and solve all sources together per design.
         for mode in (1, 2):
             extra = self.preservation_inputs[i][:, : mode + 1].flatten(0, 1)
-            good = torch.cat([g, extra])
-            y = torch.cat([targets.new_zeros(len(extra), targets.size(1)), targets])
-            fit = fit_coefficients(torch.cat([good, b]), y, len(good), ridge)
+            if project is not None:
+                fit = projected_fit(project, g, b, targets, ridge, extra)
+            else:
+                good = torch.cat([g, extra])
+                y = torch.cat([targets.new_zeros(len(extra), targets.size(1)), targets])
+                fit = fit_coefficients(torch.cat([good, b]), y, len(good), ridge)
             for source, block in zip(self.bases, fit.split(widths), strict=True):
                 original = self.bank[source, ridge, i]
                 # Preserve the native mean target response across the whole block.
@@ -1671,6 +1719,9 @@ class RavenSearch(Raven):
                             p,
                             self.settings,
                             sites=min(2, p.input_fit) + 1 if i in protected else 0,
+                            projections=self._input_projection
+                            if getattr(self, "projection_inputs", None)
+                            else None,
                         )
                     )
                 ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
