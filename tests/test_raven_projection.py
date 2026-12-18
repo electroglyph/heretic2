@@ -113,3 +113,28 @@ def test_primary_axis_bisector_preserves_requested_norm():
     assert q.strength > p.strength
     assert RavenSearch.primary_axis_probe(model, replace(p, rank=1)) is None
     assert RavenSearch.primary_axis_probe(model, replace(p, strength=8.0)) is None
+
+
+@pytest.mark.parametrize("method", ["translation", "covariance", "quantile"])
+def test_distribution_targets(method):
+    from heretic.modifiers.raven import transport_targets
+
+    x = torch.tensor(
+        [[1.0, 0.0], [2.0, 4.0], [3.0, -2.0], [5.0, 3.0]], dtype=torch.double
+    )
+    y = torch.tensor(
+        [[6.0, 9.0], [2.0, 0.0], [4.0, 3.0], [5.0, 6.0]], dtype=torch.double
+    )
+    z = x + transport_targets(y, x, method)
+    torch.testing.assert_close(z.mean(0), y.mean(0))
+    if method == "translation":
+        torch.testing.assert_close(z - z.mean(0), x - x.mean(0))
+    elif method == "covariance":
+        torch.testing.assert_close(z.T @ z, y.T @ y)
+    else:
+        torch.testing.assert_close(z.sort(0).values, y.sort(0).values)
+        assert torch.equal(z.argsort(0), x.argsort(0))
+    singular = torch.ones_like(x)
+    out = transport_targets(y, singular, method)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out[0], out[-1])

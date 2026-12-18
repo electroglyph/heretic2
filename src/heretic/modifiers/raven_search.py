@@ -288,7 +288,14 @@ class RavenSearch(Raven):
     sampler_class = RavenSampler
 
     @torch.no_grad()
-    def init(self, ctx, *, excluded_prompts=(), projection_prompts=()):
+    def init(
+        self,
+        ctx,
+        *,
+        excluded_prompts=(),
+        projection_prompts=(),
+        target_geometry="centroid",
+    ):
         """Optionally fit the entire adaptive search outside a separate benign span."""
         projection_prompts = list(projection_prompts)
         self.projection_inputs = {}
@@ -403,6 +410,8 @@ class RavenSearch(Raven):
             sources = list(dict.fromkeys([first, *extra]))
             if not streams:
                 directions = {i: d / d.norm() for i, d in contrasts.items()}
+            if streams and target_geometry != "centroid":
+                raise ValueError("Distribution targets require single-stream residuals")
             for source in sources:
                 if streams:
                     if source not in contrasts:
@@ -412,7 +421,7 @@ class RavenSearch(Raven):
                     self.bases[source] = stream_basis(contrasts[source], cfg.rank)
                 else:
                     i, basis, target = source_targets(
-                        rg, rb, cfg.rank, source, directions
+                        rg, rb, cfg.rank, source, directions, geometry=target_geometry
                     )
                     self.bases[i] = basis
                     targets.append(target)

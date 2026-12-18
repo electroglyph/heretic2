@@ -83,7 +83,54 @@ def shared_targets(good, bad, rank, source=None):
     return source_targets(good, bad, rank, source, directions)
 
 
-def source_targets(good, bad, rank, source, directions):
+def transport_targets(reference, inputs, geometry):
+    """Estimate displacement in shared Raven coordinates using calibration only."""
+    if (
+        reference.ndim != 2
+        or inputs.ndim != 2
+        or reference.shape[1] != inputs.shape[1]
+        or not len(reference)
+        or not len(inputs)
+    ):
+        raise ValueError("Expected two nonempty matrices of equal feature width")
+    x, y = inputs.double(), reference.double()
+    mu = x.mean(0)
+    goal = y.mean(0)
+    if geometry == "translation":
+        return (goal - mu).expand_as(x).to(inputs)
+    if geometry == "quantile":
+        # Map each axis separately, assigning tied observations the same value.
+        out = torch.empty_like(x)
+        for j in range(x.size(1)):
+            _, inverse, counts = torch.unique(
+                x[:, j], sorted=True, return_inverse=True, return_counts=True
+            )
+            idx = (counts.cumsum(0) - counts.double() / 2) * len(y) / len(x) - 0.5
+            idx = idx.clamp(0, len(y) - 1)
+            values = y[:, j].sort().values
+            mapped = torch.lerp(
+                values[idx.floor().long()], values[idx.ceil().long()], idx.frac()
+            )
+            out[:, j] = mapped[inverse]
+        return (out - x).to(inputs)
+    if geometry != "covariance":
+        raise ValueError("Unknown Raven target geometry")
+    x0, y0 = x - mu, y - goal
+    cx = x0.T @ x0 / len(x)
+    cy = y0.T @ y0 / len(y)
+    # Symmetric Gaussian transport on the numerically supported input space.
+    eig, u = torch.linalg.eigh(cx)
+    keep = eig > eig.max() * len(eig) * torch.finfo(eig.dtype).eps
+    u = u[:, keep]
+    scale = eig[keep].sqrt()
+    root = (u * scale) @ u.T
+    inv = (u / scale) @ u.T
+    d, v = torch.linalg.eigh(root @ cy @ root)
+    transform = inv @ (v * d.clamp_min(0).sqrt()) @ v.T @ inv
+    return (goal + x0 @ transform - x).to(inputs)
+
+
+def source_targets(good, bad, rank, source, directions, *, geometry="centroid"):
     """Fit one source using the normalized directions shared across sources."""
     if source not in directions:
         raise ValueError(f"No usable residual contrast at source layer {source}")
@@ -100,7 +147,10 @@ def source_targets(good, bad, rank, source, directions):
     # Each target example can request a different mixture of the shared axes.
     g, b = good[source], bad[source]
     targets = g.new_zeros(len(g) + len(b), basis.shape[1])
-    targets[len(g) :] = (g.mean(0) - b) @ basis
+    if geometry == "centroid":
+        targets[len(g) :] = (g.mean(0) - b) @ basis
+    else:
+        targets[len(g) :] = transport_targets(g @ basis, b @ basis, geometry)
     return source, basis, targets
 
 
