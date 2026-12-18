@@ -477,12 +477,22 @@ class RavenSearch(Raven):
                 modules = {"attention": self.modules}
                 if self.ara:
                     modules["ffn"] = self.ara.ffn
-                for kind, writers_by_layer in modules.items():
-                    rows, _, _ = capture_base(
-                        model, writers_by_layer, projection_prompts, input_offsets=[-1]
-                    )
-                    for i, values in rows.items():
-                        self.projection_inputs[kind, i] = values[:, 0].contiguous()
+                # Match independent reference capture on the normal scoring
+                # batches. Different padding changes low-precision activations.
+                calibration_batch = model.settings.batch_size
+                model.settings.batch_size = old
+                try:
+                    for kind, writers_by_layer in modules.items():
+                        rows, _, _ = capture_base(
+                            model,
+                            writers_by_layer,
+                            projection_prompts,
+                            input_offsets=[-1],
+                        )
+                        for i, values in rows.items():
+                            self.projection_inputs[kind, i] = values[:, 0].contiguous()
+                finally:
+                    model.settings.batch_size = calibration_batch
             if cfg.preservation_prompts is not None:
                 if not cfg.screen_windows:
                     raise ValueError("Preservation fits require window screening")

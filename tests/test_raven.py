@@ -1051,9 +1051,12 @@ def test_projected_search_combines_preservation_and_reset():
         def __init__(self):
             super().__init__()
             self.model = MaskedInput()
+            self.guard_batches = []
 
         def get_logits(self, prompts):
             n = len(prompts)
+            if prompts[0].user.startswith("guard"):
+                self.guard_batches.append(n)
             self.model(torch.zeros(n, 8), attention_mask=torch.ones(n, 8))
             x = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
             sequence = x[:, None].expand(-1, 8, -1)
@@ -1064,12 +1067,16 @@ def test_projected_search_combines_preservation_and_reset():
 
     ctx = Guarded()
     mod = window_search()
+    mod.settings.calibration_batch_size = 1
     mod.settings.preservation_prompts = mod.settings.good_prompts.model_copy(
         update={"dataset": "extra"}
     )
     with pytest.raises(ValueError, match="independent"):
         mod.init(ctx, projection_prompts=ctx.load_prompts(mod.settings.good_prompts))
-    mod.init(ctx, projection_prompts=[Prompt(system="", user="guard")])
+    guards = [Prompt(system="", user=f"guard{i}") for i in range(4)]
+    mod.init(ctx, projection_prompts=guards)
+    assert ctx.guard_batches == [3, 1]
+    assert ctx.settings.batch_size == 3
     assert mod.projection_inputs
     for bank in (mod.bank, mod.preservation_bank):
         assert bank
