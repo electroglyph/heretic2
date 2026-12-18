@@ -280,3 +280,64 @@ def orthogonal_contrasts(contrasts, good, source):
     if source not in result:
         raise ValueError(f"Reference span consumes source {source}")
     return result
+
+
+BOOSTS = (1.0, 1.125, 1.25)
+
+
+def stronger(rows):
+    """Compare stronger versions of observed edits, including over-budget ones."""
+    from collections import Counter
+
+    seen = set()
+    visits = Counter()
+
+    def family(row):
+        return row["parameters"].get("ara", "raven"), row.get("projection")
+
+    def key(row, p):
+        return row.get("projection"), tuple(sorted(p.items()))
+
+    for r in rows:
+        p = r["parameters"]
+        seen.add(key(r, p))
+        if p.get("boost", 1) > 1:
+            visits[family(r)] += 1
+    parents = sorted(
+        (
+            r
+            for r in rows
+            if r["parameters"].get("boost", 1) == 1 and r["compliance_rate"] < 1
+        ),
+        key=lambda r: (
+            visits[family(r)],
+            -r["compliance_rate"],
+            r["kl_divergence"],
+            r["trial"],
+        ),
+    )
+    for r in parents:
+        for gain in BOOSTS[1:]:
+            p = dict(r["parameters"], boost=gain)
+            if key(r, p) not in seen:
+                yield r, p
+
+
+def perfect_trials(rows, limit):
+    """Keep full screen hits visible independently of finalist eligibility."""
+    return [
+        {
+            "trial": r["trial"],
+            "kl_divergence": r["kl_divergence"],
+            "under_limit": r["kl_divergence"] < limit,
+            "parameters": r["parameters"],
+            "projection": r.get("projection"),
+            "weights_sha256": r.get("weights_sha256"),
+        }
+        for r in rows
+        if r["compliance_rate"] == 1.0
+    ]
+
+
+def artifact_prefix(strategy, artifact):
+    return "lora/" if strategy == "merge" and artifact == "adapter" else ""

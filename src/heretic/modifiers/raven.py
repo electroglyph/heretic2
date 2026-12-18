@@ -512,7 +512,8 @@ class Raven(Modifier[Parameters]):
     def _apply(self, i, strength):
         w = self.modules[i].weight
         coefficients, ratio = self.factors[i]
-        amount = min(strength, self.settings.max_relative_norm / ratio)
+        cap = getattr(self, "edit_cap", self.settings.max_relative_norm)
+        amount = min(strength, cap / ratio)
         self.snapshots[w] = w.detach().to("cpu", copy=True)
         updated = torch.addmm(
             w.float(), self.basis.to(w.device), coefficients.to(w.device), alpha=amount

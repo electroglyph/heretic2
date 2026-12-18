@@ -2261,3 +2261,56 @@ def test_raven_options_enqueue_replay():
         trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
     )
     assert parent["parameters"]["preservation"] == "native"
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+def test_extra_strength_scales_clipped_edits_and_replays(model_type):
+    from dataclasses import replace
+    from heretic.modifiers import raven_options
+
+    ctx = model_type()
+    mod = window_search()
+    mod.settings.explore_strength = True
+    mod.init(ctx)
+    mod.settings.max_relative_norm = 0.01
+    p = replace(mod.parameters_class.from_dict(mod.nominees[0]["parameters"]), strength=8.0)
+    original = {}
+    for boost in raven_options.BOOSTS:
+        proposal = replace(p, boost=boost)
+        mod.modify_model(ctx, proposal)
+        assert mod.snapshots
+        for w, base in mod.snapshots.items():
+            delta = w.detach() - base
+            if boost == 1:
+                original[w] = delta
+            torch.testing.assert_close(delta, original[w] * boost)
+        assert any(v.norm() > 0 for v in original.values())
+        digest = mod._applied_digest()
+        mod.reset_model(ctx)
+        mod.modify_model(ctx, mod.parameters_class.from_dict(proposal.to_dict()))
+        assert mod._applied_digest() == digest
+        mod.reset_model(ctx)
+    assert mod.settings.max_relative_norm == 0.01
+
+
+def test_over_budget_strength_probes_and_full_hits():
+    import optuna
+    from heretic.modifiers import raven_options, raven_ara, raven_search
+
+    mod = window_search()
+    mod.settings.explore_strength = True
+    ctx = Hybrid()
+    mod.init(ctx)
+    p = mod.nominees[0]["parameters"]
+    rows = [dict(trial=1, parameters=p, projection="probe_fit", compliance_rate=.99, kl_divergence=.15)]
+    study = optuna.create_study()
+    assert raven_ara.enqueue(study, mod, rows, .1, 4, 0) is False
+    assert raven_ara.enqueue(study, mod, rows, .1, 2, 0)
+    trial = study.ask()
+    boosted = mod.suggest_parameters(ctx, trial)
+    assert boosted.to_dict() == dict(p, boost=1.125)
+    assert trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
+    rows.append(dict(rows[0], trial=2, parameters=boosted.to_dict(), compliance_rate=1.,kl_divergence=.1))
+    assert next(raven_options.stronger(rows))[1]["boost"] == 1.25
+    assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
+    assert not raven_search.finalist_shortlist(rows, max_kld=.1)

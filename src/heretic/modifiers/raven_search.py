@@ -186,6 +186,7 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 class Settings(RavenSettings):
     explore_preservation: bool = False
+    explore_strength: bool = False
     preservation_budget: NonNegativeInt = 0
     clip_residuals: bool = False
     project_reference_inputs: bool = False
@@ -231,6 +232,7 @@ class Parameters:
     ara: str = "raven"
     preservation: str = "native"
     ranking: str = ""
+    boost: float = 1.0
 
     def to_dict(self):
         return asdict(self)
@@ -1700,6 +1702,10 @@ class RavenSearch(Raven):
             if self.settings.ara
             else "raven",
             *raven_options.suggest(self.settings, trial),
+            trial.suggest_categorical("boost", raven_options.BOOSTS)
+            if self.settings.explore_strength
+            and "boost" in getattr(trial, "_fixed_params", {})
+            else 1.0,
         )
 
     def window_amounts(self, p):
@@ -1707,7 +1713,7 @@ class RavenSearch(Raven):
             i for i in self.modules if p.center - p.left <= i <= p.center + p.right
         ]
         if not self.settings.screen_windows:
-            return {i: p.amplitude(i) for i in indices}
+            return {i: p.amplitude(i) * p.boost for i in indices}
         # Decay denotes the endpoint fraction, independent of window width.
         # Normalize the squared coefficient budget across all selected writers.
         weights = {}
@@ -1722,7 +1728,7 @@ class RavenSearch(Raven):
             if getattr(self, "stream_fit", None)
             else sum(w * w for w in weights.values()) ** 0.5
         )
-        return {i: p.strength * w / norm for i, w in weights.items()}
+        return {i: p.strength * w / norm * p.boost for i, w in weights.items()}
 
     @torch.no_grad()
     def modify_model(self, ctx, parameters):
@@ -1743,6 +1749,9 @@ class RavenSearch(Raven):
             raise ValueError("Unknown Raven preservation or ranking")
         if p.preservation != "native" and not self.settings.ara:
             raise ValueError("Writer preservation requires ARA calibration")
+        if p.boost not in raven_options.BOOSTS:
+            raise ValueError("Unsupported Raven strength multiplier")
+        self.edit_cap = self.settings.max_relative_norm * p.boost
         self.preservation = p.preservation
         shared = self.bases[p.source][:, : p.rank]
         self.basis = shared
@@ -1798,6 +1807,7 @@ class RavenSearch(Raven):
                         raven_options.protect(self.ara, p, write)
                     if hasattr(write.module, "matrix"):
                         write.module.preservation = p.preservation
+                        write.module.edit_cap = self.edit_cap
                 ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
                 if ratio:
                     self.factors[i] = coeff, ratio
@@ -1806,10 +1816,10 @@ class RavenSearch(Raven):
                         k = i - p.center + len(profile) // 2
                         target = profile[max(0, min(k, len(profile) - 1))]
                         # Interpolate in log norm before the inherited safety cap.
-                        amount *= (target / ratio) ** p.profile_mix
-                    self.amounts[i] = min(
-                        amount, self.settings.max_relative_norm / ratio
-                    )
+                        amount *= (
+                            target / ratio
+                        ) ** p.profile_mix * p.boost**p.profile_mix
+                    self.amounts[i] = min(amount, self.edit_cap / ratio)
                     slots = [
                         i if w.kind == "attention" else i + self.ara.offset
                         for w in writes
@@ -1852,7 +1862,7 @@ class RavenSearch(Raven):
                 updated - base,
                 self.preservation,
                 write.coeff,
-                self.settings.max_relative_norm,
+                self.edit_cap,
             )
         if self.preservation != "native":
             rounded = updated.to(w.dtype)
@@ -2441,6 +2451,15 @@ class RavenSearch(Raven):
                 yield candidate
                 if len(rows) >= budget:
                     break
+            if self.settings.explore_strength:
+                for parent, params in islice(
+                    raven_options.stronger(rows), 2 * len(raven_ara.ARMS)
+                ):
+                    yield (
+                        "strength_control",
+                        parent["trial"],
+                        Parameters.from_dict(params),
+                    )
             if (
                 self.settings.explore_preservation
                 and self.settings.ara
@@ -2487,6 +2506,9 @@ class RavenSearch(Raven):
                         ara_ranking=p.ranking or self.settings.ara_ranking,
                         weights_sha256=digest,
                     )
+                )
+                report["full_compliance_trials"] = raven_options.perfect_trials(
+                    rows, max_kld
                 )
                 ranked = eligible()
                 report["winner"] = ranked[0] if ranked else None

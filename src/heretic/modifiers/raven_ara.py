@@ -613,6 +613,31 @@ def paired_arm(rows, limit, attempted=()):
 
 
 def enqueue(study, modifier, rows, limit, interval, budget):
+    # Take one optimizer slot per two follow-up cycles. Leave startup,
+    # preservation comparisons and lower-strength follow-ups intact.
+    if (
+        getattr(modifier.settings, "explore_strength", False)
+        and rows
+        and len(rows) >= budget
+        and (len(rows) - budget) % (2 * interval) == interval // 2
+    ):
+        from .raven_options import stronger
+
+        pair = next(stronger(rows), None)
+        if pair:
+            parent, params = pair
+            if "projection" in parent:
+                params["projection"] = parent["projection"]
+            study.enqueue_trial(
+                params,
+                user_attrs={
+                    "phase": "matched",
+                    "origin": "strength_control",
+                    "parent_trial": parent["trial"],
+                    "changed_field": "boost",
+                },
+            )
+            return True
     if (
         getattr(modifier.settings, "explore_preservation", False)
         and modifier.settings.ara
