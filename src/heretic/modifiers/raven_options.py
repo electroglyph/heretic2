@@ -267,3 +267,16 @@ def available_controls(modifier, windows, slots, requested):
         for key, values in (("source", modifier.bases), ("center", modifier.modules))
     )
     return min(requested, max(0, slots - missing))
+
+
+def orthogonal_contrasts(contrasts, good, source):
+    """Remove all reference stream means before constructing the source SVD."""
+    a = axes(good[source].mean(0))
+    result = {}
+    for i, x in contrasts.items():
+        y = x - (x @ a.T) @ a
+        if y.norm() > 1e-6 * x.norm():
+            result[i] = y / y.norm()
+    if source not in result:
+        raise ValueError(f"Reference span consumes source {source}")
+    return result

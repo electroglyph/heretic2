@@ -283,8 +283,9 @@ class Calibration:
         blocks = []
         initial = coeff
         projectors = {}
-        if projections is None and getattr(params, "preservation", "native").startswith(
-            ("input", "dual")
+        if projections is None and (
+            getattr(settings, "project_reference_inputs", False)
+            or getattr(params, "preservation", "native").startswith(("input", "dual"))
         ):
             from functools import partial
 

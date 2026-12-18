@@ -1461,8 +1461,8 @@ def test_ara_winner_drives_adaptive_fit():
     ) == (2, "ffn")
 
 
-@pytest.mark.parametrize("ara", [False, True])
-def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
+@pytest.mark.parametrize("ara,project", [(False, False), (True, False), (True, True)])
+def test_parallel_local_fractions_with_guard_and_all_input_fits(ara, project):
     class VaryingStreams(GuardedHybrid):
         def get_logits(self, prompts):
             self.model(
@@ -1508,7 +1508,18 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
         update={"dataset": "extra"}
     )
     mod.settings.explore_preservation = ara
+    mod.settings.project_reference_inputs = project
+    mod.settings.orthogonalize_sources = project
+    mod.settings.clip_residuals = project
     mod.init(ctx)
+    if project:
+        for i, basis in mod.bases.items():
+            assert (mod.ara.tensors[f"ara.reference.{i}"] @ basis).abs().max() < 1e-5
+        for (i, ridge), gate in mod.stream_fit.gates.items():
+            panel = mod.ara.inputs("attention", "preservation", i)[:, -1]
+            assert (panel @ gate.T).abs().max() < 1e-5
+            scaled, _ = mod.stream_fit.scaled[i, ridge]
+            assert (panel.double() @ scaled.T).abs().max() < 1e-5
     peak = mod.stream_fit.peak
     params = dict(mod.nominees[0]["parameters"], source=peak, center=2, left=1, right=1)
     if ara:

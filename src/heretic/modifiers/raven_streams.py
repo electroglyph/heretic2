@@ -68,7 +68,7 @@ class StreamFit:
             peak
         ].double()
 
-    def fit_scaled_inputs(self, i, x, n_good, ridge):
+    def fit_scaled_inputs(self, i, x, n_good, ridge, *, project=None):
         """One balanced solve for the binary gate and all peak displacements."""
         sites = x.size(1) if x.ndim == 3 else 1
         x = x.reshape(-1, x.shape[-1]).double()
@@ -81,6 +81,9 @@ class StreamFit:
         y[n::sites, 0] = 1
         y[n::sites, 1:] = self.displacements.flatten(1)
         coef = fit_coefficients(normalized, y, n, ridge * x.shape[1] / len(x)) / rms
+        # Undoing channel scaling can reintroduce protected components.
+        if project is not None:
+            coef = project(coef)
         # Cache the small regularized cross-product for reduced-rank regression.
         z = y[n::sites, 1:]
         gram = z.T @ (x[n::sites] @ coef[1:].T)

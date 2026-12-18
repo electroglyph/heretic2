@@ -188,6 +188,8 @@ class Settings(RavenSettings):
     explore_preservation: bool = False
     preservation_budget: NonNegativeInt = 0
     clip_residuals: bool = False
+    project_reference_inputs: bool = False
+    orthogonalize_sources: bool = False
     ara: bool = False
     ara_examples: PositiveInt = 64
     ara_ranking: Literal["power", "load", "efficiency", "gain"] = "power"
@@ -316,6 +318,12 @@ class RavenSearch(Raven):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        if cfg.project_reference_inputs and (
+            not cfg.ara or cfg.preservation_prompts is None or projection_prompts
+        ):
+            raise ValueError(
+                "Reference projection requires ARA preservation prompts and no second projection panel"
+            )
         self.ara = raven_ara.Calibration(model, self.modules) if cfg.ara else None
         if "screen_windows" not in cfg.model_fields_set and attention_streams(
             model, self.modules
@@ -422,12 +430,21 @@ class RavenSearch(Raven):
             if streams and target_geometry != "centroid":
                 raise ValueError("Distribution targets require single-stream residuals")
             for source in sources:
+                if cfg.orthogonalize_sources:
+                    directions = raven_options.orthogonal_contrasts(
+                        contrasts, rg, source
+                    )
                 if streams:
                     if source not in contrasts:
                         raise ValueError(
                             f"No usable stream contrast at source layer {source}"
                         )
-                    self.bases[source] = stream_basis(contrasts[source], cfg.rank)
+                    self.bases[source] = stream_basis(
+                        directions[source]
+                        if cfg.orthogonalize_sources
+                        else contrasts[source],
+                        cfg.rank,
+                    )
                 else:
                     i, basis, target = source_targets(
                         rg, rb, cfg.rank, source, directions, geometry=target_geometry
@@ -590,6 +607,12 @@ class RavenSearch(Raven):
                     if projection_prompts
                     else None
                 )
+                if cfg.project_reference_inputs:
+                    project = InputProjection(
+                        self.ara.inputs("attention", "preservation", i)[:, -1]
+                    )
+                    if streams:
+                        x = project(x)
                 for ridge in self.ridges:
                     if streams:
                         stream = self.stream_fit
@@ -605,10 +628,20 @@ class RavenSearch(Raven):
                                     :, : mode + 1
                                 ].flatten(0, 1)
                                 stream.protected_gates[mode, ridge, i] = (
-                                    stream.fit_gate(i, x, len(g), ridge, extra)
+                                    stream.fit_gate(
+                                        i,
+                                        x,
+                                        len(g),
+                                        ridge,
+                                        project(extra)
+                                        if project is not None
+                                        else extra,
+                                    )
                                 )
                         if self.stream_fit.peak is not None:
-                            self.stream_fit.fit_scaled_inputs(i, x, len(g), ridge)
+                            self.stream_fit.fit_scaled_inputs(
+                                i, x, len(g), ridge, project=project
+                            )
                         continue
                     fit = (
                         projected_fit(project, g, b, design_targets, ridge)
