@@ -3,6 +3,7 @@
 
 import unittest
 
+import pytest
 import torch
 import torch.linalg as LA
 
@@ -61,3 +62,90 @@ class LowRankEquivalenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_standalone_installed_objective(monkeypatch, preserve, tmp_path):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from peft import PeftModel
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from heretic.model import Model
+    from heretic.modifiers import ara
+
+    torch.manual_seed(7)
+    model = Model.__new__(Model)
+    model.model = LlamaForCausalLM(
+        LlamaConfig(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=12,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            attention_bias=True,
+        )
+    ).eval()
+    stock = deepcopy(model.model)
+    ctx = SimpleNamespace(
+        get_model=lambda: model, load_prompts=lambda spec: [[1, 2], [3, 4], [5, 6]]
+    )
+    model.generate = lambda prompts, **kw: model.model(torch.tensor(prompts))
+    settings = SimpleNamespace(seed=7, batch_size=3)
+    model.settings = settings
+    adapter = ara.ARA(
+        settings,
+        ara.Settings(
+            lora_rank=2,
+            n_optimization_steps=1,
+            max_iter=4,
+            preserve_row_magnitudes=preserve,
+        ),
+    )
+    with torch.no_grad():
+        adapter.init(ctx)
+    layer = model.get_layer_modules(0)["attn.o_proj"][0]
+    x = torch.randn(6, 8)
+    y = layer(x).detach()
+    adapter.good_module_io[0]["attn.o_proj"][0] = (x, y)
+    adapter.bad_module_io[0]["attn.o_proj"][0] = (x + 1, layer(x + 1).detach())
+    loss, step = ara.ara_loss, ara.LBFGS.step
+    predicted = []
+
+    def record(g, b, ng, nb, p):
+        if ng.shape == y.shape and torch.equal(g, y):
+            predicted.append(ng.detach())
+        return loss(g, b, ng, nb, p)
+
+    def finish(opt, closure):
+        result = step(opt, closure)
+        closure()
+        return result
+
+    monkeypatch.setattr(ara, "ara_loss", record)
+    monkeypatch.setattr(ara.LBFGS, "step", finish)
+    adapter.modify_model(ctx, ara.Parameters(0, 1, 1.0, 1.0, 0.0, 1))
+    assert not torch.allclose(layer(x), y)
+    torch.testing.assert_close(layer(x), predicted[-1])
+    model.model.save_pretrained(tmp_path)
+    merged = PeftModel.from_pretrained(stock, tmp_path).merge_and_unload()
+    torch.testing.assert_close(
+        merged.model.layers[0].self_attn.o_proj(x), predicted[-1]
+    )
+    from heretic.modifiers import raven_ara
+
+    outputs = raven_ara._outputs(model)
+    w = layer.base_layer.weight
+    original = w.detach().clone()
+    modifier = SimpleNamespace(snapshots={w: original})
+    with torch.no_grad():
+        native = original * 1.5
+        expected = torch.nn.functional.linear(x, native, layer.base_layer.bias)
+        for f in (0.25, 0.75, 1.0, 0.0):
+            w.copy_(native)
+            raven_ara._mix_weights(modifier, model, dict(outputs), f)
+            torch.testing.assert_close(layer(x), torch.lerp(expected, predicted[-1], f))
+        w.copy_(original)
+    model._zero_lora_weights()
+    torch.testing.assert_close(layer(x), y)

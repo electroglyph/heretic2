@@ -840,6 +840,7 @@ def standalone_adapter(modifier, ctx, ara):
     training = base.training
     batch = model.settings.batch_size
     missing = object()
+    old_stock = getattr(model, "dora_stock", {})
     config = getattr(model, "peft_config", missing)
     try:
         with torch.inference_mode(False), torch.no_grad():
@@ -859,6 +860,7 @@ def standalone_adapter(modifier, ctx, ara):
             vars(model).pop("peft_config", None)
         else:
             model.peft_config = config
+        model.dora_stock = old_stock
         base.train(training)
         for p, flag in flags:
             p.requires_grad_(flag)
@@ -876,10 +878,42 @@ def _blend(modifier, ctx, native, outputs, fraction):
     # stock, never the previous mixture. Scale only one factor of each LoRA.
     modifier.modify_model(ctx, modifier.parameters_class.from_dict(native))
     with torch.no_grad():
-        for w, base in modifier.snapshots.items():
+        _mix_weights(modifier, ctx.get_model(), dict(outputs), fraction)
+
+
+@torch.no_grad()
+def _mix_weights(modifier, model, outputs, fraction):
+    # Represent (1-f)R + f*S*(W+BA) with DoRA, where S is the fitted
+    # row scale. Factor out L=1-f+f*S so untouched bases stay untouched.
+    handled = set()
+    for layer, stock in model.dora_stock.items():
+        w = layer.base_layer.weight
+        magnitude = layer.lora_magnitude_vector["default"]
+        if hasattr(magnitude, "_cache_clear"):
+            magnitude._cache_clear()
+        if fraction == 0:
+            if w in modifier.snapshots:
+                magnitude.weight.copy_(w.norm(dim=1))
+            continue
+        b = layer.lora_B["default"].weight
+        a = layer.lora_A["default"].weight
+        full = outputs.pop(b)
+        base = modifier.snapshots.get(w, w).to(w.device, torch.float32)
+        scale = stock.float() / torch.addmm(base, full.float(), a.float()).norm(dim=1)
+        total = 1 - fraction + fraction * scale
+        ratio = (fraction * scale / total)[:, None]
+        if w in modifier.snapshots:
+            w.copy_(torch.lerp(w.float(), base, ratio))
+            handled.add(w)
+        b.copy_(full * ratio)
+        magnitude.weight.copy_(
+            total * torch.addmm(w.float(), b.float(), a.float()).norm(dim=1)
+        )
+    for w, base in modifier.snapshots.items():
+        if w not in handled:
             w.copy_(torch.lerp(w.float(), base.to(w.device, torch.float32), fraction))
-        for output, full in outputs:
-            output.copy_(full * fraction)
+    for output, full in outputs.items():
+        output.copy_(full * fraction)
 
 
 def _outputs(model):
@@ -912,6 +946,7 @@ def apply_finalist(modifier, ctx, ara, row):
         modifier.modify_model(
             ctx, modifier.parameters_class.from_dict(row["parameters"])
         )
+        _mix_weights(modifier, model, {}, 0)
 
 
 def search_standalone(

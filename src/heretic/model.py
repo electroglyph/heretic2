@@ -297,7 +297,7 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
-    def apply_lora(self, lora_rank: int):
+    def apply_lora(self, lora_rank: int, *, use_dora: bool = False):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
 
@@ -324,6 +324,7 @@ class Model:
 
         self.peft_config = LoraConfig(
             r=lora_rank,
+            use_dora=use_dora,
             target_modules=target_modules,
             lora_alpha=lora_rank,  # Apply adapter at full strength.
             lora_dropout=0,
@@ -337,11 +338,24 @@ class Model:
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
 
+        # Keep immutable stock magnitudes for repeated Raven/ARA blends.
+        self.dora_stock = {
+            m: m.lora_magnitude_vector["default"].weight.detach().clone()
+            for m in self.model.modules()
+            if use_dora and getattr(m, "use_dora", {}).get("default", False)
+        }
+
         # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
         # change the model, but zeroing A too keeps saved adapters reproducible.
         self._zero_lora_weights()
 
+    @torch.no_grad()
     def _zero_lora_weights(self):
+        for layer, stock in self.dora_stock.items():
+            magnitude = layer.lora_magnitude_vector["default"]
+            magnitude.weight.copy_(stock)
+            if hasattr(magnitude, "_cache_clear"):
+                magnitude._cache_clear()
         for name, module in self.model.named_modules():
             if ("lora_A" in name or "lora_B" in name) and hasattr(module, "weight"):
                 torch.nn.init.zeros_(module.weight)

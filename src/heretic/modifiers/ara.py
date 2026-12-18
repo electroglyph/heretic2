@@ -200,7 +200,9 @@ class ARA(Modifier[Parameters]):
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
-        model.apply_lora(self.settings.lora_rank)
+        model.apply_lora(
+            self.settings.lora_rank, use_dora=self.settings.preserve_row_magnitudes
+        )
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         layer_count = len(ctx.get_model().get_layers())
@@ -389,9 +391,15 @@ class ARA(Modifier[Parameters]):
                     # per processed weight) and can easily consume tens of GB of VRAM,
                     # causing out-of-memory errors during the subsequent evaluation.
                     optimizer.zero_grad(set_to_none=True)
+                    if self.settings.preserve_row_magnitudes:
+                        magnitude = module.lora_magnitude_vector["default"]
+                        if hasattr(magnitude, "_cache_clear"):
+                            magnitude._cache_clear()
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
         fast_path = model.reset_model()
         if not fast_path:
-            model.apply_lora(self.settings.lora_rank)
+            model.apply_lora(
+                self.settings.lora_rank, use_dora=self.settings.preserve_row_magnitudes
+            )
