@@ -2100,6 +2100,35 @@ class RavenSearch(Raven):
                     yield "ridge", replace(p, ridge=ridge)
         yield from spans
 
+    def primary_axis_probe(self, p):
+        """Bisect the angle between the full request and its first axis.
+
+        Preserve the squared coefficient budget before ARA fitting and norm
+        caps. The actual edit still requires an independent KL measurement.
+        """
+        if (
+            self.stream_fit is not None
+            or p.rank < 2
+            or p.local_fraction
+            or p.profile_mix
+        ):
+            return None
+        primary = secondary = 0.0
+        for layer, amount in self.window_amounts(p).items():
+            coeff = self.coefficients_for(p, layer).double()
+            primary += amount**2 * float(coeff[0].square().sum())
+            secondary += (amount * p.secondary) ** 2 * float(coeff[1:].square().sum())
+        if not (primary > 0 and secondary > 0 and math.isfinite(primary + secondary)):
+            return None
+        cosine = math.sqrt(primary / (primary + secondary))
+        if not cosine:
+            return None
+        ratio = p.secondary * cosine / (1 + cosine)
+        strength = p.strength * math.sqrt((1 + cosine) / 2) / cosine
+        if not 0.125 <= ratio <= 4 or not 0.0625 <= strength <= 8:
+            return None
+        return replace(p, strength=strength, secondary=ratio)
+
     def _span_probes(self, p):
         layers = sorted(self.window_amounts(p))
         if len(layers) < 2:

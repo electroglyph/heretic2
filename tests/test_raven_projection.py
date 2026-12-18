@@ -90,3 +90,26 @@ def test_measured_strength_uses_only_matching_edits():
         {**b, "parameters": {**b["parameters"], "rank": 1}},
     ):
         assert estimate(a, other, 0.03) is None
+
+
+def test_primary_axis_bisector_preserves_requested_norm():
+    from dataclasses import replace
+
+    from heretic.modifiers.raven_search import Parameters, RavenSearch
+
+    p = Parameters(1, 0.05, 2, 1, 0, 1, 1.0, 1.0, 1.0, 1.0)
+    x = torch.tensor([[3.0, 0.0], [0.0, 4.0]], dtype=torch.float64)
+    model = SimpleNamespace(
+        stream_fit=None,
+        window_amounts=lambda p: {1: p.strength},
+        coefficients_for=lambda p, i: x,
+    )
+    q = RavenSearch.primary_axis_probe(model, p)
+    y = q.strength * torch.stack([x[0], x[1] * q.secondary])
+    z = x.clone()
+    z[1].zero_()
+    torch.testing.assert_close(x.norm(), y.norm())
+    torch.testing.assert_close((x * y).sum() / x.norm(), (y * z).sum() / z.norm())
+    assert q.strength > p.strength
+    assert RavenSearch.primary_axis_probe(model, replace(p, rank=1)) is None
+    assert RavenSearch.primary_axis_probe(model, replace(p, strength=8.0)) is None
