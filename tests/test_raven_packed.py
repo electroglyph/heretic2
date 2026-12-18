@@ -230,3 +230,43 @@ def test_adaptive_guards_survive_packing_regression():
     guarded = displacement()
     writer.preservation = "native"
     assert guarded < displacement()
+
+
+def test_hybrid_cap_accounts_for_cross_term_and_half_rounding():
+    from heretic.modifiers.raven_packed import _hybrid_scales
+
+    codes = torch.ones(1, 1, 128)
+    offset = torch.zeros_like(codes)
+    offset[..., :8] = 1
+    scales = torch.ones(1, 1)
+    limit = torch.tensor(3.01)
+    for sign in (-1, 1):
+        update = _hybrid_scales(codes, scales, offset, sign * scales, limit)
+        step = update.float() - scales
+        norm = (offset + codes * step[..., None]).norm()
+        assert update.dtype == torch.float16
+        assert 0.98 * limit < norm <= limit
+        assert step.sign() == sign
+        assert (codes * step[..., None]).norm() > limit - offset.norm()
+
+
+def test_hybrid_ridge_uses_validation_and_replays_without_selector():
+    from heretic.modifiers.raven_packed import _fit
+
+    gen = torch.Generator().manual_seed(93)
+    codes = torch.ones(2, 1, 128)
+    scales = torch.ones(2, 1)
+    x = torch.randn(8, 128, generator=gen)
+    probe = torch.randn(4, 128, generator=gen)
+    delta = codes * 0.1
+    args = (codes, scales, codes, delta, x, delta.flatten(1) @ x.T)
+    limit = torch.tensor(5.0)
+    for ridge in (0.01, 4.0):
+        expected = _fit(*args, ridge, limit, "hybrid")
+        target = probe @ (codes * expected[..., None] - codes).flatten(1).T
+        stats = {}
+        fitted = _fit(
+            *args, 0.1, limit, "hybrid", validation=(probe, target), stats=stats
+        )
+        assert stats["hybrid_ridge"] == ridge
+        assert torch.equal(fitted, expected)

@@ -124,17 +124,80 @@ def bounded_fit(codes, scales, change, delta, limit):
     return scales.half()
 
 
-def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
+def _hybrid_scales(codes, scales, offset, change, limit):
+    """Intersect the scale step with the norm ball around the original weights."""
+    mass = codes.square().sum(-1)
+    cross = (codes * offset).sum(-1)
+    offset_sq = offset.square().sum()
+    a = (mass * change.square()).sum()
+    b = (cross * change).sum()
+    slack = (limit.square() - offset_sq).clamp_min(0)
+    root = (b.square() + a * slack).sqrt()
+    # Avoid cancellation when the scale update points outward.
+    factor = torch.where(
+        b > 0, slack / (root + b).clamp_min(1e-30), (root - b) / a.clamp_min(1e-30)
+    ).clamp(0, 1)
+    for _ in range(12):
+        updated = (scales + factor * change).half()
+        step = updated.float() - scales
+        size_sq = offset_sq + ((mass * step + 2 * cross) * step).sum()
+        if size_sq <= limit.square():
+            return updated
+        factor = factor * 0.99
+    return scales.half()
+
+
+def _fit(
+    codes,
+    scales,
+    base,
+    delta,
+    x,
+    desired,
+    ridge,
+    limit,
+    method,
+    *,
+    validation=None,
+    stats=None,
+):
     """Regress the remaining output error after any trit changes."""
     design = torch.bmm(codes.transpose(0, 1), x.view(len(x), -1, 128).permute(1, 2, 0))
     design = design.permute(1, 2, 0).contiguous()
     gram = design.transpose(1, 2) @ design
     diag = gram.diagonal(dim1=1, dim2=2)
-    diag.add_(ridge * diag.mean(1, keepdim=True).clamp_min(1e-12))
+    penalty = diag.mean(1, keepdim=True).clamp_min(1e-12)
     if method == "hybrid":
         offset = codes * scales[..., None] - base
         desired = desired - offset.flatten(1) @ x.T
     rhs = design.transpose(1, 2) @ desired.unsqueeze(-1)
+    if method == "hybrid":
+        # Share the fit across ridges. Rank decoded binary16 responses on
+        # the writer's own probes so direct and joint replay agree.
+        original = diag.clone()
+        best = None
+        candidates = (
+            (ridge,)
+            if validation is None
+            else dict.fromkeys((ridge, ridge / 10, ridge * 10, ridge * 40, ridge * 160))
+        )
+        for value in candidates:
+            diag.copy_(original + value * penalty)
+            change = torch.linalg.solve(gram, rhs).squeeze(-1).maximum(-scales)
+            updated = _hybrid_scales(codes, scales, offset, change, limit)
+            if validation is None:
+                return updated
+            probe, target = validation
+            actual = codes * updated[..., None] - base
+            loss = float((probe @ actual.flatten(1).T - target).square().sum())
+            if not math.isfinite(loss):
+                raise ValueError("Nonfinite hybrid probe error")
+            if best is None or loss < best[0]:
+                best = loss, value, updated
+        if stats is not None:
+            stats["hybrid_ridge"] = best[1]
+        return best[2]
+    diag.add_(ridge * penalty)
     if method == "balanced_scales":
         ratio = desired.square().sum() / delta.square().sum().clamp_min(1e-20)
         diag.add_(ratio * codes.square().sum(-1))
@@ -144,9 +207,6 @@ def _fit(codes, scales, base, delta, x, desired, ridge, limit, method):
     change = (scales + change).clamp_min(0) - scales
     if method == "bounded_scales":
         return bounded_fit(codes, scales, change, delta, limit)
-    if method == "hybrid":
-        # Triangle inequality bounds the complete write, including the trits.
-        limit = (limit - offset.norm()).clamp_min(0)
     factor = (limit / (codes * change[..., None]).norm().clamp_min(1e-20)).clamp_max(1)
     updated = (scales + factor * change).half()
     if not updated.isfinite().all():
@@ -178,15 +238,19 @@ def project(
     limit = cap * base.norm()
     automatic = method in selectors(ridges)
     options = (*ridges, "stochastic", "hybrid") if automatic else (method,)
-    if automatic:
+    validation = None
+    hybrid_stats = {}
+    if automatic or (
+        method == "hybrid"
+        and getattr(writer, "probes", None) is not None
+        and len(writer.probes)
+    ):
         if writer.probes is None or not len(writer.probes):
             raise ValueError("Packed selection requires independent validation inputs")
         probe = m.rotate(writer.probes.to(base.device))
-        request = (
-            probe @ delta.flatten(1).T
-            if probe_residual is None
-            else probe_residual.to(probe)
-        )
+        target = probe @ delta.flatten(1).T
+        validation = probe, target
+        request = target if probe_residual is None else probe_residual.to(probe)
         energy = request.square().sum(1)
         valid = energy > 0
     if any(name in ridges or name == "hybrid" for name in options):
@@ -213,7 +277,19 @@ def project(
             trits = rounded
         if name in ridges or name == "hybrid":
             ridge = ridges["scales"] if name == "hybrid" else ridges[name]
-            d = _fit(trits, scales, base, delta, x, desired, ridge, 0.999 * limit, name)
+            d = _fit(
+                trits,
+                scales,
+                base,
+                delta,
+                x,
+                desired,
+                ridge,
+                0.999 * limit,
+                name,
+                validation=validation,
+                stats=hybrid_stats,
+            )
         elif name in ("stochastic", "nearest"):
             d = scales.half()
         else:
@@ -223,7 +299,7 @@ def project(
                 if name not in ridges or not 0 < scale_fraction < 1:
                     raise ValueError("Invalid packed scale interpolation")
                 d = torch.lerp(scales, d.float(), scale_fraction).half()
-            return trits, d, {"selected": name}
+            return trits, d, {"selected": name, **hybrid_stats}
         actual = trits * d[..., None] - base
         predicted = probe @ actual.flatten(1).T
         if responses is not None:
@@ -261,7 +337,7 @@ def project(
         if best is None or key < best[0]:
             best = key, name, trits, d
     _, selected, trits, d = best
-    stats = {"selected": selected, "candidates": results}
+    stats = {"selected": selected, "candidates": results, **hybrid_stats}
     if fractions:
         stats["scale_fractions"] = fractions
     return trits, d, stats
