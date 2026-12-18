@@ -198,8 +198,10 @@ class Settings(RavenSettings):
     ara_iterations: PositiveInt = 20
     ara_reference_correction: bool = Field(
         default=True,
-        description="Reduce benign responses after the native attention-only ARA "
-        "fit. The correction can use columns outside the initial sparse fit.",
+        description="Correct the attention writer in native attention-only and "
+        "combined ARA fits and in row-normalized combined fits. Native pairs "
+        "use validation probes to limit the correction. The correction can "
+        "use columns outside the initial sparse fit.",
     )
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False

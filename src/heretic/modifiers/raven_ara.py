@@ -53,6 +53,23 @@ def correct_reference_response(coeff, references, targets, ridge):
     return corrected
 
 
+def calibrated_correction(coeff, corrected, probes, count):
+    """Minimize reference energy plus target drift on separate calibration rows."""
+    if probes is None or not count or len(probes) != 2 * count:
+        return coeff, 0.0
+    # Calibration stores reference rows first, then an equal number of targets.
+    # Only the attention branch moves, so its drift is also the joint drift
+    # on frozen inputs. Leave the FFN coefficients untouched.
+    delta = corrected - coeff
+    motion = probes @ delta.T
+    reference = probes[:count] @ coeff.T
+    gain = -(reference * motion[:count]).sum() / motion.square().sum().clamp_min(1e-20)
+    if not torch.isfinite(gain):
+        raise ValueError("Nonfinite ARA correction gain")
+    gain = gain.clamp(0, 1)
+    return coeff + gain * delta, float(gain)
+
+
 def _ffn(block, attention):
     if hasattr(attention, "matrix"):
         return type(attention)(block.ffn_down)
@@ -391,17 +408,33 @@ class Calibration:
                 fitted = projectors[kind](fitted)
             # A dense post-fit correction would violate an explicit column
             # projection or change a constrained local-axis energy fraction.
+            preservation = getattr(params, "preservation", "native")
+            combined = params.ara == "combined"
             if (
-                params.ara == "attention"
+                kind == "attention"
                 and getattr(settings, "ara_reference_correction", True)
                 and projections is None
                 and not params.local_fraction
-                and getattr(params, "preservation", "native") == "native"
+                and (preservation == "native" or (combined and preservation == "row"))
             ):
                 reference = self.inputs(kind, "good", i)
                 targets = self.inputs(kind, "bad", i)
-                fitted = correct_reference_response(fitted, reference, targets, params.ridge)
-                stats["reference_correction"] = True
+                corrected = correct_reference_response(fitted, reference, targets, params.ridge)
+                gain = 1.0
+                # Row restoration follows the correction and enforces its own
+                # cap. Native pairs use a separate calibration step instead.
+                if combined and preservation == "native":
+                    probes = (
+                        getattr(attention, "probes", None)
+                        if self.packed
+                        else self.tensors.get(f"ara.attention.validation.{i}")
+                    )
+                    corrected, gain = calibrated_correction(
+                        fitted, corrected, probes, getattr(settings, "probe_per_group", 0)
+                    )
+                fitted = corrected
+                stats["reference_correction"] = gain > 0
+                stats["correction_gain"] = gain
                 stats["corrected_columns"] = int(fitted.ne(0).any(0).sum())
             stats["ranking"] = getattr(params, "ranking", "") or settings.ara_ranking
             stats["reference_rows"] = len(good)

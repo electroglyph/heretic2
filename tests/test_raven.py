@@ -1707,7 +1707,12 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
             assert mod.ara_metrics()
             for stats in mod.ara_metrics().values():
                 assert stats["columns"] == 1
-                assert bool(stats.get("reference_correction")) == (arm == "attention")
+                if stats["kind"] == "attention":
+                    assert 0 <= stats["correction_gain"] <= 1
+                    if arm == "attention":
+                        assert stats["correction_gain"] == 1
+                else:
+                    assert "correction_gain" not in stats
                 assert stats["loss"] <= stats["initial_loss"]
                 assert stats["relative_norm"] <= mod.settings.max_relative_norm + 1e-7
         digest = mod._applied_digest()
@@ -2210,6 +2215,11 @@ def test_preservation_replay(model_type):
         )
         mod.modify_model(ctx, p)
         digest = mod._applied_digest()
+        for write in mod.edits.values():
+            expected = mode in ("native", "row") and write.kind == "attention"
+            assert ("correction_gain" in write.diagnostics) == expected
+            if expected and mode == "row":
+                assert write.diagnostics["correction_gain"] == 1
         for w, base in mod.snapshots.items():
             if mode in ("slice", "row", "dual_row", "input_row"):
                 torch.testing.assert_close(w.norm(dim=1), base.norm(dim=1))
@@ -2769,3 +2779,21 @@ def test_ara_reference_correction_matches_calibration_solve():
     assert torch.equal(fitted, expected)
     torch.testing.assert_close(y.float() @ fitted.T, y.float() @ c.T, atol=2e-6, rtol=1e-5)
     assert (x.float() @ fitted.T).norm() < (x.float() @ c.T).norm()
+
+
+def test_joint_reference_correction_balances_target_drift_and_benign_energy():
+    from heretic.modifiers.raven_ara import calibrated_correction
+
+    coeff = torch.tensor([[1., 0.]])
+    corrected = torch.tensor([[1., -1.]])
+    probes = torch.tensor([[1., 1.], [0., 1.]])
+    adjusted, gain = calibrated_correction(coeff, corrected, probes, 1)
+    assert gain == .5
+    torch.testing.assert_close(adjusted, torch.tensor([[1., -.5]]))
+    for missing in (None, probes[:1], probes * 0):
+        adjusted, gain = calibrated_correction(coeff, corrected, missing, 1)
+        assert gain == 0 and torch.equal(adjusted, coeff)
+    for sign, expected in [(1, 1), (-1, 0)]:
+        rows = torch.tensor([[2., sign], [0., 0.]])
+        _, gain = calibrated_correction(coeff, corrected, rows, 1)
+        assert gain == expected
