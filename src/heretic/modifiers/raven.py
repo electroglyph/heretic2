@@ -225,6 +225,16 @@ def attention_streams(model, modules):
     return connections
 
 
+def deployed_weight(module, updated):
+    """Use the writer's storage projection for both metrics and inference."""
+    project = getattr(module, "raven_project", None)
+    if project is None:
+        return updated.to(module.weight.dtype)
+    if not torch.isfinite(updated).all():
+        raise ValueError("Nonfinite Raven update before storage projection")
+    return project(updated)
+
+
 def writers(model):
     found = {}
     for i, layer in enumerate(model.get_layers()):
@@ -543,7 +553,8 @@ class Raven(Modifier[Parameters]):
         self.snapshots[w] = w.detach().to("cpu", copy=True)
         updated = torch.addmm(
             w.float(), self.basis.to(w.device), coefficients.to(w.device), alpha=amount
-        ).to(w.dtype)
+        )
+        updated = deployed_weight(self.modules[i], updated)
         if not torch.isfinite(updated).all():
             raise ValueError(f"Nonfinite Raven weight at layer {i}")
         w.copy_(updated)

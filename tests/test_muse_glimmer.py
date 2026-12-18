@@ -66,3 +66,93 @@ def test_glimmer_expands_all_formats_across_shards(tmp_path):
         tensors["value.weight"].view(2, 32), first["value.weight"].view(2, 32) * scale.T
     )
     assert torch.equal(tensors["norm.weight"], first["norm.weight"])
+
+
+def test_group_fit_keeps_zero_edits_and_recovers_small_shifts():
+    from heretic.muse_glimmer import _fit_groups
+
+    packed = torch.full((2, 256), 0xE2, dtype=torch.uint8)
+    scale = torch.full((2, 2), 0.125, dtype=torch.float16)
+    offset = torch.full_like(scale, -7.5)
+    target = (torch.tensor([2.0, 14.0]).repeat(2, 256) - 7.5) * 0.125
+    target[1, :256] += 0.03125
+    fitted, codes, s, o = _fit_groups(target, packed, scale, offset)
+    assert torch.equal(codes, packed)
+    assert torch.equal(s, scale)
+    assert torch.equal(o[0], offset[0])
+    assert o[1, 0] == -7.25 and o[1, 1] == -7.5
+    assert torch.equal(fitted, target)
+
+
+def test_export_matches_raven_and_preserves_original_shards(tmp_path):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    import pytest
+
+    from heretic.modifiers.raven import Raven
+    from heretic.muse_glimmer import PackedGlimmer, _expand
+
+    for filename in (
+        "config.json",
+        "generation_config.json",
+        "packed_quant_config.json",
+        "qat_quantization_spec.json",
+        "processor_config.json",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "chat_template.jinja",
+        "LICENSE",
+        "USAGE_POLICY.md",
+    ):
+        (tmp_path / filename).write_text(filename)
+    tensors = {
+        "text.weight_packed": torch.full((2, 128), 0xE2, dtype=torch.uint8),
+        "text.weight_scale": torch.full((2, 1), 0.125, dtype=torch.float16),
+        "text.weight_offset": torch.full((2, 1), -7.5, dtype=torch.float16),
+        "vision.weight": torch.arange(32, dtype=torch.int8),
+    }
+    index = {}
+    for i, (key, value) in enumerate(tensors.items()):
+        index[key] = f"{i}.safetensors"
+        save_file({key: value}, tmp_path / index[key])
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+    originals = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    model = torch.nn.Module()
+    model.text = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+    model.text.weight.data.copy_(_expand("text.weight", tensors.get, index))
+    mod = SimpleNamespace(
+        modules={0: model.text},
+        factors={0: (torch.ones(1, 256), 1.0)},
+        settings=SimpleNamespace(max_relative_norm=0.4),
+        basis=torch.ones(2, 1),
+        snapshots={},
+    )
+    with ExitStack() as stack:
+        source = PackedGlimmer(tmp_path, model, stack)
+        Raven._apply(mod, 0, 0.03125)
+        scored = model.text.weight.detach().clone()
+        assert not source.edited
+        with torch.no_grad():
+            Raven.reset_model(mod, None)
+        source.record = True
+        Raven._apply(mod, 0, 0.03125)
+        assert torch.equal(scored, model.text.weight)
+        out = tmp_path / "export"
+        source.export(out, model, mod.snapshots)
+        assert all(
+            (tmp_path / name).read_bytes() == blob for name, blob in originals.items()
+        )
+        assert all(
+            (out / name).read_bytes() == blob
+            for name, blob in originals.items()
+            if name != index["text.weight_offset"]
+        )
+        assert (out / index["text.weight_offset"]).read_bytes() != originals[
+            index["text.weight_offset"]
+        ]
+        source.edited["text.weight_offset"].zero_()
+        with pytest.raises(RuntimeError, match="differs from scored"):
+            source.export(tmp_path / "broken", model, mod.snapshots)

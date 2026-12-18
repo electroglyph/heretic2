@@ -20,6 +20,7 @@ from heretic.modifiers import raven_ara, raven_options
 from heretic.modifiers.raven import (
     Raven,
     attention_streams,
+    deployed_weight,
     fit_coefficients,
     opening_score,
     residual_contrasts,
@@ -2021,8 +2022,8 @@ class RavenSearch(Raven):
                 write.coeff,
                 self.edit_cap,
             )
-        if self.preservation != "native":
-            rounded = updated.to(w.dtype)
+        rounded = deployed_weight(write.module, updated)
+        if self.preservation != "native" or hasattr(write.module, "raven_project"):
             write.diagnostics.update(
                 requested_relative_norm=float((updated - w.float()).norm())
                 / write.norm,
@@ -2030,9 +2031,7 @@ class RavenSearch(Raven):
                 stored_relative_norm=float((rounded.float() - w.float()).norm())
                 / write.norm,
             )
-            updated = rounded
-        else:
-            updated = updated.to(w.dtype)
+        updated = rounded
         if not updated.isfinite().all():
             raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
         response = self.ara.measure(
