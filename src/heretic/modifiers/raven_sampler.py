@@ -49,6 +49,10 @@ class RavenSampler(GPSampler):
                         if not _derived(t)
                     ]
                 )
+                # GPSampler writes relative parameters to the running trial.
+                # The filtered study has its own storage and trial IDs.
+                shadow.ask()
+                trial = shadow.get_trials(deepcopy=False, states=(TrialState.RUNNING,))[0]
                 study = shadow
         # Heretic disables gradients for model evaluation. GP fitting needs them on CPU.
         with torch.enable_grad():

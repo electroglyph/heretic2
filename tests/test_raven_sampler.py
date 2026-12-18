@@ -271,12 +271,16 @@ def test_pair_scores_excluded_from_gp(monkeypatch):
     observed = []
 
     def record(self, study, trial, space):
-        observed.extend(t.value for t in study.trials)
+        # Exercise the storage write even on Optuna versions without GP sharing.
+        study._storage.set_trial_system_attr(trial._trial_id, "proposal", "saved")
+        observed.extend(t.value for t in study.trials if t.state.is_finished())
         return {}
 
     monkeypatch.setattr(GPSampler, "sample_relative", record)
     sampler = RavenSearch.sampler_class(seed=1, n_startup_trials=1)
-    sampler.sample_relative(study, study.ask(), study.trials[0].distributions)
+    study.ask()
+    sampler.sample_relative(study, study.trials[-1], study.trials[0].distributions)
+    assert "proposal" not in study.trials[-1].system_attrs
     assert observed == [1.0]
     assert len(study.trials) == 3
 
