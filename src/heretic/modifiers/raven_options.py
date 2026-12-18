@@ -352,8 +352,10 @@ def orthogonal_contrasts(contrasts, good, source):
 
 
 BOOSTS = (1.0, 1.125, 1.25, 1.5, 2.0, 3.0, 4.0)
-# Keep the Optuna domain stable for replay. Choose steps on this grid.
-GAIN_GRID = tuple(i / 32 for i in range(16, 129))
+# Preserve the coarse exploration grid and its endpoints. Use finer binary
+# fractions for small steps and for bisecting measured brackets.
+_COARSE_GAINS = tuple(i / 32 for i in range(16, 129))
+GAIN_GRID = tuple(i / 256 for i in range(128, 1025))
 
 
 def _next_gain(history, perfect):
@@ -417,7 +419,8 @@ def _next_gain(history, perfect):
                 expected = previous["kl_divergence"] * (best / low) ** 2
                 if expected > 0:
                     step *= min(1, (expected / parent["kl_divergence"]) ** 0.5)
-    gains = [g for g in GAIN_GRID if best < g <= BOOSTS[-1]]
+    grid = GAIN_GRID if step < 1 / 32 or best not in _COARSE_GAINS else _COARSE_GAINS
+    gains = [g for g in grid if best < g <= BOOSTS[-1]]
     if gains:
         return parent, min(gains, key=lambda g: abs(g - best - step))
 

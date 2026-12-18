@@ -16,7 +16,8 @@ def selectors(ridges):
 
 
 def methods(ridges):
-    return (*selectors(ridges), *ridges, "stochastic", "hybrid")
+    calibrated = ("response_hybrid",) if "bounded_scales" in ridges else ()
+    return (*selectors(ridges), *ridges, "stochastic", "hybrid", *calibrated)
 
 
 def transfer_error(gains):
@@ -64,7 +65,10 @@ def projection_control(rows, ridges, limit):
         if len(chosen) == 1:
             observed.update(chosen)
     # Compare distinct mechanisms before repeating a ridge family.
-    for method in (*selectors(ridges)[1:], "stochastic", "hybrid", *ridges):
+    controls = (*selectors(ridges)[1:], "stochastic", "hybrid", "response_hybrid", *ridges)
+    for method in controls:
+        if method not in methods(ridges):
+            continue
         if method not in observed:
             return dict(parent["parameters"], projection=method), {
                 "phase": "matched",
@@ -214,6 +218,37 @@ def _fit(
     return updated
 
 
+def _response_hybrid(writer, base, scales, delta, u, v, ridges, cap, seed):
+    """Adjust the packing request while keeping the original probe goal fixed."""
+    probes = getattr(writer, "probes", None)
+    if probes is None or not len(probes):
+        raise ValueError("Response calibration requires validation inputs")
+    x = writer.matrix.rotate(probes.to(base.device))
+    target = x @ delta.flatten(1).T
+    norm = float(delta.norm())
+    ceiling = float(cap * base.norm()) / norm if norm else 1.0
+    best = None
+    errors = {}
+    # Keep the unchanged request first so ties reproduce ordinary hybrid.
+    for factor in (1.0, 0.9, 1.1, 1.2):
+        if factor > 1 and factor > ceiling:
+            continue
+        trits, d, stats = project(
+            writer, base, scales, delta if factor == 1 else delta * factor,
+            None if u is None else u * factor, v, "hybrid", ridges, cap, seed,
+        )
+        actual = trits * d[..., None] - base
+        error = float((x @ actual.flatten(1).T - target).square().sum())
+        if not math.isfinite(error):
+            raise ValueError("Nonfinite calibrated hybrid response")
+        errors[str(factor)] = error
+        if best is None or error < best[0]:
+            best = error, trits, d, stats, factor
+    _, trits, d, stats, factor = best
+    stats.update(selected="response_hybrid", response_factor=factor, response_errors=errors)
+    return trits, d, stats
+
+
 def project(
     writer,
     base,
@@ -231,6 +266,10 @@ def project(
     scale_fraction=1.0,
 ):
     """Evaluate candidate codes and binary16 scales. Encode only the selected pair."""
+    if method == "response_hybrid":
+        if scale_fraction != 1:
+            raise ValueError("Invalid packed scale interpolation")
+        return _response_hybrid(writer, base, scales, delta, u, v, ridges, cap, seed)
     m = writer.matrix
     codes = base.sign()
     if method == "stock":

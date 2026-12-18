@@ -2313,7 +2313,7 @@ def test_over_budget_strength_probes_and_full_hits():
     assert raven_ara.enqueue(study, mod, rows, .1, 2, 0)
     trial = study.ask()
     boosted = mod.suggest_parameters(ctx, trial)
-    assert boosted.to_dict() == dict(p, boost=1.03125)
+    assert boosted.to_dict() == dict(p, boost=1 + 1 / 256)
     assert trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
     rows.append(dict(rows[0], trial=2, parameters=boosted.to_dict(), compliance_rate=1.,kl_divergence=.1))
     assert not list(raven_options.stronger(rows))

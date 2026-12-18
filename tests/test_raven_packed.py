@@ -270,3 +270,51 @@ def test_hybrid_ridge_uses_validation_and_replays_without_selector():
         )
         assert stats["hybrid_ridge"] == ridge
         assert torch.equal(fitted, expected)
+
+
+def test_response_hybrid_compares_decoded_writes_to_original_request():
+    gen = torch.Generator().manual_seed(42)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen)
+
+    writer = SimpleNamespace(matrix=SimpleNamespace(rotate=lambda x: x),
+                             examples=rand(24, 512), probes=rand(8, 512))
+    base = rand(12, 4, 128).sign()
+    scales = torch.ones(12, 4)
+    u, v = rand(12, 2), rand(2, 512)
+    delta = (u @ v).view_as(base)
+    ridges = dict(RIDGES, bounded_scales=.1)
+    assert "response_hybrid" in methods(ridges)
+
+    def fit(name, factor=1.0):
+        return project(writer, base, scales, delta * factor, u * factor, v,
+                       name, ridges, .4, 7)
+
+    for size, factors in [(.2, [1., .9, 1.1, 1.2]), (.39, [1., .9])]:
+        u *= size * base.norm() / delta.norm()
+        delta = (u @ v).view_as(base)
+        goal = writer.probes @ delta.flatten(1).T
+        choices = {}
+        for factor in factors:
+            t, d, _ = fit("hybrid", factor)
+            out = writer.probes @ (t * d[..., None] - base).flatten(1).T
+            choices[factor] = float((out - goal).square().sum()), t, d
+        best = min(choices, key=lambda k: choices[k][0])
+        t, d, stats = fit("response_hybrid")
+        assert stats["response_factor"] == best
+        assert set(stats["response_errors"]) == set(map(str, factors))
+        assert torch.equal(t, choices[best][1]) and torch.equal(d, choices[best][2])
+        assert (t * d[..., None] - base).norm() <= .4 * base.norm()
+
+
+def test_response_hybrid_scheduled_after_ordinary_hybrid():
+    ridges = dict(RIDGES, bounded_scales=.1)
+    rows = [
+        dict(trial=i, parameters={"source": 1}, projection=method,
+             compliance_rate=.5, kl_divergence=.05)
+        for i, method in enumerate(("probe_fit", "probe_reconstruct", "stochastic", "hybrid"))
+    ]
+    params, attrs = projection_control(rows, ridges, .1)
+    assert params == dict(source=1, projection="response_hybrid")
+    assert attrs["parent_trial"] == 0

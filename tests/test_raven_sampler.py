@@ -175,7 +175,7 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
         return [p["boost"] for _, p in frontier(rows, 0.1)]
 
     assert gains(row(0)) == []
-    assert gains(row(39), row(18, source=1)) == [1.03125]
+    assert gains(row(39), row(18, source=1)) == [1 + 3 / 256]
     assert gains(row(37)) == [1.03125]
     assert gains(row(36)) == [1.0625]
     assert gains(row(30)) == [1.125]
@@ -186,11 +186,12 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
     assert (
         gains(row(30), row(32, 1.125, 0.9))[0] < gains(row(30), row(32, 1.125, 0.13))[0]
     )
-    assert gains(row(30), row(39, 1.125)) == [1.15625]
+    assert gains(row(30), row(39, 1.125)) == [1.125 + 4 / 256]
     assert gains(row(39, 2.0, source=2)) == []
     assert gains(row(30), row(40, 1.125, 0.1)) == [1.0625]
     assert gains(row(30), row(40, 1.125, 0.099)) == []
-    assert not list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
+    fine = list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
+    assert [p["boost"] for _, p in fine] == [1.015625]
 
 
 def test_offline_measured_sequence_reacts_to_results_and_replays():
@@ -328,3 +329,19 @@ def test_discovery_survives_busy_control_queue():
     sources = [r["parameters"]["source"] for r in rows if r["phase"] == "coverage"]
     assert len(sources) == len(set(sources)) == 12
     assert 0 not in sources
+
+
+def test_fine_gain_bisects_narrow_brackets_and_stops_at_resolution():
+    from heretic.modifiers.raven_options import frontier
+
+    def row(tick, rate):
+        return dict(trial=tick, parameters=dict(boost=1 + tick / 256),
+                    compliance_rate=rate, kl_divergence=.11)
+
+    def gains(*rows):
+        return [p["boost"] for _, p in frontier(rows, .1)]
+
+    assert gains(row(0, .99), row(2, 1)) == [1 + 1 / 256]
+    assert gains(row(0, .99), row(2, .98)) == [1 + 1 / 256]
+    assert gains(row(0, .99), row(1, 1)) == []
+    assert gains(row(0, .99), row(1, .98)) == []
