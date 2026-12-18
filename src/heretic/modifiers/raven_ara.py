@@ -21,6 +21,38 @@ class Write:
     diagnostics: dict
 
 
+def correct_reference_response(coeff, references, targets, ridge):
+    """Fit benign cancellation in the null space of the target input rows.
+
+    Work in sample space. The correction can be dense, but does not increase
+    the output rank. Target responses are preserved before capping and casting.
+    """
+    if not len(references) or not len(targets):
+        return coeff
+    x, y = references.double(), targets.double()
+    q, r = torch.linalg.qr(y.T, mode="reduced")
+    # QR completes dependent rows with arbitrary axes. Keep only the row
+    # space in that case, so duplicate calibration rows consume no extra axes.
+    tol = y.norm() * max(y.shape) * torch.finfo(y.dtype).eps
+    if (r.diagonal().abs() <= tol).any():
+        _, singular, vh = torch.linalg.svd(y, full_matrices=False)
+        q = vh[singular > tol].T
+    if q.size(1) == x.size(1):
+        return coeff
+    z = x - (x @ q) @ q.T
+    if z.norm() <= x.norm() * max(x.shape) * torch.finfo(x.dtype).eps:
+        return coeff
+    gram = z @ z.T
+    penalty = gram.diagonal().mean().clamp_min(1e-12) * ridge
+    # Preserve the float32 ridge increment used by the calibrated fit.
+    gram.diagonal().add_(penalty.float())
+    shift = torch.linalg.solve(gram, x @ coeff.double().T).T @ z
+    corrected = coeff - shift.to(coeff)
+    if not corrected.isfinite().all():
+        raise ValueError("Nonfinite ARA reference correction")
+    return corrected
+
+
 def _ffn(block, attention):
     if hasattr(attention, "matrix"):
         return type(attention)(block.ffn_down)
@@ -357,6 +389,20 @@ class Calibration:
         ):
             if projections is not None:
                 fitted = projectors[kind](fitted)
+            # A dense post-fit correction would violate an explicit column
+            # projection or change a constrained local-axis energy fraction.
+            if (
+                params.ara == "attention"
+                and getattr(settings, "ara_reference_correction", True)
+                and projections is None
+                and not params.local_fraction
+                and getattr(params, "preservation", "native") == "native"
+            ):
+                reference = self.inputs(kind, "good", i)
+                targets = self.inputs(kind, "bad", i)
+                fitted = correct_reference_response(fitted, reference, targets, params.ridge)
+                stats["reference_correction"] = True
+                stats["corrected_columns"] = int(fitted.ne(0).any(0).sum())
             stats["ranking"] = getattr(params, "ranking", "") or settings.ara_ranking
             stats["reference_rows"] = len(good)
             stats["preservation_sites"] = sites

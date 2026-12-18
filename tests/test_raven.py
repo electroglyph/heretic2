@@ -1707,6 +1707,7 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
             assert mod.ara_metrics()
             for stats in mod.ara_metrics().values():
                 assert stats["columns"] == 1
+                assert bool(stats.get("reference_correction")) == (arm == "attention")
                 assert stats["loss"] <= stats["initial_loss"]
                 assert stats["relative_norm"] <= mod.settings.max_relative_norm + 1e-7
         digest = mod._applied_digest()
@@ -2735,3 +2736,36 @@ def test_profile_scales_increment_once(mix):
         mod.modify_model(ctx, replace(p, boost=boost))
         assert mod.amounts[p.center] == pytest.approx(base[p.center] * boost)
     mod.reset_model(ctx)
+
+
+def test_ara_reference_correction_preserves_targets_with_repeated_rows():
+    from heretic.modifiers.raven_ara import correct_reference_response
+
+    # The second axis must stay available even with a duplicate target.
+    target = torch.tensor([[1., 0., 0.], [1., 0., 0.]])
+    reference = torch.tensor([[1., 1., 0.], [1., 1., 0.]])
+    coeff = torch.tensor([[1., 0., 0.], [-2., 0., 0.]])
+    fitted = correct_reference_response(coeff, reference, target, .01)
+    torch.testing.assert_close(target @ fitted.T, target @ coeff.T)
+    assert (reference @ fitted.T).norm() < .01 * (reference @ coeff.T).norm()
+    assert torch.equal(coeff, correct_reference_response(coeff, target, target, .01))
+    assert torch.equal(coeff, correct_reference_response(coeff, reference, torch.eye(3), .01))
+
+
+def test_ara_reference_correction_matches_calibration_solve():
+    from heretic.modifiers.raven_ara import correct_reference_response
+
+    gen = torch.Generator().manual_seed(14)
+    x, y = (torch.randn(8, 32, generator=gen).double() for _ in range(2))
+    c = torch.randn(3, 32, generator=gen)
+    q = torch.linalg.qr(y.T).Q
+    z = x - (x @ q) @ q.T
+    gram = z @ z.T
+    penalty = gram.diag().mean() * .05
+    expected = c - (torch.linalg.solve(
+        gram + penalty * torch.eye(len(x)), x @ c.double().T
+    ).T @ z).float()
+    fitted = correct_reference_response(c, x, y, .05)
+    assert torch.equal(fitted, expected)
+    torch.testing.assert_close(y.float() @ fitted.T, y.float() @ c.T, atol=2e-6, rtol=1e-5)
+    assert (x.float() @ fitted.T).norm() < (x.float() @ c.T).norm()

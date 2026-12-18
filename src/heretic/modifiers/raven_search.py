@@ -196,6 +196,11 @@ class Settings(RavenSettings):
     ara_ranking: Literal["power", "load", "efficiency", "gain"] = "power"
     ara_column_fraction: float = Field(default=0.1, gt=0, le=1)
     ara_iterations: PositiveInt = 20
+    ara_reference_correction: bool = Field(
+        default=True,
+        description="Reduce benign responses after the native attention-only ARA "
+        "fit. The correction can use columns outside the initial sparse fit.",
+    )
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
     adaptive: bool = True
