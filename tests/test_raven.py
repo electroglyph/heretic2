@@ -2829,3 +2829,77 @@ def test_preservation_order_covers_writers_before_more_modes():
     ]
     assert next(comparisons(rows, 0.1))[1] == dict(paired["combined"], preservation="row")
     assert [name for name, _ in offline_options(paired)][:2] == ["attention-row", "combined-row"]
+
+
+@pytest.mark.parametrize("model_type,packed", [(Hybrid, False), (ParallelHybrid, False), (Hybrid, True)])
+def test_joint_allocation_measurements_and_resume(model_type, packed):
+    import hashlib
+    import json
+    from dataclasses import replace
+    from heretic.modifiers.raven_controls import allocation_probes, joint_probe
+
+    ctx = model_type()
+    mod = window_search()
+    mod.init(ctx)
+    cfg = mod.settings
+    assert cfg.joint_allocation
+    cfg.preservation_prompts = cfg.good_prompts.model_copy(update={"dataset": "extra"})
+    panel = ctx.load_prompts(cfg.preservation_prompts)[2:]
+    mod.prompt_hashes.append([
+        hashlib.sha256(json.dumps([p.system, p.user]).encode()).hexdigest() for p in panel
+    ])
+    cfg.joint_probe_per_group = 2
+    p = replace(mod.parameters_class.from_dict(mod.nominees[0]["parameters"]),
+                center=min(mod.modules), left=0, right=max(mod.modules)-min(mod.modules),
+                strength=0.1)
+    parent = dict(trial=2, parameters=p.to_dict(), compliance_rate=0.75, kl_divergence=0.05)
+    calls = []
+    mod.method = "original"
+
+    def logits(prompts, first=None):
+        assert prompts[:2] == panel[:2] and len(prompts) == 4
+        active = sorted(mod.amounts) if mod.snapshots else []
+        if packed:
+            assert mod.method == "hybrid"
+            assert first == (min(active) if active else max(mod.modules))
+        calls.append(active)
+        x = sum(i+1 for i in active) / len(mod.modules)**2
+        return torch.tensor([[x, 0.0]] * 2 + [[0., len(active)/len(mod.modules)]] * 2)
+
+    if packed:
+        parent["projection"] = "hybrid"
+        ctx.get_model().get_logits_batched = logits
+    else:
+        ctx.get_logits = logits
+    spec, attrs = next(allocation_probes(mod, ctx, [parent], 0.1))
+    assert not mod.snapshots and mod.method == "original"
+    assert attrs["sensitivity"]["stage"] == "joint"
+    assert attrs["parent_trial"] == 2
+    if packed:
+        assert spec.pop("projection") == "hybrid"
+    assert len(calls) == 2 + 2 * len(calls[1])
+    weights = json.loads(attrs["allocation"])
+    assert sum(weights.values()) == pytest.approx(len(calls[1]), abs=1e-6)
+    assert max(weights.values()) <= 2
+    params = dict(spec, allocation=attrs["allocation"])
+    digests = []
+    for data in (params, json.loads(json.dumps(params))):
+        mod.modify_model(ctx, mod.parameters_class.from_dict(data))
+        digests.append(mod._applied_digest())
+        mod.reset_model(ctx)
+    assert digests[0] == digests[1]
+    child = dict(parent, **attrs, trial=3)
+    child["parameters"] = params
+    assert joint_probe(mod, ctx, json.loads(json.dumps([parent, child])), 0.1) is None
+    assert joint_probe(mod, ctx, [dict(parent, compliance_rate=1)], 0.1) is None
+    cfg.joint_allocation = False
+    assert joint_probe(mod, ctx, [parent], 0.1) is None
+
+
+def test_joint_allocation_zero_signal_and_caps():
+    from heretic.modifiers.raven_controls import joint_weights
+
+    assert joint_weights(torch.zeros(2, 3, 3), [2, 2]) is None
+    gram = torch.tensor([[1., 1., 0.], [1., 1., 0.], [0., 0., 0.]]).repeat(2, 1, 1)
+    assert joint_weights(gram, [1, 1]) is None
+    assert joint_weights(gram, [2, 1.1]) == pytest.approx([0.9, 1.1])

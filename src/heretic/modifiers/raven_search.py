@@ -211,6 +211,8 @@ class Settings(RavenSettings):
     compare_input_fits: bool = False
     selective_preservation: bool = True
     preservation_prompts: SingleDatasetSpecification | None = None
+    joint_allocation: bool = True
+    joint_probe_per_group: PositiveInt = 20
     probe_neighbors: bool = True
     guard_offset: int | None = Field(default=None, le=-2)
     extra_sources: list[NonNegativeInt] = Field(default_factory=list)
@@ -1673,9 +1675,11 @@ class RavenSearch(Raven):
                 )
             count = len(rows)
             if count % 16 == 6 and self.settings.preservation_prompts is not None:
-                from .raven_controls import sensitivity_probe
+                from .raven_controls import allocation_probes
 
-                plan = sensitivity_probe(self, ctx, rows, saved["max_kld"])
+                plan = next(
+                    allocation_probes(self, ctx, rows, saved["max_kld"]), None
+                )
                 if plan:
                     spec, attrs = plan
                     p = Parameters.from_dict(dict(spec, allocation=attrs["allocation"]))
@@ -1843,6 +1847,7 @@ class RavenSearch(Raven):
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
         self.factors.clear()
+        self.writer_caps = {}
         self.amounts = {}
         self.requested_amounts = {}
         self.edits = {}
@@ -1969,6 +1974,7 @@ class RavenSearch(Raven):
                         amount *= (target / ratio) ** p.profile_mix
                     if allocation is not None:
                         amount = min(amount, self.edit_cap / ratio) * allocation[i]
+                    self.writer_caps[i] = self.edit_cap
                     self.requested_amounts[i] = amount
                     self.amounts[i] = min(amount, self.edit_cap / ratio)
                     slots = [
@@ -2643,13 +2649,11 @@ class RavenSearch(Raven):
                         break
 
             if self.settings.preservation_prompts is not None:
-                from .raven_controls import sensitivity_probe
+                from .raven_controls import allocation_probes
 
-                plan = sensitivity_probe(self, ctx, rows, max_kld)
-                if plan:
-                    spec, attrs = plan
+                for spec, attrs in allocation_probes(self, ctx, rows.copy(), max_kld):
                     yield (
-                        "sensitivity",
+                        "joint" if attrs["sensitivity"]["stage"] == "joint" else "sensitivity",
                         attrs["parent_trial"],
                         Parameters.from_dict(
                             dict(spec, allocation=attrs["allocation"])

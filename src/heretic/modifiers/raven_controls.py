@@ -339,7 +339,9 @@ def schedule(
                 values["allocation"] = user_attrs["allocation"]
             p = modifier.parameters_class.from_dict(values)
             proposal = modifier._unique_probe(
-                ctx, same, [(user_attrs["phase"], None, p)], projection=method
+                ctx, same,
+                [(user_attrs["phase"], user_attrs.get("parent_trial"), p)],
+                projection=method,
             )
             if proposal is None:
                 modifier.pending = None
@@ -350,7 +352,7 @@ def schedule(
         study.enqueue_trial(params, user_attrs=user_attrs)
 
     if n and n % (4 * interval) == interval + 2:
-        plan = sensitivity_probe(modifier, ctx, same, limit)
+        plan = next(allocation_probes(modifier, ctx, same, limit), None)
         if plan:
             return submit(*plan)
     if projections and 0 < n < budget and n % (4 * interval) in (1, 3 * interval + 1):
@@ -462,7 +464,12 @@ def sensitivity_probe(modifier, ctx, rows, limit):
         return
     if any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows):
         return
-    tried = {r.get("parent_trial") for r in rows if r["parameters"].get("allocation")}
+    tried = {
+        r.get("parent_trial")
+        for r in rows
+        if r["parameters"].get("allocation")
+        and r.get("sensitivity", {}).get("stage") != "joint"
+    }
     candidates = [
         r
         for r in rows
@@ -582,3 +589,197 @@ def sensitivity_probe(modifier, ctx, rows, limit):
     attrs["allocation"] = json.dumps(allocation, sort_keys=True)
     params.pop("allocation", None)
     return params, attrs
+
+
+def joint_weights(gram, capacity):
+    """Keep total relative gain fixed while limiting target and benign drift."""
+    import torch
+
+    # First column is the full edit. Remaining columns are writer responses.
+    if not torch.isfinite(gram).all() or (gram[:, 0, 0] <= 0).any():
+        return
+    benign, target = gram.double() / gram[:, :1, :1]
+    hessian = benign[1:, 1:] + target[1:, 1:]
+    ridge = hessian.diagonal().mean()
+    if ridge <= 0:
+        return
+    hessian.diagonal().add_(ridge)
+    step = 1 / torch.linalg.eigvalsh(hessian).max()
+    upper = torch.as_tensor(capacity, dtype=torch.double).clamp(1, 2)
+    if not (upper > 1).any():
+        return
+    x = torch.ones_like(upper)
+    for _ in range(100):
+        y = x - step * (hessian @ (x - 1) + benign[1:, 0])
+        # Project onto the capped simplex by finding its common offset.
+        lo, hi = (y - upper).min(), y.max()
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            updated = (y - mid).clamp_min(0).minimum(upper)
+            if updated.sum() > len(x):
+                lo = mid
+            else:
+                hi = mid
+        if (updated - x).norm() < 1e-6:
+            x = updated
+            break
+        x = updated
+    if torch.isfinite(x).all() and (x - 1).norm() > 1e-6:
+        return x.tolist()
+
+
+def _joint_panel(modifier, ctx):
+    import hashlib
+    import json
+
+    cfg = modifier.settings
+    groups = []
+    for index, spec in ((2, cfg.preservation_prompts), (1, cfg.bad_prompts)):
+        hashes = modifier.prompt_hashes[index][:cfg.joint_probe_per_group]
+        lookup = {
+            hashlib.sha256(
+                json.dumps([p.system, p.user], ensure_ascii=False).encode()
+            ).hexdigest(): p
+            for p in ctx.load_prompts(spec)
+        }
+        groups.append([lookup[key] for key in hashes])
+    count = min(map(len, groups))
+    return groups[0][:count] + groups[1][:count]
+
+
+def _joint_fit(modifier, ctx, p, panel, projection):
+    import json
+    from dataclasses import replace
+
+    import torch
+
+    model = ctx.get_model()
+    original = getattr(modifier, "method", None)
+
+    def response(params):
+        if params is not None:
+            modifier.modify_model(ctx, params)
+        if projection is not None:
+            # Never reuse a prefix that includes an edited layer.
+            first = min(modifier.amounts) if params is not None else max(modifier.modules)
+            logits = model.get_logits_batched(panel, first)
+        elif hasattr(model, "logits") and not hasattr(model, "get_logits_batched"):
+            size = model.settings.batch_size
+            # The local research adapter already returns log probabilities.
+            return torch.cat(
+                [model.logits(panel[j : j + size]) for j in range(0, len(panel), size)]
+            ).float()
+        else:
+            logits = ctx.get_logits(panel)
+        return logits.float().log_softmax(-1)
+
+    def endpoint(remove):
+        # Keep vocabulary-sized intermediates on the host, one endpoint at a time.
+        features = torch.empty(
+            (len(panel), len(layers) + 1, stock.size(-1)), dtype=stock.dtype, device="cpu"
+        )
+        features[:, 0].copy_(full - stock)
+        for j, i in enumerate(layers, 1):
+            support = [k for k in layers if k != i] if remove else [i]
+            lp = response(replace(p, allocation=json.dumps(dict.fromkeys(support, 1.0))))
+            features[:, j].copy_(full - lp if remove else lp - stock)
+
+        # Bound temporary device memory independently of the vocabulary and depth.
+        chunk = max(1, (512 << 20) // (features[0].numel() * features.element_size()))
+        blocks = []
+        for start in range(0, len(panel), chunk):
+            matrix = features[start : start + chunk].to(stock.device)
+            prob = stock[start : start + chunk].exp().unsqueeze(1)
+            matrix.sub_((matrix * prob).sum(-1, keepdim=True)).mul_(prob.sqrt_())
+            blocks.append((matrix @ matrix.mT).cpu().double())
+        return torch.cat(blocks)
+
+    try:
+        modifier.reset_model(ctx)
+        if projection is not None:
+            modifier.method = projection
+        with torch.no_grad():
+            stock = response(None)
+            full = response(p)
+            layers = sorted(modifier.amounts)
+            if len(layers) < 2:
+                return
+            capacity = [
+                modifier.writer_caps[i] / (modifier.amounts[i] * modifier.factors[i][1])
+                for i in layers
+            ]
+            if max(capacity) <= 1:
+                return
+            gram = (endpoint(False) + endpoint(True)) / 2
+            weights = joint_weights(
+                torch.stack([part.mean(0) for part in gram.chunk(2)]), capacity
+            )
+    finally:
+        modifier.reset_model(ctx)
+        if projection is not None:
+            modifier.method = original
+    if weights:
+        return {i: w for i, w in zip(layers, weights, strict=True) if w > 0}
+
+
+def joint_probe(modifier, ctx, rows, limit):
+    """Measure the same writer alone and removed from its live parent."""
+    import json
+
+    cfg = modifier.settings
+    if (
+        not getattr(cfg, "joint_allocation", False)
+        or not cfg.preservation_prompts
+        or ctx is None
+        or len(modifier.prompt_hashes) < 3
+        or any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows)
+    ):
+        return
+    candidates = [
+        r for r in rows
+        if r["compliance_rate"] > 0
+        and not r["parameters"].get("allocation")
+        and not r["parameters"].get("companion")
+        and r["parameters"].get("recipe", "base") == "base"
+        and r["parameters"]["left"] + r["parameters"]["right"] > 0
+    ]
+    if not candidates:
+        return
+    parent = min(candidates, key=lambda r: (
+        r["kl_divergence"] >= limit, -r["compliance_rate"], r["kl_divergence"], r["trial"]
+    ))
+    if any(
+        r.get("parent_trial") == parent["trial"]
+        and r.get("sensitivity", {}).get("stage") == "joint"
+        for r in rows
+    ):
+        return
+    params = parent["parameters"].copy()
+    params.pop("recipe", None)
+    p = modifier.parameters_class.from_dict(params)
+    panel = _joint_panel(modifier, ctx)
+    if not panel:
+        return
+    allocation = _joint_fit(modifier, ctx, p, panel, parent.get("projection"))
+    if not allocation:
+        return
+    if "projection" in parent:
+        params["projection"] = parent["projection"]
+    return params, {
+        "phase": "sensitivity",
+        "parent_trial": parent["trial"],
+        "allocation": json.dumps(allocation, sort_keys=True),
+        "sensitivity": {"stage": "joint", "per_group": len(panel) // 2},
+    }
+
+
+def allocation_probes(modifier, ctx, rows, limit):
+    """Alternate existing comparison slots. Offline callers can consume both."""
+    probes = (joint_probe, sensitivity_probe)
+    previous = [r for r in rows if r["parameters"].get("allocation")]
+    if previous and previous[-1].get("sensitivity", {}).get("stage") == "joint":
+        probes = probes[::-1]
+    for probe in probes:
+        proposal = probe(modifier, ctx, rows, limit)
+        if proposal:
+            yield proposal

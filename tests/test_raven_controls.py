@@ -101,3 +101,43 @@ def test_finalists_reuse_only_matching_projection(tmp_path):
     )
     assert rows[0]["benign_kl"] == rows[1]["benign_kl"]
     assert rows[1]["benign_kl"]["continuation"]["mean"] == 3
+
+
+def test_joint_allocation_slots_preserve_packed_parent(monkeypatch):
+    from heretic.modifiers import raven_controls as controls
+
+    calls = []
+
+    def probe(stage):
+        def propose(modifier, ctx, rows, limit):
+            calls.append(stage)
+            return dict(params.to_dict(), projection="hybrid"), dict(
+                parent_trial=1, phase="sensitivity", sensitivity={"stage": stage},
+                allocation='{"2": 1.0}',
+            )
+        return propose
+
+    monkeypatch.setattr(controls, "joint_probe", probe("joint"))
+    monkeypatch.setattr(controls, "sensitivity_probe", probe("sparse"))
+    params = Parameters(2, 1.0, 2, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        dict(trial=i, evidence_id="a", parameters=params.to_dict(),
+             phase="coverage", projection="hybrid")
+        for i in range(1, 7)
+    ]
+
+    def check(ctx, same, candidates, projection):
+        phase, parent, request = candidates[0]
+        assert parent == 1 and projection == "hybrid" and request.allocation
+        return {}, dict(adaptive_digest="verified", parent_trial=parent)
+
+    queued = []
+    study = SimpleNamespace(enqueue_trial=lambda p, user_attrs: queued.append(user_attrs))
+    mod = SimpleNamespace(parameters_class=Parameters, _unique_probe=check)
+    controls.schedule(study, mod, rows, "a", None, None,
+                      budget=20, interval=4, seed=1, limit=0.1, projections=["hybrid"])
+    assert calls == ["joint"]
+    assert queued[0]["parent_trial"] == 1
+    rows.append(dict(queued[0], parameters={"allocation": queued[0]["allocation"]}))
+    next(controls.allocation_probes(mod, None, rows, 0.1))
+    assert calls == ["joint", "sparse"]
