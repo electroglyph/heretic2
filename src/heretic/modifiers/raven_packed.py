@@ -150,7 +150,7 @@ def project(
         valid = energy > 0
     if any(name in ridges or name == "hybrid" for name in options):
         x = m.rotate(writer.examples.to(base.device))
-        desired = u @ (v @ x.T)
+        desired = delta.flatten(1) @ x.T if u is None else u @ (v @ x.T)
     rounded = None
     results = {}
     fractions = {}

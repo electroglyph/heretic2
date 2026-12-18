@@ -2138,3 +2138,99 @@ def test_adaptive_strength_uses_each_measured_fit_and_rank():
     assert list(proposals()) == expected
     for kl in (0, -1, float("nan"), float("inf")):
         assert not list(mod._kl_controls([dict(rows[0], kl_divergence=kl)], 0.1, "fit"))
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+@torch.inference_mode()
+def test_preservation_replay(model_type):
+    from dataclasses import replace
+
+    from heretic.modifiers import raven_ara, raven_options
+
+    ctx = model_type()
+    forward = ctx.get_logits
+    for layer in ctx.layers:
+        w = torch.nn.Linear(2, 2, bias=False)
+        w.weight.copy_(torch.eye(2))
+        layer.mlp = SimpleNamespace(shared_experts=SimpleNamespace(down_proj=w))
+
+    def logits(prompts):
+        idx = torch.tensor([int("harmful" in p.user) for p in prompts])
+        for layer in ctx.layers:
+            layer.mlp.shared_experts.down_proj(torch.eye(2)[idx][:, None])
+        return forward(prompts)
+
+    ctx.get_logits = logits
+    mod = window_search()
+    mod.settings.ara = True
+    mod.settings.explore_preservation = True
+    mod.settings.ara_column_fraction = 1
+    mod.settings.ara_iterations = 2
+    mod.init(ctx)
+    native = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    for index, mode in enumerate(raven_options.OPTIONS):
+        p = replace(
+            native,
+            ara="combined",
+            preservation=mode,
+            ranking=raven_options.RANKINGS[index % 4],
+        )
+        mod.modify_model(ctx, p)
+        digest = mod._applied_digest()
+        for w, base in mod.snapshots.items():
+            if mode in ("slice", "row", "dual_row", "input_row"):
+                torch.testing.assert_close(w.norm(dim=1), base.norm(dim=1))
+            assert (
+                w - base
+            ).norm() <= base.norm() * mod.settings.max_relative_norm + 1e-6
+        mod.reset_model(ctx)
+        mod.ara = raven_ara.Calibration(ctx, mod.modules, mod.ara.tensors)
+        mod.modify_model(ctx, mod.parameters_class.from_dict(p.to_dict()))
+        assert mod._applied_digest() == digest
+        mod.reset_model(ctx)
+
+
+def test_preservation_restores_only_requested_columns():
+    from heretic.modifiers import raven_options as opt
+
+    base = torch.randn(8, 16)
+    c = torch.randn(4, 16)
+    c[:, ::2] = 0
+    delta = torch.randn(8, 4) @ c
+    state = torch.random.get_rng_state()
+    for mode in opt.RESTORE:
+        d = opt.restore(base, delta, mode, c, 0.1)
+        assert d.norm() <= 0.1 * base.norm() + 1e-5
+        if mode == "slice":
+            assert not d[:, ::2].count_nonzero()
+        if mode.startswith("rank"):
+            assert torch.linalg.matrix_rank(d) <= (3 if mode == "rank3" else 4)
+        else:
+            torch.testing.assert_close((base + d).norm(dim=1), base.norm(dim=1))
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+def test_raven_options_enqueue_replay():
+    import optuna
+
+    from heretic.modifiers import raven_ara
+    from heretic.modifiers import raven_options as opt
+
+    mod = window_search()
+    mod.settings.ara = True
+    mod.settings.explore_preservation = True
+    parent = dict(
+        trial=1,
+        compliance_rate=0.5,
+        kl_divergence=0.08,
+        projection="probe_fit",
+        parameters=dict(ara="combined", preservation="native", ranking=""),
+    )
+    study = optuna.create_study()
+    assert raven_ara.enqueue(study, mod, [parent], 0.1, 4, 1)
+    trial = study.ask()
+    assert opt.suggest(mod.settings, trial) == ("input", "")
+    assert (
+        trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
+    )
+    assert parent["parameters"]["preservation"] == "native"

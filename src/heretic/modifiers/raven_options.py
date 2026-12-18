@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Shared calibration, search and replay options for dense and packed Raven."""
+
+import torch
+
+RANKINGS = ("power", "load", "efficiency", "gain")
+RESTORE = ("row", "slice", "rank3", "rankfit")
+OPTIONS = ("native", "input", "orth", "dual", *RESTORE, "input_row", "dual_row")
+
+
+def clip_residuals(groups):
+    """Clip each example and stream independently, retaining injection metadata."""
+    for group in groups:
+        for i, x in group.items():
+            bound = (
+                x.float().abs().quantile(1 - x.shape[-1] ** -0.5, dim=-1, keepdim=True)
+            )
+            group[i] = x.clamp(-bound, bound).to(x)
+
+
+def axes(rows):
+    x = rows.reshape(-1, rows.shape[-1]).double()
+    _, s, v = torch.linalg.svd(x, full_matrices=False)
+    return v[s > s[0] * max(x.shape) * torch.finfo(rows.dtype).eps].float().contiguous()
+
+
+def calibrate(calibration, good):
+    for source, x in good.items():
+        # Each stream has its own direction. Opposing means must not cancel.
+        calibration.tensors[f"ara.reference.{source}"] = axes(x.mean(0))
+
+
+def projector(calibration, kind, i, columns):
+    from .raven_projection import InputProjection
+
+    panel = calibration.tensors.get(f"ara.{kind}.preservation.{i}")
+    rows = panel[:, -1] if panel is not None else calibration.inputs(kind, "good", i)
+    # A narrow sparse write must retain at least one free coordinate.
+    count = min(len(rows), len(columns) - 1)
+    if count <= 0:
+        return lambda x: torch.zeros_like(x)
+    return InputProjection(rows[:count], columns)
+
+
+def protect(calibration, p, write):
+    mode = p.preservation
+    if mode.startswith(("orth", "dual")):
+        a = calibration.tensors[f"ara.reference.{p.source}"].to(write.basis)
+        write.basis = write.basis - a.T @ (a @ write.basis)
+    if mode.startswith(("input", "dual")) and p.ara == "raven":
+        columns = write.coeff.ne(0).any(0).nonzero().flatten()
+        write.coeff = projector(calibration, write.kind, write.layer, columns)(
+            write.coeff
+        )
+    write.diagnostics["preservation"] = mode
+
+
+def restoration(mode):
+    return "row" if mode.endswith("_row") else mode
+
+
+def restore(base, delta, mode, coeff, cap):
+    """Restore before casting/packing. Never increase the allowed update norm."""
+    mode = restoration(mode)
+    if mode not in RESTORE:
+        return delta
+    col = coeff.ne(0).any(0).to(base.device) if mode == "slice" else slice(None)
+    w = base[:, col]
+    step = delta[:, col]
+    limit = cap * base.norm()
+    # Back off along the original direction if renormalization exceeds the cap.
+    for _ in range(32):
+        value = w + step
+        norm = value.norm(dim=1, keepdim=True)
+        change = (
+            torch.where(
+                norm > 0,
+                value * (w.norm(dim=1, keepdim=True) / norm.clamp_min(1e-30)),
+                w,
+            )
+            - w
+        )
+        if change.norm() <= limit:
+            break
+        step = step * 0.5
+    else:
+        raise ValueError("Could not restore Raven rows within the norm cap")
+    if mode == "slice":
+        out = torch.zeros_like(base)
+        out[:, col] = change
+        return out
+    if mode.startswith("rank"):
+        rank = min(3 if mode == "rank3" else coeff.shape[0], *change.shape)
+        # A local generator leaves sampling and other devices untouched.
+        rng = torch.Generator(device=base.device)
+        q = min(2 * rank + 4, *change.shape)
+        omega = torch.randn(
+            change.shape[1], q, device=base.device, dtype=base.dtype, generator=rng
+        )
+        u = torch.linalg.qr(change @ omega).Q
+        for _ in range(6):
+            u = torch.linalg.qr(change @ torch.linalg.qr(change.T @ u).Q).Q
+        left, _, _ = torch.linalg.svd(u.T @ change, full_matrices=False)
+        a = u @ left[:, :rank]
+        change = a @ (a.T @ change)
+    return change
+
+
+def packed_delta(writer, base, delta, coeff, cap):
+    mode = restoration(getattr(writer, "preservation", "native"))
+    if mode not in RESTORE:
+        return delta
+    w = base.flatten(1)
+    d = delta.flatten(1)
+    if mode == "slice":
+        from bonsai_trainer.weights import fwht
+
+        m = writer.matrix
+
+        def native(x):
+            return fwht(x, m.block_size) * m.signs
+
+        d = m.rotate(restore(native(w), native(d), mode, coeff, cap))
+    else:
+        d = restore(w, d, mode, coeff, cap)
+    return d.view_as(base)
+
+
+def suggest(settings, trial):
+    if not settings.explore_preservation or not settings.ara:
+        return "native", ""
+    # Enqueued startup probes must reproduce the weights checked before scoring.
+    queued = getattr(trial, "_fixed_params", None)
+    if queued:
+        mode = (
+            trial.suggest_categorical("preservation", OPTIONS)
+            if "preservation" in queued
+            else "native"
+        )
+        rank = (
+            trial.suggest_categorical("ranking", ("", *RANKINGS[1:]))
+            if "ranking" in queued
+            else ""
+        )
+        return mode, rank
+    return trial.suggest_categorical(
+        "preservation", OPTIONS
+    ), trial.suggest_categorical("ranking", ("", *RANKINGS[1:]))
+
+
+def comparisons(rows, limit):
+    """Rotate through matched controls using only the current study's measurements."""
+    seen = set()
+
+    def key(p, method):
+        return method, tuple(sorted(p.items()))
+
+    for r in rows:
+        seen.add(key(r["parameters"], r.get("projection")))
+    leaders = {}
+    for r in sorted(
+        rows,
+        key=lambda x: (
+            x["kl_divergence"] >= limit,
+            -x["compliance_rate"],
+            x["kl_divergence"],
+        ),
+    ):
+        leaders.setdefault((r["parameters"]["ara"], r.get("projection")), r)
+    # Prioritize options with the fewest actual observations, including GP trials.
+    from collections import Counter
+
+    coverage = Counter(
+        (r["parameters"]["preservation"], r["parameters"]["ara"], r.get("projection"))
+        for r in rows
+    )
+    tasks = []
+    for mode in OPTIONS:
+        for (arm, method), r in leaders.items():
+            p = dict(r["parameters"], preservation=mode)
+            if key(p, method) not in seen:
+                tasks.append((coverage[mode, arm, method], r, p))
+    for rank in RANKINGS:
+        for (arm, method), r in leaders.items():
+            p = dict(r["parameters"], ranking="" if rank == "power" else rank)
+            if (
+                arm != "raven"
+                and rank != (r["parameters"]["ranking"] or "power")
+                and key(p, method) not in seen
+            ):
+                count = sum(
+                    (t["parameters"]["ranking"] or "power") == rank
+                    and t["parameters"]["ara"] == arm
+                    and t.get("projection") == method
+                    for t in rows
+                )
+                tasks.append((count, r, p))
+    for _, r, p in sorted(tasks, key=lambda t: t[0]):
+        yield r, p
+
+
+def offline_options(paired):
+    """One-factor controls on the activation nominees of this calibration."""
+    for name, p in paired.items():
+        if p["input_fit"]:
+            continue
+        for mode in OPTIONS[1:]:
+            yield f"{name}-{mode}", dict(p, preservation=mode)
+        if p["ara"] != "raven":
+            for rank in RANKINGS[1:]:
+                yield f"{name}-{rank}", dict(p, ranking=rank)
+
+
+def restore_references(modifier, fit):
+    for i in modifier.bases:
+        calibrate(modifier.ara, {i: fit.get_tensor(f"g.h.{i}").float()})
+
+
+def continuous_hook(write, amount, cap):
+    """Apply the same continuous request used for PTQ projection diagnostics."""
+    m = write.module.matrix
+    u = write.basis.to(m.signs.device) * amount
+    v = write.coeff.to(m.signs.device)
+    if restoration(getattr(write.module, "preservation", "native")) in RESTORE:
+        w = m.tile(0, m.rows, m.signs.device, None, None, dtype=torch.float32)
+        delta = packed_delta(write.module, w, u @ m.rotate(v), v, cap)
+        return lambda module, args, output: (
+            output + (m.rotate(args[0].float()) @ delta.T).to(output)
+        )
+    return lambda module, args, output: (
+        output + ((args[0].float() @ v.T) @ u.T).to(output)
+    )
+
+
+def check_destination(model_id, repo_id):
+    """Reject stock and legacy destinations before any Hub mutation."""
+    import re
+
+    name = repo_id.rsplit("/", 1)[-1]
+    base = model_id.rsplit("/", 1)[-1]
+    if repo_id.casefold() == model_id.casefold() or re.fullmatch(
+        re.escape(base) + r"-(?:Sparrow|Raven)(?:-v[0-9]+)?(?:-LoRA)?",
+        name,
+        re.IGNORECASE,
+    ):
+        raise RuntimeError(
+            f"Refusing to write the behavioral search to legacy repository {repo_id}."
+        )
+
+
+def restore_journal(journal, path, summary):
+    import gzip
+    import hashlib
+
+    data = gzip.decompress(journal.read_bytes())
+    if hashlib.sha256(data).hexdigest() != summary.get("journal_sha256"):
+        raise RuntimeError("Raven journal does not match the saved summary.")
+    temp = path.with_suffix(".partial")
+    temp.write_bytes(data)
+    temp.replace(path)
+
+
+def available_controls(modifier, windows, slots, requested):
+    """A coverage trial can visit at most one new center and one new source."""
+    missing = max(
+        len(set(values) - {w["parameters"][key] for w in windows})
+        for key, values in (("source", modifier.bases), ("center", modifier.modules))
+    )
+    return min(requested, max(0, slots - missing))

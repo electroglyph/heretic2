@@ -16,7 +16,7 @@ import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
-from heretic.modifiers import raven_ara
+from heretic.modifiers import raven_ara, raven_options
 from heretic.modifiers.raven import (
     Raven,
     attention_streams,
@@ -185,6 +185,9 @@ def capture(model, modules, prompts, *, guard_offset=None):
 
 
 class Settings(RavenSettings):
+    explore_preservation: bool = False
+    preservation_budget: NonNegativeInt = 0
+    clip_residuals: bool = False
     ara: bool = False
     ara_examples: PositiveInt = 64
     ara_ranking: Literal["power", "load", "efficiency", "gain"] = "power"
@@ -224,6 +227,8 @@ class Parameters:
     input_fit: int = 0  # 0 native, 1 earlier positions, 2 also boundary, 3 selective. Stream alternatives follow preservation modes.
     local_fraction: float = 0.0
     ara: str = "raven"
+    preservation: str = "native"
+    ranking: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -398,6 +403,10 @@ class RavenSearch(Raven):
             if not streams and hasattr(rg, "injection"):
                 rg = {i: x.mean(1) for i, x in rg.items()}
                 rb = {i: x.mean(1) for i, x in rb.items()}
+            if cfg.clip_residuals:
+                raven_options.clip_residuals((rg, rb))
+            if self.ara and cfg.explore_preservation:
+                raven_options.calibrate(self.ara, rg)
             contrasts, self.split_agreement = residual_contrasts(rg, rb)
             self.bases = {}
             targets = []
@@ -1657,6 +1666,7 @@ class RavenSearch(Raven):
             trial.suggest_categorical("ara", raven_ara.ARMS)
             if self.settings.ara
             else "raven",
+            *raven_options.suggest(self.settings, trial),
         )
 
     def window_amounts(self, p):
@@ -1694,6 +1704,13 @@ class RavenSearch(Raven):
             raise ValueError("Incompatible Raven search parameters")
         if p.local_fraction and p.local_fraction not in self.settings.local_fractions:
             raise ValueError("Local fraction was not configured for this fit")
+        if p.preservation not in raven_options.OPTIONS or (
+            p.ranking and p.ranking not in raven_options.RANKINGS
+        ):
+            raise ValueError("Unknown Raven preservation or ranking")
+        if p.preservation != "native" and not self.settings.ara:
+            raise ValueError("Writer preservation requires ARA calibration")
+        self.preservation = p.preservation
         shared = self.bases[p.source][:, : p.rank]
         self.basis = shared
         self.factors.clear()
@@ -1743,6 +1760,11 @@ class RavenSearch(Raven):
                             else None,
                         )
                     )
+                for write in writes:
+                    if p.preservation != "native":
+                        raven_options.protect(self.ara, p, write)
+                    if hasattr(write.module, "matrix"):
+                        write.module.preservation = p.preservation
                 ratio = max(float(w.coeff.norm()) / w.norm for w in writes)
                 if ratio:
                     self.factors[i] = coeff, ratio
@@ -1789,7 +1811,17 @@ class RavenSearch(Raven):
         self.snapshots[w] = w.detach().to("cpu", copy=True)
         updated = torch.addmm(
             w.float(), write.basis.to(w.device), write.coeff.to(w.device), alpha=amount
-        ).to(w.dtype)
+        )
+        if raven_options.restoration(self.preservation) in raven_options.RESTORE:
+            base = w.float()
+            updated = base + raven_options.restore(
+                base,
+                updated - base,
+                self.preservation,
+                write.coeff,
+                self.settings.max_relative_norm,
+            )
+        updated = updated.to(w.dtype)
         if not updated.isfinite().all():
             raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
         response = self.ara.measure(
@@ -2365,6 +2397,17 @@ class RavenSearch(Raven):
                 yield candidate
                 if len(rows) >= budget:
                     break
+            if (
+                self.settings.explore_preservation
+                and self.settings.ara
+                and self.settings.preservation_budget
+            ):
+                start = len(rows)
+                report["preservation_start"] = start
+                for parent, params in raven_options.comparisons(rows, max_kld):
+                    if len(rows) - start >= self.settings.preservation_budget:
+                        break
+                    yield "preservation", parent["trial"], Parameters.from_dict(params)
             if refinement_budget:
                 start = len(rows)
                 report["refinement_start"] = start
@@ -2397,7 +2440,7 @@ class RavenSearch(Raven):
                         requested=self.window_amounts(p),
                         applied=self.amounts.copy(),
                         ara_metrics=self.ara_metrics(),
-                        ara_ranking=self.settings.ara_ranking,
+                        ara_ranking=p.ranking or self.settings.ara_ranking,
                         weights_sha256=digest,
                     )
                 )

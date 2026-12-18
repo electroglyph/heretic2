@@ -283,6 +283,14 @@ class Calibration:
         blocks = []
         initial = coeff
         projectors = {}
+        if projections is None and getattr(params, "preservation", "native").startswith(
+            ("input", "dual")
+        ):
+            from functools import partial
+
+            from .raven_options import projector
+
+            projections = partial(projector, self)
         for kind in kinds:
             module = attention if kind == "attention" else self.ffn[i]
             good = self.references(kind, i, sites)
@@ -301,7 +309,12 @@ class Calibration:
             if not math.isfinite(norm) or norm <= 0:
                 raise ValueError(f"Invalid {kind} norm at layer {i}")
             score = column_scores(
-                settings.ara_ranking, good, bad, target, alignment.cpu(), params.ridge
+                getattr(params, "ranking", "") or settings.ara_ranking,
+                good,
+                bad,
+                target,
+                alignment.cpu(),
+                params.ridge,
             )
             k = max(1, round(len(score) * settings.ara_column_fraction))
             columns = score.argsort(descending=True, stable=True)[:k]
@@ -343,7 +356,7 @@ class Calibration:
         ):
             if projections is not None:
                 fitted = projectors[kind](fitted)
-            stats["ranking"] = settings.ara_ranking
+            stats["ranking"] = getattr(params, "ranking", "") or settings.ara_ranking
             stats["reference_rows"] = len(good)
             stats["preservation_sites"] = sites
             if params.local_fraction:
@@ -599,6 +612,32 @@ def paired_arm(rows, limit, attempted=()):
 
 
 def enqueue(study, modifier, rows, limit, interval, budget):
+    if (
+        getattr(modifier.settings, "explore_preservation", False)
+        and modifier.settings.ara
+        and rows
+        and len(rows) >= budget
+        and (len(rows) - budget) % interval == 0
+    ):
+        from .raven_options import comparisons
+
+        pair = next(comparisons(rows, limit), None)
+        if pair:
+            parent, params = pair
+            if "projection" in parent:
+                params["projection"] = parent["projection"]
+            study.enqueue_trial(
+                params,
+                user_attrs={
+                    "phase": "matched",
+                    "origin": "preservation",
+                    "parent_trial": parent["trial"],
+                    "changed_field": "ranking"
+                    if params["ranking"] != parent["parameters"]["ranking"]
+                    else "preservation",
+                },
+            )
+            return True
     if (
         not getattr(modifier.settings, "ara", False)
         or not rows
