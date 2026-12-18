@@ -1507,6 +1507,7 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
     mod.settings.preservation_prompts = mod.settings.good_prompts.model_copy(
         update={"dataset": "extra"}
     )
+    mod.settings.explore_preservation = ara
     mod.init(ctx)
     peak = mod.stream_fit.peak
     params = dict(mod.nominees[0]["parameters"], source=peak, center=2, left=1, right=1)
@@ -1544,6 +1545,21 @@ def test_parallel_local_fractions_with_guard_and_all_input_fits(ara):
                     assert actual.item() == pytest.approx(share)
             mod.reset_model(ctx)
             assert all(torch.equal(m.weight, torch.eye(2)) for m in ctx.projections)
+
+    if ara:
+        from heretic.modifiers.raven_options import OPTIONS
+
+        for index, option in enumerate(OPTIONS):
+            p = mod.parameters_class.from_dict(
+                dict(params, input_fit=index % 6, preservation=option, local_fraction=0.5)
+            )
+            mod.modify_model(ctx, p)
+            assert mod.snapshots
+            if option != "native":
+                for stats in mod.ara_metrics().values():
+                    assert stats["rounding_error_norm"] == 0  # FP32 fixture
+                    assert stats["stored_relative_norm"] <= mod.settings.max_relative_norm + 1e-6
+            mod.reset_model(ctx)
 
 
 def test_stream_exploration_recovers_kl_and_covers_sources():

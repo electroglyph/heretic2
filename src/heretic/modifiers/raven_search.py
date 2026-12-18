@@ -1821,7 +1821,18 @@ class RavenSearch(Raven):
                 write.coeff,
                 self.settings.max_relative_norm,
             )
-        updated = updated.to(w.dtype)
+        if self.preservation != "native":
+            rounded = updated.to(w.dtype)
+            write.diagnostics.update(
+                requested_relative_norm=float((updated - w.float()).norm())
+                / write.norm,
+                rounding_error_norm=float((rounded.float() - updated).norm()),
+                stored_relative_norm=float((rounded.float() - w.float()).norm())
+                / write.norm,
+            )
+            updated = rounded
+        else:
+            updated = updated.to(w.dtype)
         if not updated.isfinite().all():
             raise ValueError(f"Nonfinite Raven weight at {write.layer} {write.kind}")
         response = self.ara.measure(
