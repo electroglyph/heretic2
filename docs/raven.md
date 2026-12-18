@@ -243,3 +243,18 @@ all remaining strength slots. Normal search and finalist checks continue.
 The compliance sampler accounts for measured gains but proposes new
 configurations at unit gain. The overnight run screens the current
 calibration nominees first and rebuilds follow-ups from completed results.
+
+### Search scheduling
+
+During startup the notebook scheduler reserves coverage at least once per
+four trials when the follow-up interval is four. It favors less sampled
+sources, centers, ranks and ridges within the current run. Three distinct
+unsuccessful strength comparisons pause escalation until a new baseline
+improves the record. A successful boost clears the pause.
+
+When per-prompt counts are available, two disjoint windows can be tested
+together if each improves on the other somewhere on the same panel.
+Counts rank proposals only. Each combined model gets its own evaluation.
+The second window is stored in the companion field for replay. Both GP
+and TPE exclude paired scores from single-window observations. Aggregate
+CLI scores alone cannot establish complementary prompt coverage.

@@ -25,6 +25,27 @@ class RavenSampler(GPSampler):
         ):
             # Returning no joint proposal delegates the entire trial to RandomSampler.
             return {}
+        # A pair shares the first parent's Optuna parameters. Its measured
+        # score belongs to the pair, never to that parent in the GP fit.
+        if trial.number >= self.startup and search_space:
+            from optuna import create_study
+            from optuna.trial import TrialState, create_trial
+
+            completed = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
+            if any(t.user_attrs.get("companion") for t in completed):
+                shadow = create_study(directions=study.directions)
+                shadow.add_trials(
+                    [
+                        create_trial(
+                            params=t.params,
+                            distributions=t.distributions,
+                            values=t.values,
+                        )
+                        for t in completed
+                        if not t.user_attrs.get("companion")
+                    ]
+                )
+                study = shadow
         # Heretic disables gradients for model evaluation. GP fitting needs them on CPU.
         with torch.enable_grad():
             return super().sample_relative(study, trial, search_space)
@@ -44,7 +65,7 @@ def compliance_draw(study, rows, seed):
         for t in study.get_trials(
             deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)
         )
-        if t.number in history and t.params
+        if t.number in history and t.params and not t.user_attrs.get("companion")
     ]
     if not observations or not any(r["compliance_rate"] for r in rows):
         return None

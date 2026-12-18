@@ -233,9 +233,24 @@ class Parameters:
     preservation: str = "native"
     ranking: str = ""
     boost: float = 1.0
+    companion: str = ""
 
     def to_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        if not self.companion:
+            data.pop("companion")
+        return data
+
+    def split_windows(self):
+        first = replace(self, companion="")
+        spec = json.loads(self.companion)
+        second = type(self).from_dict(spec["parameters"])
+        if second.companion or not (
+            first.center + first.right < second.center - second.left
+            or second.center + second.right < first.center - first.left
+        ):
+            raise ValueError("Complementary windows must be disjoint and nonrecursive")
+        return first, second, spec.get("projection")
 
     @classmethod
     def from_dict(cls, data):
@@ -740,6 +755,11 @@ class RavenSearch(Raven):
 
     def protected_writers(self, p):
         """Select within the active window, counting actual writers in sparse layouts."""
+        if p.companion:
+            first, second, _ = p.split_windows()
+            return sorted(
+                self.protected_writers(first) + self.protected_writers(second)
+            )
         layers = sorted(self.window_amounts(p))
         if p.input_fit != 3 or not getattr(self, "preservation_risk", None):
             return layers if 0 < p.input_fit <= self._preservation_modes() else []
@@ -1632,12 +1652,25 @@ class RavenSearch(Raven):
                         "kl_divergence": scores[kl],
                     }
                 )
+            if len(rows) % 4 == 3:
+                from .raven_controls import discovery
+
+                params, _ = discovery(
+                    self, rows, getattr(self.heretic_settings, "seed", None)
+                )
+                proposal = self._unique_probe(
+                    ctx,
+                    rows,
+                    [("independent_coverage", None, Parameters.from_dict(params))],
+                )
+                if proposal:
+                    params, attrs = proposal
+                    active.enqueue_trial(params, user_attrs=attrs)
+                    return
             if self.settings.explore_strength and len(rows) >= 6 and len(rows) % 4 == 2:
                 candidates = (
                     ("strength_control", parent["trial"], Parameters.from_dict(params))
-                    for parent, params in raven_options.frontier(
-                        rows, saved["max_kld"]
-                    )
+                    for parent, params in raven_options.frontier(rows, saved["max_kld"])
                 )
                 proposal = self._unique_probe(ctx, rows, candidates)
                 if proposal:
@@ -1718,9 +1751,13 @@ class RavenSearch(Raven):
             if self.settings.explore_strength
             and "boost" in getattr(trial, "_fixed_params", {})
             else 1.0,
+            getattr(trial, "user_attrs", {}).get("companion", ""),
         )
 
     def window_amounts(self, p):
+        if p.companion:
+            first, second, _ = p.split_windows()
+            return self.window_amounts(first) | self.window_amounts(second)
         indices = [
             i for i in self.modules if p.center - p.left <= i <= p.center + p.right
         ]
@@ -1745,7 +1782,26 @@ class RavenSearch(Raven):
     @torch.no_grad()
     def modify_model(self, ctx, parameters):
         self.reset_model(ctx)
-        p = parameters
+        self.factors.clear()
+        self.amounts = {}
+        self.edits = {}
+        if not parameters.companion:
+            return self._write_window(ctx, parameters)
+        first, second, projection = parameters.split_windows()
+        original = getattr(self, "method", None)
+        try:
+            self._write_window(ctx, first)
+            if projection is not None and original != "continuous":
+                self.method = projection
+            self._write_window(ctx, second)
+        except BaseException:
+            self.reset_model(ctx)
+            raise
+        finally:
+            if original is not None:
+                self.method = original
+
+    def _write_window(self, ctx, p):
         if (
             p.center not in self.modules
             or p.source not in self.bases
@@ -1767,9 +1823,6 @@ class RavenSearch(Raven):
         self.preservation = p.preservation
         shared = self.bases[p.source][:, : p.rank]
         self.basis = shared
-        self.factors.clear()
-        self.amounts = {}
-        self.edits = {}
         if p.ara not in raven_ara.ARMS or (p.ara != "raven" and not self.settings.ara):
             raise ValueError("Unsupported Raven ARA arm")
         try:
@@ -2463,6 +2516,13 @@ class RavenSearch(Raven):
 
         def proposals():
             for candidate in self._budgeted_candidates(rows, max_kld, budget):
+                if len(rows) % 4 == 3:
+                    from .raven_controls import discovery
+
+                    params, _ = discovery(self, rows, seed)
+                    yield "independent_coverage", None, Parameters.from_dict(params)
+                    if len(rows) >= budget:
+                        break
                 yield candidate
                 if len(rows) >= budget:
                     break
@@ -2497,6 +2557,13 @@ class RavenSearch(Raven):
                     yield candidate
                     if len(rows) - start >= refinement_budget:
                         break
+
+            if explore_compliance:
+                from .raven_controls import offline_pair
+
+                pair = offline_pair(rows, max_kld)
+                if pair:
+                    yield "complementary", None, Parameters.from_dict(pair)
 
         try:
             for phase, parent, p in proposals():

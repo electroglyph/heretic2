@@ -852,6 +852,7 @@ def independent_search(modifier, rows, limit, budget):
                 "strength_control",
                 "compliance",
                 "preservation_control",
+                "independent_coverage",
             ):
                 shared.append(row)
             else:
@@ -860,7 +861,13 @@ def independent_search(modifier, rows, limit, budget):
         # Boosts have their own scheduled slots. Charging them to the shared
         # arm would starve transfers when boosts run every fourth trial.
         counts[None] = sum(
-            r["phase"] not in ("strength_control", "compliance", "preservation_control")
+            r["phase"]
+            not in (
+                "strength_control",
+                "compliance",
+                "preservation_control",
+                "independent_coverage",
+            )
             for r in shared
         )
         for arm in sorted(counts, key=counts.get):

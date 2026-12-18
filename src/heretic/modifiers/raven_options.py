@@ -422,6 +422,44 @@ def _next_gain(history, perfect):
         return parent, min(gains, key=lambda g: abs(g - best - step))
 
 
+def _boost_floor(rows):
+    """Pause escalation after three independent misses until discovery advances."""
+    baselines = {}
+    tested = set()
+    misses = 0
+    peak = 0.0
+    floor = -1.0
+    for row in rows:
+        p = row["parameters"]
+        key = (
+            row.get("projection"),
+            tuple(sorted((k, v) for k, v in p.items() if k != "boost")),
+        )
+        rate = row["compliance_rate"]
+        gain = p.get("boost", 1.0)
+        if gain == 1:
+            baselines[key] = row
+            peak = max(peak, rate)
+        elif gain > 1 and key in baselines:
+            base = baselines[key]
+            digest = base.get("adaptive_digest") or base.get("weights_sha256") or key
+            if rate > base["compliance_rate"]:
+                tested.clear()
+                misses = 0
+                floor = -1.0
+            elif digest not in tested:
+                tested.add(digest)
+                misses += 1
+                if misses >= 3:
+                    floor = peak
+    return floor
+
+
+def boosts_stalled(rows):
+    floor = _boost_floor(rows)
+    return floor >= 0 and not any(r["compliance_rate"] > floor for r in rows)
+
+
 def frontier(rows, limit=None, *, balanced=False):
     """Schedule a supported gain change, or return the slot to normal search."""
     from collections import Counter
@@ -444,6 +482,8 @@ def frontier(rows, limit=None, *, balanced=False):
         )
         groups.setdefault(key, {})[gain] = row
 
+    stalled_at = _boost_floor(rows) if not perfect else -1
+
     # Do not spend every spare slot walking down a long tail of weak edits.
     # Use the leading screen's sampling uncertainty as a priority band.
     leader = max(rows, key=lambda r: r["compliance_rate"], default=None)
@@ -457,7 +497,10 @@ def frontier(rows, limit=None, *, balanced=False):
         proposal = _next_gain(history, perfect)
         if proposal:
             parent, gain = proposal
-            if parent["compliance_rate"] < floor:
+            if (
+                parent["compliance_rate"] < floor
+                or parent["compliance_rate"] <= stalled_at
+            ):
                 continue
             family = parent["parameters"].get("ara", "raven"), parent.get("projection")
             options.append((parent, gain, visits[family] if balanced else 0))
@@ -592,7 +635,11 @@ def compliance_refinements(rows):
 
 def refinement_factors(rate, rows):
     yield 0.875
-    if rate > 0 and not any(r["compliance_rate"] == 1 for r in rows):
+    if (
+        rate > 0
+        and not boosts_stalled(rows)
+        and not any(r["compliance_rate"] == 1 for r in rows)
+    ):
         yield 1 + min(0.125, (1 - rate) / 2)
 
 

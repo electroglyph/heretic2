@@ -2439,3 +2439,37 @@ def test_strength_default_adaptive_startup_resume():
     assert boosted.params["boost"] == 1.0625
     assert study.trials[7].user_attrs["adaptive_digest"]
     assert not mod.snapshots
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+def test_complementary_disjoint_exact_replay_and_reset(model_type):
+    from dataclasses import replace
+    from heretic.modifiers.raven_controls import complementary
+
+    ctx = model_type()
+    mod = window_search()
+    mod.init(ctx)
+    base = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
+    expected = {}
+    rows = []
+    for j, layer in enumerate([min(mod.modules),max(mod.modules)]):
+        p = replace(base, center=layer,left=0,right=0, strength=.1*(j+1))
+        mod.modify_model(ctx,p)
+        expected[layer] = mod.modules[layer].weight.detach().clone()
+        mod.reset_model(ctx)
+        rows.append(dict(trial=j+1,parameters=p.to_dict(),hits_by_prompt=[1-j,j],
+                         prompt_count=2,kl_divergence=.03,compliance_rate=.5))
+    params,attrs=complementary(rows,.1)
+    pair=mod.parameters_class.from_dict(dict(params,companion=attrs["companion"]))
+    assert set(mod.window_amounts(pair))==set(expected)
+    for _ in range(2):
+        mod.modify_model(ctx,mod.parameters_class.from_dict(pair.to_dict()))
+        assert set(mod.amounts)==set(expected)
+        for i,w in expected.items():
+            assert torch.equal(mod.modules[i].weight,w)
+        mod.reset_model(ctx)
+        assert not mod.snapshots
+    with pytest.raises(ValueError,match="disjoint"):
+        mod.modify_model(ctx,replace(pair,center=max(mod.modules)))
+    assert not mod.snapshots
+    assert complementary(rows+[dict(rows[0],trial=3,parameters=pair.to_dict(),pair_trials=[1,2])],.1) is None

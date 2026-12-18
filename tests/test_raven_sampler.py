@@ -225,3 +225,106 @@ def test_offline_measured_sequence_reacts_to_results_and_replays():
         )
     )
     assert not list(probes)
+
+
+def test_boost_pause_requires_distinct_failures_and_new_discovery():
+    from heretic.modifiers.raven_options import frontier, boosts_stalled
+
+    rows = []
+
+    def add(source, rate, gain=1.0):
+        rows.append(
+            dict(
+                trial=len(rows) + 1,
+                parameters=dict(source=source, boost=gain),
+                compliance_rate=rate,
+                kl_divergence=0.04,
+            )
+        )
+
+    for i in range(2):
+        add(i, 0.6)
+        add(i, 0.5, 1.125)
+        add(i, 0.5, 1.0625)
+    assert not boosts_stalled(rows)
+    add(2, 0.6)
+    add(2, 0.6, 1.125)
+    add(3, 0.59)
+    assert boosts_stalled(rows) and not list(frontier(rows, 0.1))
+    add(4, 0.7)
+    assert [r["parameters"]["source"] for r, _ in frontier(rows, 0.1)] == [4]
+    add(4, 0.6, 1.125)
+    assert not list(frontier(rows, 0.1))
+    add(5, 1.0)
+    assert not list(frontier(rows, 0.1))
+
+
+def test_pair_scores_excluded_from_gp(monkeypatch):
+    study = optuna.create_study()
+    for score in (1.0, 2.0):
+        t = study.ask()
+        t.suggest_float("strength", 0.1, 1.0)
+        if score == 2.0:
+            t.set_user_attr("companion", "second window")
+        study.tell(t, score)
+    observed = []
+
+    def record(self, study, trial, space):
+        observed.extend(t.value for t in study.trials)
+        return {}
+
+    monkeypatch.setattr(GPSampler, "sample_relative", record)
+    sampler = RavenSearch.sampler_class(seed=1, n_startup_trials=1)
+    sampler.sample_relative(study, study.ask(), study.trials[0].distributions)
+    assert observed == [1.0]
+    assert len(study.trials) == 3
+
+
+def test_discovery_survives_busy_control_queue():
+    from types import SimpleNamespace as NS
+    from heretic.modifiers.raven_controls import schedule
+
+    mod = NS(
+        modules=range(16),
+        bases=range(16),
+        ridges=[0.05],
+        radius=3,
+        rank_limit=lambda _: 1,
+        input_fit_limit=lambda _: 0,
+        settings=NS(ara=False, local_fractions=[], norm_profile=[]),
+    )
+    rows = []
+
+    def enqueue(params, user_attrs):
+        rows.append(
+            dict(
+                parameters=params,
+                evidence_id="a",
+                compliance_rate=0.0,
+                trial=len(rows),
+                **user_attrs,
+            )
+        )
+
+    def ordinary(queue, *args):
+        queue.enqueue_trial(
+            dict(source=0, center=0, rank=1, ridge=0.05),
+            user_attrs=dict(phase="adaptive"),
+        )
+
+    for _ in range(50):
+        schedule(
+            NS(enqueue_trial=enqueue),
+            mod,
+            rows,
+            "a",
+            None,
+            ordinary,
+            budget=100,
+            interval=4,
+            seed=1,
+            limit=0.1,
+        )
+    sources = [r["parameters"]["source"] for r in rows if r["phase"] == "coverage"]
+    assert len(sources) == len(set(sources)) == 12
+    assert 0 not in sources
