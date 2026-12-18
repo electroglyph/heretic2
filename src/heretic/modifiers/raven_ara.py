@@ -631,7 +631,7 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
 
         # Keep the original balanced controls interleaved after startup.
         balanced = n >= budget and (offset // interval) % 2 == 1
-        pair = next((stronger if balanced else frontier)(rows), None)
+        pair = next((stronger if balanced else frontier)(rows, limit), None)
         if pair:
             parent, params = pair
             if "projection" in parent:
@@ -1166,7 +1166,7 @@ def search_standalone(
             ):
                 from .raven_options import enqueue_strength
 
-                enqueue_strength(study, budget)
+                enqueue_strength(study, budget, limit)
             study.optimize(objective, n_trials=1)
             if checkpoint:
                 checkpoint(completed())

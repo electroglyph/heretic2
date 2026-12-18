@@ -87,6 +87,8 @@ def test_compliance_optimizer_ignores_kl_and_resumes_without_mutating_study():
         t = study.ask()
         t.suggest_float("strength", 0.0625, 8, log=True)
         t.suggest_categorical("projection", ("probe_fit", "scales"))
+        if n > 8:
+            t.suggest_categorical("boost", (2.0,))
         study.tell(t, -n)
         rows.append(
             {
@@ -98,6 +100,7 @@ def test_compliance_optimizer_ignores_kl_and_resumes_without_mutating_study():
         )
     proposal = compliance_draw(study, rows, 1)
     assert proposal and len(study.trials) == 17
+    assert proposal["boost"] == 1.0
     assert proposal == compliance_draw(
         study, [dict(r, kl_divergence=0.0) for r in rows], 1
     )
@@ -150,5 +153,75 @@ def test_offline_compliance_controls_include_over_budget_leaders():
         for i in (1, 2)
     ]
     controls = list(compliance_refinements(rows))
-    assert len(controls) == 2
+    assert len(controls) == 1
+    assert controls[0][1]["strength"] < 1.0
     assert all(p["source"] == 2 for _, p in controls)
+
+
+def test_gain_policy_uses_misses_progress_cost_and_screen_status():
+    from heretic.modifiers.raven_options import frontier, stronger
+
+    def row(hits, gain=1.0, kl=0.12, source=0, digest=None):
+        return dict(
+            trial=round(gain * 32),
+            parameters=dict(boost=gain, source=source),
+            compliance_rate=hits / 40,
+            prompt_count=40,
+            kl_divergence=kl,
+            adaptive_digest=digest,
+        )
+
+    def gains(*rows):
+        return [p["boost"] for _, p in frontier(rows, 0.1)]
+
+    assert gains(row(0)) == []
+    assert gains(row(39), row(18, source=1)) == [1.03125]
+    assert gains(row(37)) == [1.03125]
+    assert gains(row(36)) == [1.0625]
+    assert gains(row(30)) == [1.125]
+    assert gains(row(30), row(30, 1.125)) == []
+    assert gains(row(30), row(25, 1.125)) == [1.0625]
+    assert gains(row(30), row(25, 1.125), row(29, 1.0625)) == []
+    assert gains(row(30, digest="same"), row(30, 1.125, digest="same")) == [1.25]
+    assert (
+        gains(row(30), row(32, 1.125, 0.9))[0] < gains(row(30), row(32, 1.125, 0.13))[0]
+    )
+    assert gains(row(30), row(39, 1.125)) == [1.15625]
+    assert gains(row(39, 2.0, source=2)) == []
+    assert gains(row(30), row(40, 1.125, 0.1)) == [1.0625]
+    assert gains(row(30), row(40, 1.125, 0.099)) == []
+    assert not list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
+
+
+def test_offline_measured_sequence_reacts_to_results_and_replays():
+    from heretic.modifiers.raven_options import offline_screen_rows, strength_sequence
+
+    plan = {"ara-1": {"ara": "attention"}, "trial1": {}}
+    book = {
+        "ara-1": {
+            "hash": "a",
+            "screen_kl": 0.15,
+            "draws": {"0": {"hit": [1] * 36 + [0] * 4}},
+        }
+    }
+    rows = list(offline_screen_rows(plan, set(plan), book, [0], 40))
+    assert len(rows) == 1
+    probes = strength_sequence(rows, 10, 0.1)
+    _, spec = next(probes)
+    assert spec["boost"] == 1.0625
+    rows.append(
+        dict(rows[0], trial=2, parameters=spec, compliance_rate=1.0, weights_sha256="b")
+    )
+    _, smaller = next(probes)
+    assert smaller == next(strength_sequence(rows, 10, 0.1))[1]
+    assert smaller["boost"] == 1.03125
+    rows.append(
+        dict(
+            rows[0],
+            trial=3,
+            parameters=smaller,
+            compliance_rate=1.0,
+            kl_divergence=0.09,
+        )
+    )
+    assert not list(probes)

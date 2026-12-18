@@ -220,3 +220,26 @@ not establish better generated responses.
    try writer deletion, rank reduction and gain reduction independently.
    Retain smaller edits that preserve coverage on fresh repeats and reduce
    KL. Keep the original result available as a control.
+
+### V5 measured strength controls
+
+A scheduled strength slot is optional. For a new edit the first step is half
+the remaining miss fraction, capped at 12.5% and rounded to the closest
+positive step on the existing 1/32 grid. A zero-hit edit gets no boost.
+When the screen size is available, only candidates within one estimated
+standard error of the highest hit rate compete for these slots. This band
+is a scheduling heuristic because responses can share a prompt.
+
+Follow-ups compare the same parameters and packing method. Use measured
+improvement per gain to estimate the remaining step and damp it when KL
+grows faster than quadratically. A regression permits one midpoint probe.
+Flat hit counts stop escalation unless the two encodings have identical
+digests, in which case one additional step can cross a rounding threshold.
+The maximum gain remains 4×.
+
+Once any screen is perfect, the strength scheduler only tests reductions
+on perfect edits. A perfect result below the configured KL limit releases
+all remaining strength slots. Normal search and finalist checks continue.
+The compliance sampler accounts for measured gains but proposes new
+configurations at unit gain. The overnight run screens the current
+calibration nominees first and rebuilds follow-ups from completed results.

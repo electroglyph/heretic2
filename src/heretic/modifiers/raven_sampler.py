@@ -48,13 +48,12 @@ def compliance_draw(study, rows, seed):
     ]
     if not observations or not any(r["compliance_rate"] for r in rows):
         return None
-    # Learn jointly from boosted and ordinary screens. Draw boost only
-    # from gains already measured by the matched strength scheduler.
+    # Model the effect of past boosts without assigning them to new edits.
     space = {}
     for t in observations:
         space.update(t.distributions)
     space.pop("boost", None)
-    gains = sorted({t.params.get("boost", 1.0) for t in observations})
+    gains = sorted({1.0, *(t.params.get("boost", 1.0) for t in observations)})
     if gains != [1.0]:
         space["boost"] = optuna.distributions.CategoricalDistribution(gains)
     if not space:
@@ -79,6 +78,10 @@ def compliance_draw(study, rows, seed):
         )
     if not seen:
         return None
+    # Learn from boosted observations, but require a measured baseline
+    # before applying any gain to the newly sampled configuration.
     proposal = shadow.ask(fixed_distributions=space).params
+    if "boost" in proposal:
+        proposal["boost"] = 1.0
     if tuple((k, proposal[k]) for k in space) not in seen:
         return proposal

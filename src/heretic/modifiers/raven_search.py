@@ -1635,7 +1635,9 @@ class RavenSearch(Raven):
             if self.settings.explore_strength and len(rows) >= 6 and len(rows) % 4 == 2:
                 candidates = (
                     ("strength_control", parent["trial"], Parameters.from_dict(params))
-                    for parent, params in raven_options.frontier(rows)
+                    for parent, params in raven_options.frontier(
+                        rows, saved["max_kld"]
+                    )
                 )
                 proposal = self._unique_probe(ctx, rows, candidates)
                 if proposal:
@@ -2466,7 +2468,7 @@ class RavenSearch(Raven):
                     break
             if self.settings.explore_strength:
                 for parent, params in raven_options.strength_sequence(
-                    rows, 2 * len(raven_ara.ARMS)
+                    rows, 2 * len(raven_ara.ARMS), max_kld
                 ):
                     yield (
                         "strength_control",

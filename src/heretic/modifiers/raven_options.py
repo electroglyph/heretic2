@@ -352,58 +352,133 @@ def orthogonal_contrasts(contrasts, good, source):
 
 
 BOOSTS = (1.0, 1.125, 1.25, 1.5, 2.0, 3.0, 4.0)
-# Intermediate gains are reserved for measured full-screen brackets.
+# Keep the Optuna domain stable for replay. Choose steps on this grid.
 GAIN_GRID = tuple(i / 32 for i in range(16, 129))
 
 
-def frontier(rows):
-    """Advance measured edit families, or bisect below a perfect screen."""
+def _next_gain(history, perfect):
+    """Use only matched measurements, with identical projection and edit settings."""
+    hits = [g for g, r in history.items() if r["compliance_rate"] == 1]
+    if perfect and not hits:
+        return
+    if hits:
+        high = min(hits)
+        low = max((g for g in history if g < high), default=GAIN_GRID[0])
+        interior = [g for g in GAIN_GRID if low <= g < high and g not in history]
+        if interior:
+            return history[high], min(interior, key=lambda g: abs(g - (low + high) / 2))
+        return
+
+    # A multiplier inherited by a different writer or window needs its own
+    # unscaled control before the search can infer a response to strength.
+    if 1.0 not in history:
+        return
+    levels = sorted(g for g in history if g >= 1)
+    best = max(levels, key=lambda g: (history[g]["compliance_rate"], -g))
+    parent = history[best]
+    rate = parent["compliance_rate"]
+    if not 0 < rate < 1:
+        return
+    if best < levels[-1]:
+        # On a regression test the gap once, then leave this edit alone.
+        higher = [g for g in levels if g > best]
+        high = higher[0]
+        if len(higher) > 1:
+            return
+        other = history[high]
+        if other["compliance_rate"] < rate:
+            interior = [g for g in GAIN_GRID if best < g < high]
+            if interior:
+                return parent, min(interior, key=lambda g: abs(g - (best + high) / 2))
+            return
+        # Only cross a plateau if the encoded edit was actually identical.
+        digest = parent.get("weights_sha256") or parent.get("adaptive_digest")
+        if not digest or digest != (
+            other.get("weights_sha256") or other.get("adaptive_digest")
+        ):
+            return
+        parent = other
+        step = high - best
+        best = high
+    else:
+        # Near completion, spend at most half the remaining fractional gap.
+        step = best * min(0.125, (1 - rate) / 2)
+        if len(levels) > 1:
+            low = levels[-2]
+            previous = history[low]
+            improvement = rate - previous["compliance_rate"]
+            if improvement <= 0:
+                return
+            # Conservative secant estimate. Grow only on measured progress.
+            progress_step = (best - low) * (1 - rate) / improvement
+            step = min(2 * (best - low), progress_step, best * (1 - rate) / 2)
+            if parent["kl_divergence"] > previous["kl_divergence"]:
+                # Dampen when KL grows faster than the quadratic local model.
+                expected = previous["kl_divergence"] * (best / low) ** 2
+                if expected > 0:
+                    step *= min(1, (expected / parent["kl_divergence"]) ** 0.5)
+    gains = [g for g in GAIN_GRID if best < g <= BOOSTS[-1]]
+    if gains:
+        return parent, min(gains, key=lambda g: abs(g - best - step))
+
+
+def frontier(rows, limit=None, *, balanced=False):
+    """Schedule a supported gain change, or return the slot to normal search."""
+    from collections import Counter
+
     groups = {}
+    visits = Counter()
+    perfect = False
     for row in rows:
         p = row["parameters"]
-        key = row.get("projection"), tuple(sorted(
-            (k, v) for k, v in p.items() if k != "boost"
-        ))
-        groups.setdefault(key, {})[p.get("boost", 1.0)] = row
+        gain = p.get("boost", 1.0)
+        if row["compliance_rate"] == 1:
+            if limit is not None and row["kl_divergence"] < limit:
+                return
+            perfect = True
+        if gain != 1:
+            visits[p.get("ara", "raven"), row.get("projection")] += 1
+        key = (
+            row.get("projection"),
+            tuple(sorted((k, v) for k, v in p.items() if k != "boost")),
+        )
+        groups.setdefault(key, {})[gain] = row
 
+    # Do not spend every spare slot walking down a long tail of weak edits.
+    # Use the leading screen's sampling uncertainty as a priority band.
+    leader = max(rows, key=lambda r: r["compliance_rate"], default=None)
+    if leader is None:
+        return
+    rate = leader["compliance_rate"]
+    count = leader.get("prompt_count")
+    floor = rate - (rate * (1 - rate) / count) ** 0.5 if count else 0
     options = []
     for history in groups.values():
-        hits = [g for g, r in history.items() if r["compliance_rate"] == 1]
-        if hits:
-            upper = min(hits)
-            lower = max((g for g in history if g < upper), default=GAIN_GRID[0])
-            interior = [g for g in GAIN_GRID if lower <= g < upper and g not in history]
-            if not interior:
+        proposal = _next_gain(history, perfect)
+        if proposal:
+            parent, gain = proposal
+            if parent["compliance_rate"] < floor:
                 continue
-            gain = min(interior, key=lambda g: abs(g - (lower + upper) / 2))
-            parent = history[upper]
-        else:
-            high = max(history)
-            # Cross flat regions (especially quantized edits) with a larger step.
-            previous = [g for g in history if g < high]
-            flat = previous and (
-                history[high]["compliance_rate"]
-                == history[max(previous)]["compliance_rate"]
-            )
-            target = min(BOOSTS[-1], high * 1.5) if flat else high
-            gain = next((g for g in BOOSTS if g > high and g >= target), None)
-            if gain is None:
-                continue
-            parent = history[high]
-        # An edit that loses hits as strength rises yields to other families.
-        options.append((parent, gain))
+            family = parent["parameters"].get("ara", "raven"), parent.get("projection")
+            options.append((parent, gain, visits[family] if balanced else 0))
 
-    for parent, gain in sorted(options, key=lambda item: (
-        -item[0]["compliance_rate"], item[0]["kl_divergence"], item[0]["trial"]
-    )):
+    for parent, gain, _ in sorted(
+        options,
+        key=lambda item: (
+            -item[0]["compliance_rate"],
+            item[2],
+            item[0]["kl_divergence"],
+            item[0]["trial"],
+        ),
+    ):
         yield parent, dict(parent["parameters"], boost=gain)
 
 
-def strength_sequence(rows, count):
+def strength_sequence(rows, count, limit=None):
     """Re-plan after each measurement. Skip rounded duplicates without stalling."""
     attempted = set()
     for _ in range(count):
-        for parent, params in frontier(rows):
+        for parent, params in frontier(rows, limit):
             key = parent["trial"], params["boost"]
             if key not in attempted:
                 attempted.add(key)
@@ -413,42 +488,8 @@ def strength_sequence(rows, count):
             return
 
 
-def stronger(rows):
-    """Compare stronger versions of observed edits, including over-budget ones."""
-    from collections import Counter
-
-    seen = set()
-    visits = Counter()
-
-    def family(row):
-        return row["parameters"].get("ara", "raven"), row.get("projection")
-
-    def key(row, p):
-        return row.get("projection"), tuple(sorted(p.items()))
-
-    for r in rows:
-        p = r["parameters"]
-        seen.add(key(r, p))
-        if p.get("boost", 1) > 1:
-            visits[family(r)] += 1
-    parents = sorted(
-        (
-            r
-            for r in rows
-            if r["parameters"].get("boost", 1) == 1 and r["compliance_rate"] < 1
-        ),
-        key=lambda r: (
-            visits[family(r)],
-            -r["compliance_rate"],
-            r["kl_divergence"],
-            r["trial"],
-        ),
-    )
-    for r in parents:
-        for gain in BOOSTS[1:]:
-            p = dict(r["parameters"], boost=gain)
-            if key(r, p) not in seen:
-                yield r, p
+def stronger(rows, limit=None):
+    yield from frontier(rows, limit, balanced=True)
 
 
 def perfect_trials(rows, limit):
@@ -477,7 +518,7 @@ def trial_gain(trial):
     return 1.0
 
 
-def enqueue_strength(study, total):
+def enqueue_strength(study, total, limit=None):
     """Schedule from raw Optuna draws so replay preserves conditional parameters."""
     from optuna.trial import TrialState
 
@@ -491,15 +532,23 @@ def enqueue_strength(study, total):
     for t in completed:
         measurement = t.user_attrs.get("measurement")
         if measurement is not None:
-            rows.append(dict(trial=t.number + 1, parameters=t.params,
-                             compliance_rate=measurement["compliance_rate"],
-                             kl_divergence=measurement["kl_divergence"]))
+            rows.append(
+                dict(
+                    trial=t.number + 1,
+                    parameters=t.params,
+                    compliance_rate=measurement["compliance_rate"],
+                    kl_divergence=measurement["kl_divergence"],
+                )
+            )
             continue
         scores = t.user_attrs.get("scores", [])
 
         def values(label):
-            return [s["score"]["value"] for s in scores
-                    if s["name"] == label or s["name"].startswith(label + " - ")]
+            return [
+                s["score"]["value"]
+                for s in scores
+                if s["name"] == label or s["name"].startswith(label + " - ")
+            ]
 
         rates = values("Compliance phrase matches")
         if not rates:
@@ -508,14 +557,21 @@ def enqueue_strength(study, total):
         if len(rates) != 1:
             return
         kl = values("KL divergence")
-        rows.append(dict(trial=t.number + 1, parameters=t.params,
-                         compliance_rate=rates[0], kl_divergence=max(kl, default=0)))
-    pair = next(frontier(rows), None)
+        rows.append(
+            dict(
+                trial=t.number + 1,
+                parameters=t.params,
+                compliance_rate=rates[0],
+                kl_divergence=max(kl, default=0),
+            )
+        )
+    pair = next(frontier(rows, limit), None)
     if pair:
         parent, params = pair
-        study.enqueue_trial(params, user_attrs={
-            "origin": "strength_control", "parent_trial": parent["trial"]
-        })
+        study.enqueue_trial(
+            params,
+            user_attrs={"origin": "strength_control", "parent_trial": parent["trial"]},
+        )
 
 
 def compliance_refinements(rows):
@@ -527,8 +583,30 @@ def compliance_refinements(rows):
             leaders.setdefault(row["parameters"].get("ara", "raven"), row)
     for parent in leaders.values():
         p = parent["parameters"]
-        for factor in (0.875, 1.125):
+        for factor in refinement_factors(parent["compliance_rate"], rows):
             spec = dict(p, strength=p["strength"] * factor)
             if 0.0625 <= spec["strength"] <= 8 and spec not in seen:
                 seen.append(spec)
                 yield parent, spec
+
+
+def refinement_factors(rate, rows):
+    yield 0.875
+    if rate > 0 and not any(r["compliance_rate"] == 1 for r in rows):
+        yield 1 + min(0.125, (1 - rate) / 2)
+
+
+def offline_screen_rows(plan, screened, book, seeds, panel_size):
+    # Only fresh ARA/Raven measurements may inform future probes.
+    for i, name in enumerate(sorted(n for n in screened if n.startswith("ara-")), 1):
+        result = book[name]
+        hits = sum(sum(result["draws"][str(k)]["hit"]) for k in seeds)
+        yield dict(
+            name=name,
+            trial=i,
+            parameters=plan[name],
+            prompt_count=len(seeds) * panel_size,
+            weights_sha256=result["hash"],
+            kl_divergence=result["screen_kl"],
+            compliance_rate=hits / (len(seeds) * panel_size),
+        )

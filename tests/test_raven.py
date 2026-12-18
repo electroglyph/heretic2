@@ -2313,10 +2313,10 @@ def test_over_budget_strength_probes_and_full_hits():
     assert raven_ara.enqueue(study, mod, rows, .1, 2, 0)
     trial = study.ask()
     boosted = mod.suggest_parameters(ctx, trial)
-    assert boosted.to_dict() == dict(p, boost=1.125)
+    assert boosted.to_dict() == dict(p, boost=1.03125)
     assert trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
     rows.append(dict(rows[0], trial=2, parameters=boosted.to_dict(), compliance_rate=1.,kl_divergence=.1))
-    assert next(raven_options.stronger(rows))[1]["boost"] == 1.25
+    assert not list(raven_options.stronger(rows))
     assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
     assert not raven_search.finalist_shortlist(rows, max_kld=.1)
 
@@ -2336,12 +2336,12 @@ def test_strength_frontier_packed_startup_and_refinement():
     assert attrs["parent_trial"] == 6 and attrs["adaptive_phase"] == "strength_control"
     assert params.pop("projection") == "probe_fit"
     assert params == dict(source=6, boost=1.125)
-    rows.append(dict(rows[-1], trial=7, parameters=params))
+    rows.append(dict(rows[-1], trial=7, parameters=params, compliance_rate=.75))
     parent, proposal = next(raven_options.frontier(rows))
-    assert parent["trial"] == 7 and proposal["boost"] == 2
+    assert parent["trial"] == 7 and proposal["boost"] == 1.25
     rows.append(dict(parent, trial=8, parameters=proposal, compliance_rate=1., kl_divergence=.7))
     parent, refined = next(raven_options.frontier(rows))
-    assert parent["trial"] == 8 and refined["boost"] == 1.5625
+    assert parent["trial"] == 8 and refined["boost"] == 1.1875
     assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
 
 
@@ -2436,6 +2436,6 @@ def test_strength_default_adaptive_startup_resume():
     assert len(study.trials) == 8
     boosted = study.trials[6]
     assert boosted.user_attrs["adaptive_phase"] == "strength_control"
-    assert boosted.params["boost"] == 1.125
+    assert boosted.params["boost"] == 1.0625
     assert study.trials[7].user_attrs["adaptive_digest"]
     assert not mod.snapshots
