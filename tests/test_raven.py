@@ -2607,3 +2607,131 @@ def test_sensitive_window_narrows_from_checkpoint_without_new_forwards():
     assert json.loads(attrs["allocation"]) == {"1": 4.0}
     assert params["projection"] == "hybrid"
     assert "allocation" not in params
+
+
+@pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+def test_increase_favors_low_risk_and_keeps_window_budget(model_type):
+    from dataclasses import replace
+
+    ctx = model_type()
+    mod = window_search()
+    mod.init(ctx)
+    p = replace(
+        mod.parameters_class.from_dict(mod.nominees[0]["parameters"]),
+        center=min(mod.modules),
+        left=0,
+        right=max(mod.modules) - min(mod.modules),
+        strength=0.01,
+        boost=1.0,
+        decay=0.75,
+        edge=1.25,
+    )
+    before = mod.window_amounts(p)
+    mod.preservation_risk = {
+        (p.source, p.ridge, i): [float(i + 1)] * p.rank for i in before
+    }
+    assert mod.window_amounts(p) == before
+    increased = replace(p, boost=1.5)
+    after = mod.window_amounts(increased)
+    assert sum(after.values()) == pytest.approx(1.5 * sum(before.values()))
+    assert all(after[i] >= before[i] for i in before)
+    lo, hi = min(before), max(before)
+    assert after[lo] / before[lo] > 1.5 > after[hi] / before[hi]
+    mod.modify_model(ctx, increased)
+    expected = mod._applied_digest()
+    mod.reset_model(ctx)
+    mod.modify_model(ctx, mod.parameters_class.from_dict(increased.to_dict()))
+    assert mod._applied_digest() == expected
+    mod.reset_model(ctx)
+
+
+def test_boost_boundaries_and_calibration():
+    from heretic.modifiers.raven_options import boost_factors, calibration_cost
+
+    costs = {0: 0.0, 1: 0.1, 2: 1.0}
+    for gain in [0.75, 1.0, 4.0]:
+        assert not boost_factors(costs, gain)
+    for gain in [1.03125, 1.5, 3.875]:
+        factors = boost_factors(costs, gain)
+        assert factors[0] > factors[1] > factors[2]
+        assert sum(factors.values()) == pytest.approx(3.0)
+        assert all(1 <= v * gain <= 4 for v in factors.values())
+    assert not boost_factors({0: 0.2, 1: 0.2}, 1.5)
+    assert calibration_cost(torch.zeros(3, 2), torch.ones(4, 2)) == 0
+    assert calibration_cost(torch.ones(3, 2), torch.ones(4, 2)) is None
+
+
+@pytest.mark.parametrize("name", ["abliteration", "ara", "liber", "raven"])
+def test_builtin_nonuniform_boost_saved_with_trial(name):
+    import json
+    import optuna
+    from heretic.modifiers import abliteration, ara, liber, raven
+
+    cls = dict(
+        abliteration=abliteration.Abliteration,
+        ara=ara.ARA,
+        liber=liber.LiberARA,
+        raven=raven.Raven,
+    )[name]
+    mod = object.__new__(cls)
+    model = SimpleNamespace(
+        get_layers=lambda: list(range(8)),
+        get_modifiable_components=lambda: ["attn.o_proj"],
+    )
+    ctx = SimpleNamespace(get_model=lambda: model)
+    mod.order = list(range(8))
+    mod.modules = dict.fromkeys(mod.order)
+    mod.good_prompt_count = mod.bad_prompt_count = 5
+    mod.writer_costs = {i: float(i + 1) for i in mod.order}
+    mod.reference_changes = torch.arange(1.0, 9.0)[:, None].repeat(1, 2)
+    mod.target_changes = torch.ones(8, 2)
+    mod.residual_directions = torch.ones(9, 2)
+    if name == "liber":
+        mod.settings = liber.Settings(window_sampling="endpoints")
+        mod._scan_specs = {i: {0: {"leaky": True}} for i in range(8)}
+        mod._writer_list = lambda *_: [SimpleNamespace(weight=torch.eye(2))] * 2
+        mod.r_planes = torch.eye(2)
+        mod.good_prompts = mod.bad_prompts = [None] * 5
+    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=9))
+    study.enqueue_trial(
+        dict(
+            boost=1.5,
+            center_rank=4,
+            left=1,
+            right=1,
+            start_layer_index=0,
+            end_layer_index=8,
+            **{"attn.o_proj.min_weight_distance": 4.0},
+        )
+    )
+    params = mod.suggest_parameters(ctx, study.ask())
+    assert params.boost_factors
+    factors = list(params.boost_factors.values())
+    assert min(factors) < 1 < max(factors)
+    assert type(params).from_dict(json.loads(json.dumps(params.to_dict()))) == params
+
+
+@pytest.mark.parametrize("mix", [0.0, 0.5, 1.0])
+def test_profile_scales_increment_once(mix):
+    from dataclasses import replace
+
+    ctx = Hybrid()
+    mod = window_search()
+    mod.settings.norm_profile = [0.03]
+    mod.init(ctx)
+    p = replace(
+        mod.parameters_class.from_dict(mod.nominees[0]["parameters"]),
+        left=0,
+        right=0,
+        strength=0.05,
+        decay=1.0,
+        edge=1.0,
+        profile_mix=mix,
+    )
+    mod.modify_model(ctx, p)
+    base = mod.amounts.copy()
+    assert base
+    for boost in (1.125, 0.75):
+        mod.modify_model(ctx, replace(p, boost=boost))
+        assert mod.amounts[p.center] == pytest.approx(base[p.center] * boost)
+    mod.reset_model(ctx)

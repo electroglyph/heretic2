@@ -41,9 +41,13 @@ class Parameters:
     decay: float
     version: int = 2
     boost: float = 1.0
+    boost_factors: dict[str, float] | None = None
 
     def to_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        if not self.boost_factors:
+            data.pop("boost_factors")
+        return data
 
     @classmethod
     def from_dict(cls, data):
@@ -52,7 +56,10 @@ class Parameters:
         return cls(**data)
 
     def to_presentation_dict(self):
-        return {k: f"{v:.5g}" for k, v in self.to_dict().items()}
+        return {
+            k: str(v) if isinstance(v, dict) else f"{v:.5g}"
+            for k, v in self.to_dict().items()
+        }
 
 
 def residual_contrasts(good, bad):
@@ -416,6 +423,7 @@ class Raven(Modifier[Parameters]):
         self.snapshots = {}
         self.factors = {}
         self.scores = {}
+        self.writer_costs = {}
         n = self.settings.probe_per_group
         groups = []
         probes = []
@@ -481,6 +489,11 @@ class Raven(Modifier[Parameters]):
                 if not torch.isfinite(edited).all():
                     raise ValueError(f"Nonfinite Raven probe at layer {i}")
                 self.scores[i] = score
+                drift = (base[:n].exp() * (base[:n] - edited[:n])).sum(-1).mean()
+                self.writer_costs[i] = (
+                    max(0.0, float(drift))
+                    / min(ratio, self.settings.max_relative_norm) ** 2
+                )
             finally:
                 self.reset_model(ctx)
         if not self.scores:
@@ -498,7 +511,7 @@ class Raven(Modifier[Parameters]):
     supports_strength = True
 
     def suggest_parameters(self, ctx, trial):
-        from .raven_options import trial_gain
+        from .raven_options import layer_factors, trial_gain
 
         gain = trial_gain(trial)
         count = len(self.order)
@@ -506,7 +519,7 @@ class Raven(Modifier[Parameters]):
         rank = trial.suggest_int("center_rank", 1, count, log=True)
         radius = max(0, (len(ctx.get_model().get_layers()) - 1) // 4)
         center = self.order[rank - 1]
-        return Parameters(
+        params = Parameters(
             center,
             min(center, trial.suggest_int("left", 0, radius)),
             min(max(self.modules) - center, trial.suggest_int("right", 0, radius)),
@@ -514,6 +527,12 @@ class Raven(Modifier[Parameters]):
             trial.suggest_float("decay", 0.2, 1.0),
             boost=gain,
         )
+
+        params.boost_factors = (
+            layer_factors(self, center - params.left, center + params.right + 1, gain)
+            or None
+        )
+        return params
 
     @torch.no_grad()
     def _apply(self, i, strength):
@@ -538,7 +557,13 @@ class Raven(Modifier[Parameters]):
         try:
             for i in range(p.center - p.left, p.center + p.right + 1):
                 if i in self.factors:
-                    self._apply(i, p.strength * p.boost * p.decay ** abs(i - p.center))
+                    factor = (p.boost_factors or {}).get(str(i), 1.0)
+                    self.edit_cap = (
+                        self.settings.max_relative_norm * p.boost * min(1.0, factor)
+                    )
+                    self._apply(
+                        i, p.strength * p.boost * factor * p.decay ** abs(i - p.center)
+                    )
         except BaseException:
             self.reset_model(ctx)
             raise

@@ -5,7 +5,7 @@
 # See https://github.com/p-e-w/heretic/pull/211 for more information.
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 import torch
@@ -33,9 +33,13 @@ class Parameters(Serializable):
     steer_bad_behavior_weight: float
     overcorrect_relative_weight: float
     neighbor_count: int
+    boost_factors: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.boost_factors:
+            data.pop("boost_factors")
+        return data
 
     def to_presentation_dict(self) -> dict[str, str]:
         return {
@@ -198,6 +202,21 @@ class ARA(Modifier[Parameters]):
         print("Obtaining module I/O for bad prompts...")
         self.bad_module_io = model.get_module_io_batched(bad_prompts)
 
+        from .raven_options import calibration_cost
+
+        self.writer_costs = {}
+        for i, components in enumerate(self.good_module_io):
+            costs = []
+            for kind, modules in components.items():
+                targets = self.bad_module_io[i].get(kind, {})
+                for j, (good, _) in modules.items():
+                    if j in targets:
+                        value = calibration_cost(good, targets[j][0])
+                        if value is not None:
+                            costs.append(value)
+            if costs:
+                self.writer_costs[i] = sum(costs) / len(costs)
+
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
         model.apply_lora(
@@ -207,7 +226,7 @@ class ARA(Modifier[Parameters]):
     supports_strength = True
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
-        from .raven_options import trial_gain
+        from .raven_options import layer_factors, trial_gain
 
         gain = trial_gain(trial)
         layer_count = len(ctx.get_model().get_layers())
@@ -255,6 +274,8 @@ class ARA(Modifier[Parameters]):
             steer_bad_behavior_weight=steer_bad_behavior_weight * gain,
             overcorrect_relative_weight=overcorrect_relative_weight,
             neighbor_count=neighbor_count,
+            boost_factors=layer_factors(self, start_layer_index, end_layer_index, gain)
+            or None,
         )
 
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
@@ -269,6 +290,11 @@ class ARA(Modifier[Parameters]):
             parameters.start_layer_index,
             parameters.end_layer_index,
         ):
+            factor = (parameters.boost_factors or {}).get(str(layer_index), 1.0)
+            local = replace(
+                parameters,
+                steer_bad_behavior_weight=parameters.steer_bad_behavior_weight * factor,
+            )
             for component, modules in model.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
                     # Cast to Linear to access weights and LoRA adapters.
@@ -367,7 +393,7 @@ class ARA(Modifier[Parameters]):
                             bad_output,
                             new_good_output,
                             new_bad_output,
-                            parameters,
+                            local,
                         )
 
                     optimizer = LBFGS(

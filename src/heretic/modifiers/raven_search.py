@@ -372,6 +372,7 @@ class RavenSearch(Raven):
         n = cfg.probe_per_group
         groups, probes, seen = [], [], set()
         self._sensitivity_baseline = None
+        self.writer_costs = {}
         self.prompt_hashes = []
         self.probe_rows = []
         rng = Random(0)
@@ -1088,6 +1089,12 @@ class RavenSearch(Raven):
                     .sum(-1)
                     .mean()
                 )
+                if left == right == 0 and source == initial and center in self.amounts:
+                    n = cfg.probe_per_group
+                    drift = (base[:n].exp() * (base[:n] - edited[:n])).sum(-1).mean()
+                    norm = self.amounts[center] * self.factors[center][1]
+                    if norm > 0:
+                        self.writer_costs[center] = max(0.0, float(drift)) / norm**2
                 sensitivity[center] = max(sensitivity.get(center, 0.0), float(movement))
                 self.probe_rows.append(
                     {
@@ -1658,7 +1665,7 @@ class RavenSearch(Raven):
                     }
                 )
             count = len(rows)
-            if count % 16 == 6 and self.settings.explore_preservation:
+            if count % 16 == 6 and self.settings.preservation_prompts is not None:
                 from .raven_controls import sensitivity_probe
 
                 plan = sensitivity_probe(self, ctx, rows, saved["max_kld"])
@@ -1775,6 +1782,25 @@ class RavenSearch(Raven):
             getattr(trial, "user_attrs", {}).get("allocation", ""),
         )
 
+    def _boost_weights(self, p, weights):
+        """Bias only incremental strength using frozen calibration risk."""
+        if p.boost <= 1 or len(weights) < 2:
+            return {}
+        risk = getattr(self, "preservation_risk", {})
+        costs = {}
+        for i in weights:
+            row = risk.get((p.source, p.ridge, i))
+            if row is not None:
+                costs[i] = row[p.rank - 1] ** 2
+            elif i in getattr(self, "writer_costs", {}):
+                costs[i] = self.writer_costs[i]
+            elif hasattr(self, "guard") and hasattr(self, "target"):
+                coeff = self.bank[p.source, p.ridge, i][: p.rank]
+                reference = (self.guard[i] @ coeff.T).square().mean()
+                target = (self.target[i] @ coeff.T).square().mean()
+                costs[i] = float(reference / target.clamp_min(1e-18))
+        return raven_options.boost_factors(costs, p.boost, weights)
+
     def window_amounts(self, p):
         if p.companion:
             first, second, _ = p.split_windows()
@@ -1783,7 +1809,9 @@ class RavenSearch(Raven):
             i for i in self.modules if p.center - p.left <= i <= p.center + p.right
         ]
         if not self.settings.screen_windows:
-            return {i: p.amplitude(i) * p.boost for i in indices}
+            weights = {i: p.amplitude(i) for i in indices}
+            factors = self._boost_weights(p, weights)
+            return {i: w * p.boost * factors.get(i, 1.0) for i, w in weights.items()}
         # Decay denotes the endpoint fraction, independent of window width.
         # Normalize the squared coefficient budget across all selected writers.
         weights = {}
@@ -1798,7 +1826,11 @@ class RavenSearch(Raven):
             if getattr(self, "stream_fit", None)
             else sum(w * w for w in weights.values()) ** 0.5
         )
-        return {i: p.strength * w / norm * p.boost for i, w in weights.items()}
+        factors = self._boost_weights(p, weights)
+        return {
+            i: p.strength * w / norm * p.boost * factors.get(i, 1.0)
+            for i, w in weights.items()
+        }
 
     @torch.no_grad()
     def modify_model(self, ctx, parameters):
@@ -1849,6 +1881,7 @@ class RavenSearch(Raven):
             raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
+            baseline = self.window_amounts(replace(p, boost=1.0)) if p.boost > 1 else {}
             # Fit the original full window even for isolated measurements.
             # Changing the stream inverse would also change every retained writer.
             joint = self._stream_coefficients(amounts, p) if self.stream_fit else None
@@ -1867,6 +1900,12 @@ class RavenSearch(Raven):
             for i, amount in amounts.items():
                 if allocation is not None and i not in allocation:
                     continue
+                # A fully clipped writer cannot take more than the configured
+                # global cap. Reduce its cap only for a below-average share.
+                local_gain = amount / baseline[i] if baseline.get(i) else p.boost
+                self.edit_cap = self.settings.max_relative_norm * min(
+                    p.boost, local_gain
+                )
                 coeff = joint[i] if joint else self.coefficients_for(p, i)
                 coeff[1:] *= p.secondary
                 self.basis = shared
@@ -1919,10 +1958,8 @@ class RavenSearch(Raven):
                         profile = self.settings.norm_profile
                         k = i - p.center + len(profile) // 2
                         target = profile[max(0, min(k, len(profile) - 1))]
-                        # Interpolate in log norm before the inherited safety cap.
-                        amount *= (
-                            target / ratio
-                        ) ** p.profile_mix * p.boost**p.profile_mix
+                        # window_amounts already includes the per-writer gain.
+                        amount *= (target / ratio) ** p.profile_mix
                     if allocation is not None:
                         amount = min(amount, self.edit_cap / ratio) * allocation[i]
                     self.requested_amounts[i] = amount
@@ -2598,8 +2635,8 @@ class RavenSearch(Raven):
                     if len(rows) - start >= refinement_budget:
                         break
 
-            if explore_compliance:
-                from .raven_controls import offline_pair, sensitivity_probe
+            if self.settings.preservation_prompts is not None:
+                from .raven_controls import sensitivity_probe
 
                 plan = sensitivity_probe(self, ctx, rows, max_kld)
                 if plan:
@@ -2611,6 +2648,9 @@ class RavenSearch(Raven):
                             dict(spec, allocation=attrs["allocation"])
                         ),
                     )
+            if explore_compliance:
+                from .raven_controls import offline_pair
+
                 pair = offline_pair(rows, max_kld)
                 if pair:
                     yield "complementary", None, Parameters.from_dict(pair)

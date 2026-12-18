@@ -573,6 +573,8 @@ def enqueue_strength(study, total, limit=None):
         return
     rows = []
     for t in completed:
+        if t.user_attrs.get("allocation") or t.user_attrs.get("companion"):
+            continue
         measurement = t.user_attrs.get("measurement")
         if measurement is not None:
             rows.append(
@@ -657,3 +659,53 @@ def offline_screen_rows(plan, screened, book, seeds, panel_size):
             kl_divergence=result["screen_kl"],
             compliance_rate=hits / (len(seeds) * panel_size),
         )
+
+
+def boost_factors(costs, gain, weights=None):
+    """Reweight only the increase above baseline. Preserve the weighted total.
+
+    Return multipliers relative to an already boosted edit. The centered
+    benefit is bounded by the observed cost range. Equal costs, backoffs
+    and missing measurements retain uniform scaling.
+    """
+    import math
+
+    if gain <= 1 or gain >= BOOSTS[-1] or len(costs) < 2:
+        return {}
+    if not all(math.isfinite(x) and x >= 0 for x in costs.values()):
+        return {}
+    spread = max(costs.values()) - min(costs.values())
+    if spread <= max(costs.values()) * 1e-6:
+        return {}
+    mass = weights if weights is not None else dict.fromkeys(costs, 1.0)
+    total = sum(mass[i] for i in costs)
+    if total <= 0:
+        return {}
+    mean = sum(mass[i] * v for i, v in costs.items()) / total
+    step = min(gain - 1, BOOSTS[-1] - gain)
+    # Dividing by the maximum cost damps nearly tied observations.
+    return {
+        i: (gain + step * (mean - v) / max(costs.values())) / gain
+        for i, v in costs.items()
+    }
+
+
+def calibration_cost(good, bad):
+    """Reference share of activation energy along the input contrast."""
+    g = good.detach().float().reshape(-1, good.shape[-1])
+    b = bad.detach().float().reshape(-1, bad.shape[-1])
+    if not len(g) or not len(b):
+        return None
+    axis = b.mean(0) - g.mean(0)
+    reference = (g @ axis).square().mean()
+    target = (b @ axis).square().mean()
+    energy = float(reference + target)
+    return float(reference) / energy if energy > 0 else None
+
+
+def layer_factors(modifier, start, end, gain):
+    """Freeze calibration-based factors in the proposed trial for export."""
+    costs = getattr(modifier, "writer_costs", {})
+    return boost_factors(
+        {str(i): costs[i] for i in range(start, end) if i in costs}, gain
+    )

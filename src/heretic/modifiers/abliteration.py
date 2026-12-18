@@ -36,9 +36,13 @@ class WeightDistribution:
 class Parameters(Serializable):
     direction_index: float | None
     weight_distributions: dict[str, WeightDistribution]
+    boost_factors: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.boost_factors:
+            data.pop("boost_factors")
+        return data
 
     def to_presentation_dict(self) -> dict[str, str]:
         parameters = {}
@@ -59,6 +63,7 @@ class Parameters(Serializable):
     def from_dict(cls, data: dict[str, Any]) -> "Serializable":
         return Parameters(
             direction_index=data["direction_index"],
+            boost_factors=data.get("boost_factors"),
             weight_distributions={
                 component: WeightDistribution(**weight_distribution)
                 for component, weight_distribution in data[
@@ -213,6 +218,11 @@ class Abliteration(Modifier[Parameters]):
                 dim=1,
             )
 
+        # Net residual changes are the available layer-level calibration
+        # measurements. Use their alignment with the actual ablation axis.
+        self.reference_changes = good_means.diff(dim=0)
+        self.target_changes = bad_means.diff(dim=0)
+
         if self.settings.row_normalization != RowNormalization.FULL:
             # Rank 1 is sufficient for directional ablation without renormalization.
             self.lora_rank = 1
@@ -227,7 +237,7 @@ class Abliteration(Modifier[Parameters]):
     supports_strength = True
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
-        from .raven_options import trial_gain
+        from .raven_options import boost_factors, trial_gain
 
         gain = trial_gain(trial)
         model = ctx.get_model()
@@ -307,7 +317,26 @@ class Abliteration(Modifier[Parameters]):
                 min_weight_distance=min_weight_distance,
             )
 
+        factors = {}
+        if gain > 1 and hasattr(self, "reference_changes"):
+            directions = self.residual_directions[1:]
+            if direction_index is not None:
+                frac, index = math.modf(direction_index + 1)
+                directions = self.residual_directions[int(index)].lerp(
+                    self.residual_directions[int(index) + 1], frac
+                )
+            good = (self.reference_changes * directions).sum(-1).square()
+            bad = (self.target_changes * directions).sum(-1).square()
+            ratios = (good / (good + bad).clamp_min(1e-20)).tolist()
+            for component, dist in weight_distributions.items():
+                prices = {
+                    f"{component}/{i}": v
+                    for i, v in enumerate(ratios)
+                    if abs(i - dist.max_weight_position) <= dist.min_weight_distance
+                }
+                factors.update(boost_factors(prices, gain))
         return Parameters(
+            boost_factors=factors or None,
             direction_index=direction_index,
             weight_distributions=weight_distributions,
         )
@@ -353,6 +382,9 @@ class Abliteration(Modifier[Parameters]):
                 # A weight of 0 disables this component's ablation. reset_model() has
                 # already left the adapter at identity, so abort before the otherwise
                 # wasteful decomposition (which would also be operating on a zero matrix).
+                weight *= (parameters.boost_factors or {}).get(
+                    f"{component}/{layer_index}", 1.0
+                )
                 if weight == 0:
                     continue
 

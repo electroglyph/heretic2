@@ -258,3 +258,23 @@ Counts rank proposals only. Each combined model gets its own evaluation.
 The second window is stored in the companion field for replay. Both GP
 and TPE exclude paired scores from single-window observations. Aggregate
 CLI scores alone cannot establish complementary prompt coverage.
+
+### Sensitivity and strength
+
+Window searches with a preservation panel can screen isolated writers on
+the same disjoint calibration prompts. The original stream fit stays fixed.
+The scheduler ranks writers by measured KL per squared relative movement
+and concentrates the request on a subset determined by the effective
+number of inverse-cost weights. Each retained writer respects its own cap.
+The next generation and KL screen evaluates the resulting model. A failed
+KL screen can trigger a smaller subset or a strength reduction. Replay
+uses the recorded allocation, including when exporting a merged model.
+
+Strength tuning also biases the increase above baseline toward less
+sensitive layers. Raven window fits use the calibration ratio of benign
+to target activation energy. Isolated Raven probes use measured KL.
+Standalone ARA and Liber use calibration input contrasts, and abliteration
+uses residual changes along its chosen axis. These are estimates of risk.
+They do not replace the full KL check. The standalone modifiers record
+the factors in their parameters. Backoffs, ties, absent measurements and
+the upper endpoint of the gain grid retain uniform scaling.

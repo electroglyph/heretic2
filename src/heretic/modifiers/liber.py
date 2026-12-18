@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, Literal, Tuple
 
 import torch
@@ -81,9 +81,13 @@ class LiberParameters(Serializable):
     router_weight: float = 0.
     retry_stalled: bool = False
     joint_scale: float | dict[str, float] | None = 1.  # None requests calibration, 1 replays legacy edits.
+    boost_factors: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.boost_factors:
+            data.pop("boost_factors")
+        return data
 
     def to_presentation_dict(self) -> dict[str, str]:
         return {
@@ -237,6 +241,14 @@ class LiberARA(Modifier[LiberParameters]):
             if key in io_bad:
                 xb, yb = io_bad[key]
                 self._writer_io[key] = (xg, xb, yg, yb)
+        from .raven_options import calibration_cost
+
+        costs = {}
+        for (li, _), (xg, xb, _, _) in self._writer_io.items():
+            value = calibration_cost(xg, xb)
+            if value is not None:
+                costs.setdefault(li, []).append(value)
+        self.writer_costs = {li: sum(v) / len(v) for li, v in costs.items()}
         self.r_planes = refusal_direction(mean_bad, mean_good)  # (P, D) cpu
         self.accept_ids = accept_ids
         self.refuse_ids = refuse_ids
@@ -440,7 +452,7 @@ class LiberARA(Modifier[LiberParameters]):
     supports_strength = True
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> LiberParameters:
-        from .raven_options import trial_gain
+        from .raven_options import layer_factors, trial_gain
 
         gain = trial_gain(trial)
         model = ctx.get_model()
@@ -466,6 +478,9 @@ class LiberARA(Modifier[LiberParameters]):
         if params.slice_norm and getattr(self, "routing_references", None):
             params.multi_position = True
             params.router_weight = self.settings.router_weight
+        params.boost_factors = layer_factors(
+            self, params.start_layer_index, params.end_layer_index, gain
+        ) or None
         params.gamma *= gain
         params.steer_weight *= gain
         return params
@@ -483,9 +498,17 @@ class LiberARA(Modifier[LiberParameters]):
             raise ValueError("Joint attenuation requires slice normalization")
         try:
             for li in range(parameters.start_layer_index, parameters.end_layer_index):
+                factor = (parameters.boost_factors or {}).get(str(li), 1.)
+                local = parameters
+                if factor != 1:
+                    local = replace(
+                        parameters,
+                        gamma=parameters.gamma * factor,
+                        steer_weight=parameters.steer_weight * factor,
+                    )
                 for wi, module in enumerate(self._writer_list(model, layers, li)):
                     if module.weight.shape[0] == self.r_planes.shape[1]:
-                        self._edit_writer(model, module, li, wi, parameters, slices)
+                        self._edit_writer(model, module, li, wi, local, slices)
             if slices is not None:
                 self.joint_diagnostics = preserve_window(
                     slices, parameters, getattr(self, "joint_reference", None), self.settings.joint_target,
