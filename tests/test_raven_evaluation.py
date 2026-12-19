@@ -113,7 +113,6 @@ def test_paired_diagnostics_cold_resume(tmp_path, packed):
             [row],
             "test",
             projections=("nearest",) if packed else (),
-            parallel=False,
             ara=False,
             fractions=[],
             objective=lambda _: 1,

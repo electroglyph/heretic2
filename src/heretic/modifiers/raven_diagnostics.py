@@ -225,7 +225,7 @@ def research(
     root,
     *,
     projections,
-    parallel,
+    parallel=None,
     ara,
     fractions,
     objective,
@@ -247,6 +247,8 @@ def research(
     from heretic.modifiers.raven_search import Parameters
 
     model = ctx.get_model()
+    if parallel is None:
+        parallel = getattr(modifier, "stream_fit", None) is not None
 
     winner = finalists[0] if finalists else None
     anchor = winner or max(history, key=objective)
