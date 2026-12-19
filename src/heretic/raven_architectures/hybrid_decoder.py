@@ -114,6 +114,10 @@ class Mixer(nn.Module):
             outputs.append(mix(part, mask[:, :end], cache))
         return self.wo(torch.cat(outputs, dim=1))
 
+    @property
+    def recurrent_value(self):
+        return self.wv if self.kind == "M" else None
+
     def recurrent(self, x, mask, cache):
         g = self.config["gdp"]
         h, p = g["n_v_heads"], g["num_householder"]
@@ -139,6 +143,11 @@ class Mixer(nn.Module):
         decay = (
             self.rate * F.softplus(F.linear(x, self.decay).float() + self.bias)
         ).exp()
+        capture = getattr(self, "capture_writes", None)
+        if capture is not None:
+            # Padding is masked before convolution. Preserve the exact keys
+            # and gates used by both the reference and CUDA recurrences.
+            capture(x * valid[..., None], values[2] * valid[..., None], k, beta, decay)
         state = cache.get("state")
         if state is None:
             state = q.new_zeros(batch, h, vdim, kdim)
@@ -367,6 +376,8 @@ class Backbone(nn.Module):
         self.eps = config["norm_eps"]
 
     def forward(self, input_ids, attention_mask=None, cache=None, use_cache=False):
+        if use_cache and cache is None:
+            cache = [{} for _ in self.layers]
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
         streams = F.embedding(input_ids, self.embedding).unsqueeze(-2)
@@ -376,7 +387,7 @@ class Backbone(nn.Module):
                 streams, attention_mask.bool(), {} if cache is None else cache[i]
             )
         hidden = norm(self.readout.to(streams) @ streams, self.final, self.eps)
-        return SimpleNamespace(last_hidden_state=hidden)
+        return SimpleNamespace(last_hidden_state=hidden, cache=cache)
 
 
 class OutputProjection(nn.Module):

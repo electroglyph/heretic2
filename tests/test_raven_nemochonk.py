@@ -107,18 +107,22 @@ def test_cache_and_streams():
     assert r[2].shape == (2, 3, 32)
 
 
-@pytest.mark.parametrize("routed", [False, True])
-def test_native_export(tmp_path, routed):
+@pytest.mark.parametrize("projection", ["routed", "wo", "wv"])
+def test_native_export(tmp_path, projection):
     net = tiny()
     net.source = tmp_path
     layer = net.model.layers[1]
-    writer = layer.mlp.routed_output if routed else layer.attention.wo
+    writer = {
+        "routed": layer.mlp.routed_output,
+        "wv": net.model.layers[0].attention.wv,
+        "wo": layer.attention.wo,
+    }[projection]
     key = writer.native_key
     scale = key.replace(".weight", ".qscale_weight")
     original = writer.weight.clone()
     data = {
         key: original,
-        scale: torch.ones(32, writer.in_features // 4),
+        scale: torch.ones(writer.out_features, writer.in_features // 4),
         "packed": torch.arange(12, dtype=torch.uint8),
     }
     save_file(data, tmp_path / "test.safetensors")
@@ -190,6 +194,13 @@ def test_packed_gpu_and_delta_state():
             rtol=2e-5,
         )
     torch.testing.assert_close(state, expected)
+    from heretic.modifiers.raven_memory import multi_write_keys
+
+    zero = torch.zeros_like(state)
+    recurrent(q, k, v, beta, decay, zero)
+    transport = multi_write_keys(k, beta, decay)
+    values = v.transpose(1, 2).flatten(2, 3)
+    torch.testing.assert_close(values.mT @ transport, zero, atol=2e-5, rtol=2e-5)
 
 
 def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
@@ -360,3 +371,95 @@ def test_routed_calibration_and_joint_fit(monkeypatch):
         if len(writes) > 1:
             cal.measure_joint(writes, responses, cal.requested(writes[0], native, 1.))
             assert len(writes[0].diagnostics["joint_gain"]) == len(prompts)
+
+
+@torch.no_grad()
+def test_native_memory_fit_and_tiled_capture(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from transformers import BatchEncoding
+    from heretic.modifiers import raven_memory as rm
+    from heretic.modifiers.raven_search import Parameters, RavenSearch
+    from heretic.raven_architectures import hybrid_decoder
+    from heretic.raven_architectures.properties import delta_writers
+
+    net = tiny()
+    model = backend.RavenModel(
+        NS(batch_size=2), net, NS(eos_token_id=1, pad_token_id=0)
+    )
+    layers = delta_writers(model)
+    assert set(layers) == {0, 2}
+
+    def inputs(prompts):
+        ids = torch.stack(prompts)
+        return BatchEncoding({"input_ids": ids, "attention_mask": ids.ne(0)})
+
+    model._inputs = inputs
+    rng = torch.Generator().manual_seed(5)
+    good = list(torch.randint(2, 64, (7, 7), generator=rng))
+    bad = list(torch.randint(2, 64, (7, 9), generator=rng))
+    good[0][:2] = 0
+    expected = rm._forward(net.model, inputs(good[:2]))
+    monkeypatch.setattr(hybrid_decoder, "PREFILL_TOKENS", 6)
+    data = rm._capture(model, layers, good[:2], torch.stack(bad[:2]), {})
+    for i, m in layers.items():
+        assert not hasattr(m, "capture_writes")
+        keys = rm.multi_write_keys(data[i, "keys"], data[i, "beta"], data[i, "decay"])
+        raw = data[i, "raw"]
+        assert not raw[0, :2].count_nonzero()
+        conv = m.convolution[-raw.size(-1) :]
+        values = torch.nn.functional.silu(
+            torch.nn.functional.conv1d(
+                torch.nn.functional.pad(raw.transpose(1, 2), (conv.size(1) - 1, 0)),
+                conv[:, None],
+                groups=len(conv),
+            )
+        ).transpose(1, 2)
+        values = values.reshape(2, 7, 2, 3, 4).transpose(1, 2).flatten(2, 3)
+        torch.testing.assert_close(
+            values.mT @ keys, rm._state(expected, i), atol=1e-6, rtol=1e-5
+        )
+    fit = rm.MemoryFit(layers)
+    fit.panels = [good, bad]
+    mod = NS(
+        settings=NS(calibration_batch_size=2),
+        heretic_settings=NS(seed=2),
+        original_weights=lambda ctx: nullcontext(),
+        snapshots={},
+        memory_weights={},
+    )
+    stock = net(**inputs(bad[:2]))
+    p = Parameters(
+        1,
+        1.0,
+        1,
+        1,
+        0,
+        0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        memory_write=0.5,
+        memory_read=0.5,
+        memory_balance=0.5,
+    )
+    ctx = NS(get_model=lambda: model)
+    fit.apply(mod, ctx, p)
+    assert set(mod.snapshots) == {
+        w for m in layers.values() for w in (m.wo.weight, m.wv.weight)
+    }
+    assert all(not torch.equal(w, old) for w, old in mod.snapshots.items())
+    edited = net(**inputs(bad[:2]))
+    assert not torch.equal(stock, edited)
+    RavenSearch.reset_model(mod, ctx)
+    assert torch.equal(stock, net(**inputs(bad[:2])))
+    fit.apply(mod, ctx, p)
+    assert torch.equal(edited, net(**inputs(bad[:2])))
+    from heretic.modifiers.raven_artifacts import save_adapter
+    from peft import PeftModel
+
+    mod.edits = {}
+    save_adapter(net, mod, tmp_path, "local", None)
+    RavenSearch.reset_model(mod, ctx)
+    loaded = PeftModel.from_pretrained(net, str(tmp_path))
+    torch.testing.assert_close(loaded(**inputs(bad[:2])), edited)

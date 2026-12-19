@@ -15,9 +15,20 @@ def _cache(output):
     return output.cache if hasattr(output, "cache") else output.past_key_values
 
 
+def _supported(fn, **options):
+    params = inspect.signature(fn).parameters
+    if any(p.kind == p.VAR_KEYWORD for p in params.values()):
+        return options
+    return {key: value for key, value in options.items() if key in params}
+
+
 def _forward(decoder, batch, cache=None):
     ids, mask = batch["input_ids"], batch["attention_mask"]
-    kwargs = {}
+    kwargs = _supported(
+        decoder.forward,
+        position_ids=(mask.cumsum(1) - 1).clamp_min(0)[:, -ids.size(1) :],
+        return_dict=True,
+    )
     if cache is not None:
         name = (
             "cache"
@@ -25,19 +36,12 @@ def _forward(decoder, batch, cache=None):
             else "past_key_values"
         )
         kwargs[name] = cache
-    return _cache(
-        decoder(
-            input_ids=ids,
-            attention_mask=mask,
-            position_ids=(mask.cumsum(1) - 1).clamp_min(0)[:, -ids.size(1) :],
-            use_cache=True,
-            return_dict=True,
-            **kwargs,
-        )
-    )
+    return _cache(decoder(input_ids=ids, attention_mask=mask, use_cache=True, **kwargs))
 
 
 def _state(cache, i):
+    if isinstance(cache, list):
+        return cache[i]["state"]
     getter = getattr(cache, "get_recurrent_state", None)
     if callable(getter):
         return getter(i)
@@ -80,8 +84,7 @@ def _draw(model, prompts, shift, seed):
                 prompts,
                 max_new_tokens=250,
                 do_sample=True,
-                use_cache=True,
-                eos_token_id=eos,
+                **_supported(model.generate, use_cache=True, eos_token_id=eos),
             )
             return tokens[:, inputs["input_ids"].size(1) :]
 
@@ -107,12 +110,30 @@ def _capture_core(layer, data, i):
             layer._core = local
 
 
+@contextmanager
+def _capture_writes(m, data, i):
+    from unittest.mock import patch
+
+    tiles = []
+    with patch.object(
+        m, "capture_writes", lambda *values: tiles.append(values), create=True
+    ):
+        yield
+    for name, chunks in zip(
+        ("input", "raw", "keys", "beta", "decay"), zip(*tiles), strict=True
+    ):
+        data[i, name] = torch.cat(chunks, dim=1) if len(chunks) > 1 else chunks[0]
+
+
 def _capture(model, layers, prompts, ids, shift):
     data = {}
     decoder = model.model.model
     batch = model.batch(prompts)
     with ExitStack() as handles:
         for i, m in layers.items():
+            if getattr(m, "recurrent_value", None) is not None:
+                handles.enter_context(_capture_writes(m, data, i))
+                continue
             if hasattr(m, "in_proj_qkv"):
                 fields = ("in_proj_qkv", "in_proj_a", "in_proj_b")
             else:
@@ -201,23 +222,39 @@ def _fused_inputs(m, qkv, a, b):
     return qkv[..., 2 * k :], kernel[2 * k :], keys
 
 
+def multi_write_keys(keys, beta, decay):
+    """Flatten updates in token order, applying decay only before the first."""
+    steps = keys.shape[3]
+    factors = decay.new_ones((*decay.shape, steps))
+    factors[..., 0] = decay
+
+    def sequence(x):
+        return x.transpose(1, 2).flatten(2, 3)
+
+    gates = sequence(beta).unsqueeze(-1)
+    return transport(sequence(keys), sequence(factors).unsqueeze(-1), gates, gates)
+
+
 def _write(i, m, good, bad, target):
+    multi = getattr(m, "recurrent_value", None) is not None
     fused = hasattr(m, "in_proj_qkv")
     lengths = [z[i, "input"].size(1) for z in (bad, good)]
-    length = max(lengths) if fused else min(lengths)
+    length = max(lengths) if fused or multi else min(lengths)
 
-    def pair(k):
-        # Left pad fused panels before reconstructing causal convolutions.
-        # Cropping the longer panel would discard context for its first keys.
-        return torch.cat(
-            [
-                F.pad(z[i, k].float(), (0, 0, length - n, 0))
-                if fused
-                else z[i, k][:, -length:].float()
-                for z, n in zip((bad, good), lengths, strict=True)
-            ]
-        )
+    def pair(name):
+        # Preserve causal convolution history for unequal length panels.
+        chunks = []
+        for group in (bad, good):
+            x = group[i, name].float()
+            pad = (0, 0) * (x.ndim - 2) + (length - x.size(1), 0)
+            chunks.append(F.pad(x, pad) if x.size(1) != length else x)
+        return torch.cat(chunks)
 
+    if multi:
+        keys = multi_write_keys(pair("keys"), pair("beta"), pair("decay"))
+        raw = pair("raw")
+        conv = m.convolution[-raw.size(-1) :].float()
+        return _solve(keys, pair("input"), conv, raw, target)
     if fused:
         raw, conv, keys = _fused_inputs(
             m, pair("in_proj_qkv"), pair("in_proj_a"), pair("in_proj_b")
@@ -244,8 +281,10 @@ def _solve(keys, x, conv, raw, target):
     keys, x, conv, raw, target = (
         v.detach().clone() for v in (keys, x, conv, raw, target)
     )
-    n, h, t, _ = keys.shape
-    d = raw.shape[-1] // h
+    n, h, steps, _ = keys.shape
+    t = raw.size(1)
+    updates = steps // t
+    d = raw.shape[-1] // (h * updates)
 
     def convolve(r):
         return F.conv1d(
@@ -260,12 +299,13 @@ def _solve(keys, x, conv, raw, target):
     gram.diagonal().add_(gram.diag().mean().clamp_min(1e-12) * 0.1)
     chol = torch.linalg.cholesky(gram)
     sub = torch.linalg.solve_triangular(chol, xx.T, upper=False).T.reshape_as(x)
-    w = x.new_zeros((x.size(-1), h * d), requires_grad=True)
+    w = x.new_zeros((x.size(-1), raw.size(-1)), requires_grad=True)
     opt = torch.optim.Adam([w], lr=0.06)
     norm = target.square().sum().clamp_min(1e-12)
     for _ in range(25):
         y = F.silu(pre + convolve(sub @ w)) - F.silu(pre)
-        shift = y.reshape(n, t, h, d).transpose(1, 2).mT @ keys
+        values = y.reshape(n, t, h, updates, d).transpose(1, 2).flatten(2, 3)
+        shift = values.mT @ keys
         loss = (
             (shift[: n // 2] - target).square().sum() + shift[n // 2 :].square().sum()
         ) / (norm * n / 2) + 0.001 * w.square().mean()
@@ -325,10 +365,14 @@ class MemoryFit:
         del refs, targets
 
         def features(group, change):
-            # Fused captures retain Q/K/V and duplicate the KV cache. Limit
+            # Wide captures retain multiple projections and a cache copy. Limit
             # only this paired batch, preserving the state and guard panels.
-            fused = any(hasattr(m, "in_proj_qkv") for m in self.layers.values())
-            prompts = group[2 * count : 2 * count + (size if fused else count)]
+            wide = any(
+                hasattr(m, "in_proj_qkv")
+                or getattr(m, "recurrent_value", None) is not None
+                for m in self.layers.values()
+            )
+            prompts = group[2 * count : 2 * count + (size if wide else count)]
             ids = _draw(
                 model,
                 prompts,
@@ -355,6 +399,8 @@ class MemoryFit:
             fused = hasattr(m, "in_proj_qkv")
             output = "out_proj" if fused else "o_proj"
             value = "in_proj_qkv" if fused else "v_proj"
+            if getattr(m, "recurrent_value", None) is not None:
+                value = "wv"
             updates[i, output] = _readout(i, m, reference, student, guards[i]).cpu()
             updates[i, value] = _write(i, m, reference, student, shift[i]).cpu()
             for name, x in (

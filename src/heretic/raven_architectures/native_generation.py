@@ -39,6 +39,9 @@ class RavenModel(Model):
         mask = torch.arange(ids.size(1), 0, -1, device=ids.device) <= lengths[:, None]
         return BatchEncoding({"input_ids": ids, "attention_mask": mask})
 
+    def batch(self, prompts):
+        return self._inputs(prompts)
+
     def get_logits(self, prompts):
         return self.model(**self._inputs(prompts)).cpu()
 

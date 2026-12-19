@@ -307,7 +307,11 @@ def delta_writers(model):
     for i, layer in enumerate(model.get_layers()):
         for name in ("self_attn", "linear_attn"):
             module = getattr(layer, name, None)
-            if delta_writer(module) or fused_delta_writer(module):
+            if (
+                delta_writer(module)
+                or fused_delta_writer(module)
+                or isinstance(getattr(module, "recurrent_value", None), nn.Linear)
+            ):
                 found[i] = module
                 break
     return found
