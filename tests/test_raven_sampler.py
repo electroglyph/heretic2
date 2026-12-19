@@ -484,3 +484,15 @@ def test_ordinary_strength_turn_favors_progress_before_visit_count():
     rows = [base, improved, fresh]
     assert next(frontier(rows))[0] is improved
     assert next(frontier(rows, balanced=True))[0] is fresh
+
+
+def test_strength_at_exclusive_cutoff_switches_direction_on_full_screen():
+    from heretic.modifiers.raven_search import Parameters
+
+    p = Parameters(1, .05, 1, 1, 0, 0, 1., 1., 1., 1.)
+    def strengths(rate):
+        row = dict(trial=1, parameters=p.to_dict(), compliance_rate=rate, kl_divergence=.1)
+        return [q.strength for _, _, q in RavenSearch._kl_controls([row], .1, "fit")]
+
+    assert 1 < strengths(.975)[0] < strengths(.5)[0]
+    assert 0 < strengths(1.)[0] < 1

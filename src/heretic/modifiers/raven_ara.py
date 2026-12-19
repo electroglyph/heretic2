@@ -775,12 +775,10 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
 
         # Keep the original balanced controls interleaved after startup.
         balanced = n >= budget and (offset // interval) % 2 == 1
-        pair = next(frontier(rows, limit, balanced=balanced), None)
-        if pair:
-            parent, params = pair
+        for parent, params in frontier(rows, limit, balanced=balanced):
             if "projection" in parent:
                 params["projection"] = parent["projection"]
-            study.enqueue_trial(
+            queued = study.enqueue_trial(
                 params,
                 user_attrs={
                     "phase": "matched",
@@ -790,7 +788,10 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
                     "changed_field": "boost",
                 },
             )
-            return True
+            # Optuna returns None on success. Only the packed queue can
+            # reject a gain because it produced already measured weights.
+            if queued is not False:
+                return True
     if (
         compliance_seed is not None
         and n >= 2 * interval

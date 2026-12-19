@@ -2305,12 +2305,7 @@ class RavenSearch(Raven):
         if not math.isfinite(target) or target <= 0:
             return None
         p, q = (Parameters.from_dict(row["parameters"]) for row in (first, second))
-        if replace(p, strength=q.strength) != q:
-            return None
-        if any(
-            first.get(k) != second.get(k)
-            for k in ("ara_ranking", "method", "projection")
-        ):
+        if raven_options.edit_key(first, "strength") != raven_options.edit_key(second, "strength"):
             return None
         a, b = first["kl_divergence"], second["kl_divergence"]
         if not all(math.isfinite(v) and v > 0 for v in (p.strength, q.strength, a, b)):
@@ -2329,17 +2324,23 @@ class RavenSearch(Raven):
 
     @staticmethod
     def _kl_controls(rows, max_kld, phase):
-        """Propose one quadratic KL estimate per measured edit, then rescore."""
+        """Prioritize compliance, retaining the quadratic KL control for comparison."""
         if not math.isfinite(max_kld) or max_kld <= 0:
             return
         for row in rows:
             kl = row["kl_divergence"]
             if not math.isfinite(kl) or kl <= 0:
                 continue
-            if kl < max_kld and row["compliance_rate"] == 1:
+            rate = row["compliance_rate"]
+            if kl < max_kld and rate == 1:
                 continue
             p = Parameters.from_dict(row["parameters"])
-            strength = min(8.0, max(0.0625, p.strength * math.sqrt(max_kld / kl)))
+            if 0 < rate < 1 and kl >= max_kld:
+                higher = min(8.0, p.strength * raven_options.strength_increase(rate))
+                if higher > p.strength:
+                    yield phase, row["trial"], replace(p, strength=higher)
+            target = 0.95 * max_kld if rate == 1 else max_kld
+            strength = min(8.0, max(0.0625, p.strength * math.sqrt(target / kl)))
             if strength != p.strength:
                 yield phase, row["trial"], replace(p, strength=strength)
 

@@ -442,7 +442,9 @@ def schedule(
     }
 
     def submit(params, user_attrs):
-        if _defer_matched(same, params, user_attrs, interval):
+        # The gain scheduler already accounts for past misses per edit.
+        strength = user_attrs.get("origin") == "strength_control"
+        if not strength and _defer_matched(same, params, user_attrs, interval):
             # Reuse the startup slot for discovery. After startup an empty
             # queue lets the optimizer propose the next trial normally.
             return explore() if len(singles) < budget else None
@@ -453,6 +455,11 @@ def schedule(
             and "adaptive_digest" not in user_attrs
             and user_attrs["phase"] != "compliance"
         ):
+            if strength:
+                key = (evidence_id, tuple(sorted(params.items())))
+                duplicates = vars(modifier).setdefault("_duplicate_windows", set())
+                if key in duplicates:
+                    return False
             values = params.copy()
             method = values.pop("projection")
             if "companion" in user_attrs:
@@ -482,6 +489,9 @@ def schedule(
                 method = params["projection"]
             if proposal is None:
                 modifier.pending = None
+                if strength:
+                    duplicates.add(key)
+                    return False
                 if user_attrs.get("origin") in ("pair_refinement", "window_projection"):
                     return False
                 return explore()

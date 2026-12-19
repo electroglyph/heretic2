@@ -2183,12 +2183,13 @@ def test_adaptive_strength_uses_each_measured_fit_and_rank():
         for phase, parent, candidate in mod._adaptive_candidates(rows, 0.1):
             if phase in ("fit_strength", "rank_strength"):
                 yield phase, parent, candidate.strength
-            if phase == "rank_strength":
+            if phase == "rank_strength" and candidate.strength < p.strength:
                 break
 
     expected = [
         ("fit_strength", 2, 2.0),
         ("fit_strength", 1, 1.0),
+        ("rank_strength", 3, 0.5625),
         ("rank_strength", 3, 0.25),
     ]
     assert list(proposals()) == expected

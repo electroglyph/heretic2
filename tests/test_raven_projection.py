@@ -23,11 +23,19 @@ def test_projection_preserves_span_and_rejects_full_rank():
         InputProjection(torch.eye(3))
 
 
-@pytest.mark.parametrize("kind", ["attention", "ffn", "combined"])
-def test_ara_projection_keeps_column_support(kind):
+@pytest.mark.parametrize("kind, expected", [
+    ("attention", {"attention"}),
+    ("ffn", {"ffn"}),
+    ("combined", {"attention", "ffn"}),
+    ("routed", {"routed"}),
+    ("joint_ffn", {"ffn", "routed"}),
+    ("joint_combined", {"attention", "ffn", "routed"}),
+])
+def test_ara_projection_keeps_column_support(kind, expected):
     cal = object.__new__(Calibration)
     module = torch.nn.Linear(6, 2, bias=False)
     cal.ffn = {0: module}
+    cal.routed = {0: module} if "routed" in expected else {}
     cal.connections = {}
     x = torch.eye(6)
     cal.references = lambda *_: x
@@ -53,7 +61,8 @@ def test_ara_projection_keeps_column_support(kind):
             projections=project,
         )
     )
-    assert len(writes) == (2 if kind == "combined" else 1)
+    assert len(writes) == len(expected)
+    assert {w.kind for w in writes} == expected
     for w in writes:
         assert w.coeff.norm() > 0
         assert torch.count_nonzero(w.coeff) == torch.count_nonzero(
@@ -86,6 +95,8 @@ def test_measured_strength_uses_only_matching_edits():
         row(1, float("nan")),
         row(1, 0.02),
         {**b, "method": "ordinary"},
+        {**b, "evidence_id": "different"},
+        {**b, "scale_ridge": .05},
         {**b, "ara_ranking": "power"},
         {**b, "parameters": {**b["parameters"], "rank": 1}},
     ):

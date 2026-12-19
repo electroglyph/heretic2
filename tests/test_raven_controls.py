@@ -607,3 +607,40 @@ def test_packed_window_control_keeps_full_request_and_skips_duplicate():
     child = dict(row, projection="row_hybrid", kl_divergence=.007, hit_indices=[0, 1])
     record_comparison(child, row, attrs["changed_field"], model, ridges)
     assert child["added_hits"] == [1] and child["delta_kl"] == pytest.approx(-.003)
+
+
+def test_packed_strength_skips_rounded_duplicate_and_keeps_next_parent():
+    from functools import partial
+    from heretic.modifiers import raven_ara, raven_controls
+
+    base = Parameters(1, 1., 2, 1, 0, 0, .4, 1., 1., 1.).to_dict()
+    rows = [
+        dict(trial=i, evidence_id="e", phase="coverage",
+             parameters=dict(base, center=i), projection="probe_fit" if i == 1 else "hybrid",
+             compliance_rate=1 - i / 10, kl_divergence=.12, adaptive_digest=str(i))
+        for i in range(1, 7)
+    ]
+    attempts, queued = [], []
+    model = SimpleNamespace(
+        settings=SimpleNamespace(explore_strength=True),
+        parameters_class=Parameters,
+        modify_model=lambda ctx, p: attempts.append((model.method, p.center)),
+        reset_model=lambda ctx: None,
+        _applied_digest=lambda: "1" if attempts[-1][1] == 1 else "unique",
+    )
+    model._unique_probe = partial(RavenSearch._unique_probe, model)
+    study = SimpleNamespace(enqueue_trial=lambda p, user_attrs: queued.append((p, user_attrs)))
+
+    def ordinary(queue, modifier, singles, evidence_id, ctx):
+        return raven_ara.enqueue(queue, modifier, singles, .1, 4, 12)
+
+    for _ in range(2):
+        raven_controls.schedule(
+            study, model, rows, "e", None, ordinary, budget=12, interval=4,
+            seed=7, limit=.1, projections=("probe_fit", "hybrid"),
+        )
+        params, attrs = queued.pop()
+        assert attrs["parent_trial"] == 2 and attrs["adaptive_digest"] == "unique"
+        assert params.pop("projection") == "hybrid"
+        assert params["boost"] > 1 and dict(params, boost=1.) == rows[1]["parameters"]
+    assert attempts == [("probe_fit", 1), ("hybrid", 2), ("hybrid", 2)]

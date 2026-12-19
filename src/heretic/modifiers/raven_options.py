@@ -508,6 +508,7 @@ def edit_key(row, varying="boost"):
     """Match measurements that differ only in the coordinate being tuned."""
     return (
         row.get("evidence_id"), row.get("projection"), row.get("scale_ridge"),
+        row.get("method"), row.get("ara_ranking"),
         tuple(sorted((k, v) for k, v in row["parameters"].items() if k != varying)),
     )
 
@@ -742,11 +743,15 @@ def compliance_refinements(rows):
                 yield parent, spec
 
 
+def strength_increase(rate):
+    return 1 + min(0.125, (1 - rate) / 2)
+
+
 def refinement_factors(rate, rows):
     """One local comparison per leader. Only repeated boosts use stall history."""
-    yield 0.875
     if 0 < rate < 1:
-        yield 1 + min(0.125, (1 - rate) / 2)
+        yield strength_increase(rate)
+    yield 0.875
 
 
 def offline_screen_rows(plan, screened, book, seeds, panel_size):
