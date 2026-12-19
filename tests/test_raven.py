@@ -2272,7 +2272,7 @@ def test_raven_options_enqueue_replay():
     study = optuna.create_study()
     assert raven_ara.enqueue(study, mod, [parent], 0.1, 4, 1)
     trial = study.ask()
-    assert opt.suggest(mod.settings, trial) == ("input", "")
+    assert opt.suggest(mod.settings, trial) == ("row", "")
     assert (
         trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
     )
@@ -2918,3 +2918,32 @@ def test_user_span_uses_rendered_message():
         start, content = user_span(p, render(p), render, templates)
         assert start == len(p.system) + 1 + len(user) - len(user.lstrip())
         assert content == user.strip().replace("<|", "< |")
+
+
+def test_queued_defaults_stay_in_joint_gp_space():
+    from types import SimpleNamespace
+
+    import optuna
+
+    from heretic.modifiers import raven_options
+    from heretic.modifiers.raven_sampler import RavenSampler
+
+    sampler = RavenSampler(seed=3, n_startup_trials=2)
+    study = optuna.create_study(sampler=sampler)
+    settings = SimpleNamespace(ara=True, explore_preservation=True)
+    for i, extra in enumerate(({}, {"preservation": "input", "ranking": "gain"}, {})):
+        study.enqueue_trial({"x": i, **extra}, user_attrs={"companion": i == 2})
+        trial = study.ask()
+        trial.suggest_int("x", 0, 3)
+        assert raven_options.suggest(settings, trial) == (
+            extra.get("preservation", "native"), extra.get("ranking", "")
+        )
+        study.tell(trial, float(i))
+    assert study.trials[0].system_attrs["fixed_params"] == {"x": 0}
+    assert study.trials[0].params == {"x": 0, "preservation": "native", "ranking": ""}
+    free = study.ask()
+    space = sampler.infer_relative_search_space(study, study.trials[-1])
+    assert set(space) == {"x", "preservation", "ranking"}
+    free.suggest_int("x", 0, 3)
+    raven_options.suggest(settings, free)
+    assert set(free.relative_params) == set(space)

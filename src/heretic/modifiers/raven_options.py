@@ -201,17 +201,10 @@ def suggest(settings, trial):
     # Enqueued startup probes must reproduce the weights checked before scoring.
     queued = getattr(trial, "_fixed_params", None)
     if queued:
-        mode = (
-            trial.suggest_categorical("preservation", OPTIONS)
-            if "preservation" in queued
-            else "native"
-        )
-        rank = (
-            trial.suggest_categorical("ranking", ("", *RANKINGS[1:]))
-            if "ranking" in queued
-            else ""
-        )
-        return mode, rank
+        # Record both defaults with the same distributions as free trials.
+        # Otherwise one queued probe removes them from the GP intersection.
+        # Copy the queue so the stored enqueue request stays unchanged.
+        trial._fixed_params = {"preservation": "native", "ranking": "", **queued}
     return trial.suggest_categorical(
         "preservation", OPTIONS
     ), trial.suggest_categorical("ranking", ("", *RANKINGS[1:]))

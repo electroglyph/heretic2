@@ -63,7 +63,7 @@ def compliance_draw(study, rows, seed):
     """Fit a separate, transient TPE solely to completed screen hit rates.
 
     Replay actual draws, including conditional fields, from this study only.
-    The main GP keeps its constrained objective and its persistent journal.
+    The main GP keeps its own objective and persistent journal.
     """
     import optuna
 
@@ -94,7 +94,7 @@ def compliance_draw(study, rows, seed):
     seen = set()
     for t in observations:
         row = history[t.number]
-        # Fixed startup trials omit default preservation and ranking.
+        # Older startup trials may omit default preservation and ranking.
         values = {"boost": 1.0, **row["parameters"], **t.params}
         if not space.keys() <= values.keys():
             continue
