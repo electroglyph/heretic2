@@ -42,14 +42,35 @@ def injection_tensors(stock, cache, layers):
     files = json.loads(index.read_bytes())["weight_map"]
     headers = {}
 
+    layers = tuple(layers)
+    if not layers:
+        return []
+
+    # Select a complete decoder once. Matching keys independently could pair
+    # the normalization from one backbone with the injection from another.
+    def suffix(layer, key):
+        return f"layers.{layer}.attn_hyper_connection.{key}.weight"
+
+    first = suffix(layers[0], "hc_norm")
+    prefixes = [
+        name.removesuffix(first)
+        for name in files
+        if name == first or name.endswith("." + first)
+    ]
+    complete = [
+        prefix
+        for prefix in prefixes
+        if all(
+            prefix + suffix(layer, key) in files
+            for layer in layers
+            for key in ("hc_norm", "block_inject_weight")
+        )
+    ]
+    if len(complete) != 1:
+        raise ValueError("Expected one complete archived hyperconnection decoder")
+
     def read(layer, key):
-        suffix = f".layers.{layer}.attn_hyper_connection.{key}.weight"
-        names = [name for name in files if name.endswith(suffix)]
-        if len(names) != 1:
-            raise ValueError(
-                f"Expected one archived hyperconnection tensor for {suffix}"
-            )
-        name = names[0]
+        name = complete[0] + suffix(layer, key)
         shard = files[name]
         if shard not in headers:
             (size,) = struct.unpack("<Q", fetch(shard, 0, 8))

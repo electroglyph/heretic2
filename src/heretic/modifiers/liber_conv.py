@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from inspect import Parameter, signature
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -42,6 +43,14 @@ def _norm_vector(mod: nn.Module) -> Optional[Tensor]:
 
 def pointwise_norm(module: nn.Module, width: int) -> bool:
     """Only replay normalizers whose statistics are local to one token."""
+    # The cached probe only has the writer output. A fused normalization
+    # may also consume a gate or residual, even when the argument is optional.
+    try:
+        (value,) = signature(module.forward).parameters.values()
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if value.kind not in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
+        return False
     if isinstance(module, (nn.LayerNorm, nn.RMSNorm)):
         return tuple(module.normalized_shape) == (width,)
     # Custom RMS normalizers typically expose a channel scale and epsilon.

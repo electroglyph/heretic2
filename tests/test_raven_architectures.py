@@ -283,6 +283,24 @@ def test_pointwise_norm_requires_token_local_shape():
             self.weight = torch.nn.Parameter(torch.ones(4))
             self.variance_epsilon = 1e-6
 
+        def forward(self, value):
+            return value
+
+    class GatedRMSNorm(CustomRMSNorm):
+        def forward(self, value, gate):
+            return value * gate
+
+    class ResidualNorm(torch.nn.RMSNorm):
+        def forward(self, value, residual=None):
+            return super().forward(value)
+
+    class VariadicRMSNorm(CustomRMSNorm):
+        def forward(self, *inputs):
+            return inputs[0] * inputs[1]
+
+    assert not pointwise_norm(VariadicRMSNorm(), 4)
+    assert not pointwise_norm(GatedRMSNorm(), 4)
+    assert not pointwise_norm(ResidualNorm(4), 4)
     assert pointwise_norm(CustomRMSNorm(), 4)
     assert pointwise_norm(torch.nn.LayerNorm(4), 4)
     assert not pointwise_norm(torch.nn.LayerNorm([2, 4]), 4)
@@ -306,6 +324,7 @@ def test_archived_injection_cache_is_scoped_to_checkpoint(tmp_path, monkeypatch)
             )
             for key in ("hc_norm", "block_inject_weight")
         }
+        tensors["aux.layers.0.attn_hyper_connection.hc_norm.weight"] = torch.zeros(1)
         data[url + "model.safetensors.index.json"] = json.dumps(
             {"weight_map": dict.fromkeys(tensors, "shard")}
         ).encode()
@@ -324,3 +343,27 @@ def test_archived_injection_cache_is_scoped_to_checkpoint(tmp_path, monkeypatch)
     for value in (1, 2, 1):
         result = injection_tensors(f"https://example.invalid/{value}/", tmp_path, [0])
         assert [v.item() for v in result[0]] == [value, value]
+
+
+def test_archive_rejects_mixed_decoder_prefixes_before_shard_access(
+    tmp_path, monkeypatch
+):
+    from hashlib import sha256
+    from heretic.raven_architectures.stream_archive import injection_tensors
+
+    stock = "https://example.invalid/mixed/"
+    cache = tmp_path / sha256(stock.encode()).hexdigest()
+    cache.mkdir()
+    keys = {
+        "first.layers.0.attn_hyper_connection.hc_norm.weight": "shard",
+        "second.layers.0.attn_hyper_connection.block_inject_weight.weight": "shard",
+    }
+    (cache / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": keys})
+    )
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *args, **kwargs: pytest.fail("unexpected shard access"),
+    )
+    with pytest.raises(ValueError, match="one complete"):
+        injection_tensors(stock, tmp_path, [0])
