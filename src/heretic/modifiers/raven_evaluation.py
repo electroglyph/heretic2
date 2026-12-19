@@ -507,14 +507,19 @@ def optimize_trials(
         for t in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
     ]
     stop_at = len(history) + remaining
-    if remaining:
-        schedule(study, modifier, history, evidence_id, base)
+
+    def schedule_next(active):
+        if len(history) < stop_at and not active.get_trials(
+            deepcopy=False, states=(TrialState.WAITING,)
+        ):
+            schedule(active, modifier, history, evidence_id, base)
+
+    schedule_next(study)
 
     def advance(active, trial):
         history.append(trial.user_attrs["result"])
         checkpoint(active, trial)
-        if len(history) < stop_at:
-            schedule(active, modifier, history, evidence_id, base)
+        schedule_next(active)
 
     def objective(trial):
         ctx = Context(settings=settings, model=model)

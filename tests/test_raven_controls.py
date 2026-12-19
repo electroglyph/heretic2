@@ -644,3 +644,85 @@ def test_packed_strength_skips_rounded_duplicate_and_keeps_next_parent():
         assert params.pop("projection") == "hybrid"
         assert params["boost"] > 1 and dict(params, boost=1.) == rows[1]["parameters"]
     assert attempts == [("probe_fit", 1), ("hybrid", 2), ("hybrid", 2)]
+
+
+@pytest.mark.parametrize("layout", ["single", "parallel", "packed"])
+def test_scheduler_reaches_adaptive_search_with_mixed_resume_history(layout):
+    from heretic.modifiers.raven_controls import schedule, schedule_single, schedule_packed
+
+    p = Parameters(1, .05, 1, 1, 0, 0, .5, 1., 1., 1.).to_dict()
+    rows = [dict(trial=i, phase="coverage", adaptive_phase="independent_coverage",
+                 evidence_id="run", parameters=dict(p, center=i),
+                 compliance_rate=.5, kl_divergence=.03) for i in range(1, 5)]
+    rows[1].update(phase="optimizer")
+    del rows[1]["adaptive_phase"]
+    packed = layout == "packed"
+    projections = ("probe_fit",) if packed else ()
+    if packed:
+        for row in rows:
+            row["projection"] = projections[0]
+
+    def adaptive(ctx, history, limit, **kwargs):
+        assert [r["phase"] for r in history] == [
+            "independent_coverage", "optimizer", "independent_coverage", "independent_coverage"
+        ]
+        assert kwargs.get("projection") == ("probe_fit" if packed else None)
+        return dict(p, center=5), dict(adaptive_phase="discovery", adaptive_digest="fresh")
+
+    model = SimpleNamespace(
+        settings=SimpleNamespace(adaptive=True, ara=False, norm_profile=False),
+        stream_fit=object() if layout == "parallel" else None, next_adaptive_probe=adaptive,
+        input_fit_limit=lambda source: 0,
+    )
+    queued = []
+    study = SimpleNamespace(enqueue_trial=lambda params, user_attrs: queued.append((params, user_attrs)))
+
+    def ordinary(*args):
+        shared = dict(budget=40, interval=4, limit=.1, compliance_seed=None, next_probe=None)
+        if packed:
+            return schedule_packed(*args, **shared, seed=1, projections=projections,
+                                   scale_ridges={}, clipped_fraction=.5, score=None)
+        return schedule_single(*args, **shared, followup=None)
+
+    schedule(study, model, rows, "run", None, ordinary, budget=40, interval=4,
+             seed=1, limit=.1, projections=projections)
+    ((params, attrs),) = queued
+    assert params["center"] == 5 and attrs["adaptive_phase"] == "discovery"
+
+
+@pytest.mark.parametrize("n, budget, origin", [
+    (5, 20, "adaptive_preservation"),
+    (12, 12, "geometry"),
+    (12, 8, "preservation"),
+])
+def test_packed_control_duplicate_does_not_block_next_comparison(n, budget, origin):
+    from heretic.modifiers.raven_controls import schedule, schedule_packed
+
+    base = Parameters(1, .05, 2, 1, 0, 0, .5, 1., 1., 1.).to_dict()
+    rows = [dict(trial=i, phase="coverage", evidence_id="run", projection="probe_fit",
+                 compliance_rate=.8, kl_divergence=.04, edit_norm=.5,
+                 parameters=dict(base, center=i)) for i in range(1, n + 1)]
+    attempts, queued = [], []
+
+    def check(ctx, same, proposals, projection):
+        _, parent, p = proposals[0]
+        attempts.append((parent, p.to_dict()))
+        if len(attempts) > 1:
+            return p.to_dict(), dict(adaptive_digest="new")
+
+    model = SimpleNamespace(
+        settings=SimpleNamespace(ara=True, explore_preservation=True),
+        parameters_class=Parameters, _unique_probe=check,
+    )
+    study = SimpleNamespace(enqueue_trial=lambda p, user_attrs: queued.append((p, user_attrs)))
+    def ordinary(*args):
+        return schedule_packed(*args, budget=budget, interval=4, limit=.1, compliance_seed=None,
+                               seed=1, scale_ridges={}, clipped_fraction=.5, score=None,
+                               next_probe=None, projections=("probe_fit",))
+
+    schedule(study, model, rows, "run", None, ordinary, budget=budget, interval=4,
+             limit=.1, seed=1, projections=("probe_fit",))
+    ((params, attrs),) = queued
+    assert attrs["origin"] == origin and attrs["adaptive_digest"] == "new"
+    assert params.pop("projection") == "probe_fit"
+    assert len(attempts) == 2 and attempts[0] != attempts[1] == (attrs["parent_trial"], params)

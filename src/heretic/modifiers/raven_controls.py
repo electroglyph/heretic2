@@ -443,8 +443,11 @@ def schedule(
 
     def submit(params, user_attrs):
         # The gain scheduler already accounts for past misses per edit.
-        strength = user_attrs.get("origin") == "strength_control"
-        if not strength and _defer_matched(same, params, user_attrs, interval):
+        origin = user_attrs.get("origin")
+        retryable = origin in ("strength_control", "adaptive_preservation", "geometry", "preservation")
+        if origin != "strength_control" and _defer_matched(same, params, user_attrs, interval):
+            if retryable:
+                return False
             # Reuse the startup slot for discovery. After startup an empty
             # queue lets the optimizer propose the next trial normally.
             return explore() if len(singles) < budget else None
@@ -455,7 +458,7 @@ def schedule(
             and "adaptive_digest" not in user_attrs
             and user_attrs["phase"] != "compliance"
         ):
-            if strength:
+            if retryable:
                 key = (evidence_id, tuple(sorted(params.items())))
                 duplicates = vars(modifier).setdefault("_duplicate_windows", set())
                 if key in duplicates:
@@ -489,7 +492,7 @@ def schedule(
                 method = params["projection"]
             if proposal is None:
                 modifier.pending = None
-                if strength:
+                if retryable:
                     duplicates.add(key)
                     return False
                 if user_attrs.get("origin") in ("pair_refinement", "window_projection"):
@@ -1342,9 +1345,8 @@ def schedule_single(
                 study.enqueue_trial(params, user_attrs=dict(attrs, phase="adaptive"))
                 return
     if modifier.settings.adaptive and len(rows) < budget:
-        if any("adaptive_phase" not in r for r in rows):
-            return  # All unique adaptive proposals were exhausted.
-        history = [dict(r, phase=r["adaptive_phase"]) for r in rows]
+        # Optimizer and legacy rows can coexist with adaptive comparisons.
+        history = [dict(r, phase=r.get("adaptive_phase", r["phase"])) for r in rows]
         proposal = modifier.next_adaptive_probe(
             ctx,
             history,

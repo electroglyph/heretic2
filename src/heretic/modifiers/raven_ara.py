@@ -833,7 +833,7 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
                 continue
             if "projection" in row:
                 params["projection"] = row["projection"]
-            study.enqueue_trial(
+            queued = study.enqueue_trial(
                 params,
                 user_attrs={
                     "phase": "matched",
@@ -843,7 +843,8 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
                     "changed_field": "preservation",
                 },
             )
-            return True
+            if queued is not False:
+                return True
     if (
         getattr(modifier.settings, "explore_preservation", False)
         and modifier.settings.ara
@@ -854,17 +855,17 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         from .raven_options import comparisons, geometry_controls
 
         # Alternate the crossed controls with the existing wider mode search.
-        pair = None
-        if ((n - budget) // interval) % 2 == 0:
-            pair = next(geometry_controls(rows, limit), None)
-        origin = "geometry" if pair else "preservation"
-        if not pair:
-            pair = next(comparisons(rows, limit, geometry=False), None)
-        if pair:
-            parent, params = pair
+        def controls():
+            if ((n - budget) // interval) % 2 == 0:
+                for parent, params in geometry_controls(rows, limit):
+                    yield "geometry", parent, params
+            for parent, params in comparisons(rows, limit, geometry=False):
+                yield "preservation", parent, params
+
+        for origin, parent, params in controls():
             if "projection" in parent:
-                params["projection"] = parent["projection"]
-            study.enqueue_trial(
+                params = dict(params, projection=parent["projection"])
+            queued = study.enqueue_trial(
                 params,
                 user_attrs={
                     "phase": "matched",
@@ -875,7 +876,8 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
                     ),
                 },
             )
-            return True
+            if queued is not False:
+                return True
     if (
         not getattr(modifier.settings, "ara", False)
         or not rows
