@@ -277,6 +277,7 @@ def test_recurrent_search_continues_and_reconstructs_parent_state():
             {
                 "trial": len(rows) + 1,
                 "parameters": p.to_dict(),
+                "parent_trial": parent,
                 "compliance_rate": 1.0 if parent == 1 else 0.8,
                 "kl_divergence": 0.15 if i else 0.12,
             }
@@ -344,6 +345,7 @@ def test_refinement_moves_toward_lower_drift_without_reusing_a_trial():
             {
                 "trial": len(rows) + 1,
                 "parameters": candidate.to_dict(),
+                "parent_trial": 1,
                 "compliance_rate": 1.0 if len(rows) == 1 else 0.9,
                 "kl_divergence": 0.12,
             }
@@ -704,3 +706,37 @@ def test_independent_coverage_ignores_followup_volume():
     assert {r["parameters"]["ara"] for r in rows[-4:]} == {
         "combined", "attention", "ffn", "raven"
     }
+
+
+def test_spatial_recurrent_discovery_includes_weak_disjoint_window():
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        dict(trial=i, parameters=replace(p, center=center).to_dict(),
+             compliance_rate=rate, kl_divergence=.02)
+        for i, (center, rate) in enumerate([(2, .9), (3, .8), (4, .7), (9, .05)], 1)
+    ]
+    for i in range(12):
+        _, parent, q = next(probes(rows, .1))
+        rows.append(dict(trial=i + 5, parent_trial=parent, parameters=q.to_dict(),
+                         compliance_rate=1 / parent, kl_divergence=.02))
+    assert next(probes(rows, .1))[1] == 4
+
+
+def test_joint_strength_leader_survives_resume_and_refines_kl():
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    rows = [dict(trial=1, parameters=p.to_dict(), compliance_rate=.2, kl_divergence=.02)]
+    for i in range(13):
+        _, parent, q = next(probes(rows, .1))
+        assert parent == 1
+        if i == 11:
+            assert q.strength > p.strength
+            leader = q
+        if i == 12:
+            assert q.strength != leader.strength
+            assert q.memory_read != leader.memory_read
+        rows.append(dict(trial=i + 2, parent_trial=parent, parameters=q.to_dict(),
+                         compliance_rate=1 if i == 11 else .8, kl_divergence=.12 if i == 11 else .04))
+    _, parent, mid = next(probes(rows, .1))
+    assert parent == 1
+    assert mid.strength == pytest.approx((leader.strength + p.strength) / 2)
+    assert mid.memory_read == pytest.approx((leader.memory_read + .5) / 2)

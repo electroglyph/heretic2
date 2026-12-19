@@ -494,6 +494,10 @@ def joint_draw(history):
         )
         for field in fields
     }
+    strengths = [p.strength for _, p in history]
+    space["strength"] = optuna.distributions.FloatDistribution(
+        max(0.0625, min(strengths) / 2), min(8.0, max(strengths) * 2), log=True
+    )
     sampler = optuna.samplers.TPESampler(
         seed=len(history), n_startup_trials=0, multivariate=True
     )
@@ -501,13 +505,13 @@ def joint_draw(history):
     for row, p in history:
         study.add_trial(
             optuna.trial.create_trial(
-                params={field: getattr(p, field) for field in fields},
+                params={field: getattr(p, field) for field in space},
                 distributions=space,
                 value=search_score(row),
             )
         )
     params = study.ask(space).params
-    return tuple(params[field] for field in fields)
+    return tuple(params[field] for field in space)
 
 
 def probes(rows, limit):
@@ -519,6 +523,7 @@ def probes(rows, limit):
 
     groups = {}
     measured = []
+    anchors = {}
     for row in rows:
         spec = row["parameters"]
         if spec.get("allocation") or spec.get("companion"):
@@ -526,8 +531,14 @@ def probes(rows, limit):
         p = Parameters.from_dict(spec)
         key = tuple(parent_spec(p).to_dict().items())
         if p.memory_read or p.memory_write:
+            # Strength can evolve inside a lineage. Keep distinct standalone
+            # parents separate, even if their windows otherwise match.
+            anchor = anchors.get(row.get("parent_trial"))
+            if anchor and replace(parent_spec(p), strength=anchor.strength) == anchor:
+                key = tuple(anchor.to_dict().items())
             measured.append((key, row, p))
         else:
+            anchors[row["trial"]] = p
             groups.setdefault(key, (row, []))
     if not groups:
         return
@@ -549,10 +560,22 @@ def probes(rows, limit):
             return p.ara, p.center - p.left, p.center + p.right
 
         tried = {geometry(p) for _, _, p in measured}
-        key = min(
-            (k for k, (_, g) in groups.items() if not g),
-            key=lambda k: (geometry(Parameters.from_dict(dict(k))) in tried, parent_rank(k)),
-        )
+
+        def priority(k):
+            p = Parameters.from_dict(dict(k))
+            _, lo, hi = geometry(p)
+            if block % 4 == 3:
+                # Alternate score-led discovery with spatial coverage. A weak
+                # standalone edit can become strong after fitting recurrence.
+                overlap = max(
+                    (max(0, min(hi, b) - max(lo, a) + 1) /
+                     (max(hi, b) - min(lo, a) + 1) for _, a, b in tried),
+                    default=0.0,
+                )
+                return geometry(p) in tried, overlap, groups[k][0]["trial"]
+            return geometry(p) in tried, parent_rank(k)
+
+        key = min((k for k, (_, g) in groups.items() if not g), key=priority)
     elif measured and any(g for _, g in groups.values()):
         key = min(
             (k for k, (_, g) in groups.items() if g),
@@ -562,33 +585,38 @@ def probes(rows, limit):
         key = min(groups, key=parent_rank)
     parent, history = groups[key]
     base = Parameters.from_dict(parent["parameters"])
-    seen = {(p.memory_read, p.memory_write, p.memory_balance) for _, p in history}
+    seen = {
+        (p.memory_read, p.memory_write, p.memory_balance, p.strength) for _, p in history
+    }
+    strength = base.strength
+    if history:
+        winner, p = min(history, key=lambda item: rank(item[0]))
+        strength = p.strength
 
     def candidates():
         if history:
-            winner, p = min(history, key=lambda item: rank(item[0]))
             # Use the measured excess over this parent's own drift. Try one
             # smaller matched edit before polling unrelated read/write splits.
             drift = winner["kl_divergence"]
             floor = parent["kl_divergence"]
-            if drift > limit > floor and (
+            if strength == base.strength and drift > limit > floor and (
                 winner["compliance_rate"] == 1
                 or (len(history) == 1 and rank(winner) >= rank(parent))
             ):
                 factor = math.sqrt((limit - floor) / (drift - floor))
-                yield p.memory_read * factor, p.memory_write * factor, p.memory_balance
-        yield 0.5, 0.5, 0.0
-        yield 0.5, 0.0, 0.0
-        yield 0.0, 0.5, 0.0
+                yield p.memory_read * factor, p.memory_write * factor, p.memory_balance, strength
+        yield 0.5, 0.5, 0.0, base.strength
+        yield 0.5, 0.0, 0.0, base.strength
+        yield 0.0, 0.5, 0.0, base.strength
         if not history:
             return
         costs = {
             (p.memory_read, p.memory_write): r["kl_divergence"]
             for r, p in history
-            if not p.memory_balance
+            if not p.memory_balance and p.strength == base.strength
         }
         # Probe both the equal split and a split favoring the cheaper path.
-        yield 0.25, 0.25, 0.0
+        yield 0.25, 0.25, 0.0, base.strength
         read_cost, write_cost = (
             costs.get((0.5, 0.0), limit),
             costs.get((0.0, 0.5), limit),
@@ -598,12 +626,20 @@ def probes(rows, limit):
             0.25 + 0.25 * max(0.0, write_cost - read_cost) / total,
             0.25 + 0.25 * max(0.0, read_cost - write_cost) / total,
             0.0,
+            base.strength,
         )
         if len(history) >= 12 and len(history) % 4 == 0:
             yield joint_draw(history)
         read, write, balance = p.memory_read, p.memory_write, p.memory_balance
         # Seek full compliance even over budget, then reduce KL while retaining it.
         full = winner["compliance_rate"] == 1
+        if len(history) >= 8 and len(history) % 4 == 3:
+            from .raven_options import refinement_factors
+
+            for factor in refinement_factors(winner["compliance_rate"], rows):
+                adjusted = strength * factor
+                if 0.0625 <= adjusted <= 8:
+                    yield read, write, balance, adjusted
         if full and len(history) >= 12 and len(history) % 4 in (1, 2):
             # Interpolate toward measured lower-drift near misses. A midpoint
             # that preserves full hits becomes the next lower-KL anchor.
@@ -613,9 +649,10 @@ def probes(rows, limit):
                         (read + q.memory_read) / 2,
                         (write + q.memory_write) / 2,
                         (balance + q.memory_balance) / 2,
+                        (strength + q.strength) / 2,
                     )
         sign = -1 if full else 1
-        yield read, write, 0.5 if not balance else 0.0
+        yield read, write, 0.5 if not balance else 0.0, strength
         # Poll successively finer independent gains around the current leader.
         # A new leader automatically starts with coarse probes again.
         for level in range(20):
@@ -629,21 +666,22 @@ def probes(rows, limit):
                 (1, -1),
                 (-1, 1),
             ):
-                yield max(0.0, read + dr * step), max(0.0, write + dw * step), balance
+                yield max(0.0, read + dr * step), max(0.0, write + dw * step), balance, strength
             for direction in (1, -1):
                 yield (
                     read,
                     write,
                     min(1.0, max(0.0, balance + direction * 2 ** (-level - 1))),
+                    strength,
                 )
 
-    for read, write, balance in candidates():
-        point = read, write, balance
+    for point in candidates():
+        read, write, balance, residual = point
         if point in seen or not (read or write):
             continue
         seen.add(point)
         yield (
             "memory",
             parent["trial"],
-            replace(base, memory_read=read, memory_write=write, memory_balance=balance),
+            replace(base, strength=residual, memory_read=read, memory_write=write, memory_balance=balance),
         )
