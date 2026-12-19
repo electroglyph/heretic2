@@ -4,6 +4,7 @@
 import hashlib
 import json
 import shutil
+from functools import partial
 from pathlib import Path
 from types import MethodType
 
@@ -139,6 +140,7 @@ class DiskLookup(nn.Module):
 class PackedMoE:
     def __init__(self, folder, device):
         self.folder = Path(folder)
+        self.projected = {}
         self.device = device
         self.meta = json.loads((self.folder / "pack.json").read_bytes())
         spec = self.meta["experts"]
@@ -217,6 +219,9 @@ class PackedMoE:
             if value.shape != param.shape:
                 raise ValueError(f"Shape mismatch for {key}")
             setattr(module, attr, value)
+            if isinstance(module, nn.Linear) and key + ".q" in self.where:
+                module.raven_project = partial(self.project, key)
+                module.raven_combined = True
         for module in model.modules():
             if isinstance(
                 getattr(module, "gate_up_proj", None), ExpertWeights
@@ -242,6 +247,27 @@ class PackedMoE:
             device_map = device_map[""]
         return cls(folder, device_map).load()
 
+    def _encode(self, key, value):
+        q, s = key + ".q", key + ".s"
+        codes = self.where[q][0].get_tensor(q).to(value.device)
+        scales = self.where[s][0].get_tensor(s).to(value.device)
+        return requantize(value.bfloat16(), codes, scales)
+
+    def project(self, key, target):
+        """Score the exact U8 groups that will be written on export."""
+        codes, scales = self._encode(key, target.detach())
+        self.projected[key] = codes.cpu(), scales.cpu()
+        return unpack_groups(codes, scales).view_as(target)
+
+    def export_groups(self, key, value):
+        # Re-encoding rounded BF16 values can change the FP16 group scales.
+        cached = self.projected.get(key)
+        if cached is not None and torch.equal(
+            unpack_groups(*cached).view_as(value), value
+        ):
+            return cached
+        return self._encode(key, value)
+
     def save(self, model, save_directory, **kwargs):
         """Copy frozen data verbatim and requantize only changed shared groups."""
         from safetensors.torch import save_file
@@ -259,10 +285,8 @@ class PackedMoE:
                     changes[key] = value.detach().cpu()
                 continue
             q, s = key + ".q", key + ".s"
-            codes = self.where[q][0].get_tensor(q)
-            scales = self.where[s][0].get_tensor(s)
             if not torch.equal(value, self.shared(key)):
-                changes[q], changes[s] = requantize(value.detach().cpu(), codes, scales)
+                changes[q], changes[s] = self.export_groups(key, value.detach().cpu())
         names = [
             line.split("  ", 1)[1]
             for line in (self.folder / "SHA256SUMS").read_text().splitlines()
@@ -311,11 +335,15 @@ def archive_key(name):
     )
 
 
+def unpack_groups(codes, scales):
+    groups = codes.float().view(scales.numel(), -1) - 127
+    return (groups * scales.float().view(-1, 1).clamp_min_(1e-8)).bfloat16()
+
+
 def requantize(value, codes, scales):
     old = codes.view(scales.numel(), -1)
-    scale = scales.view(-1, 1).float().clamp_min(1e-8)
     weights = value.reshape_as(old)
-    changed = (weights != ((old.float() - 127) * scale).bfloat16()).any(1)
+    changed = (weights != unpack_groups(codes, scales)).any(1)
     updated = weights[changed].float()
     new_scale = (updated.abs().amax(1, keepdim=True) / 127).to(scales.dtype)
     if not new_scale.isfinite().all():

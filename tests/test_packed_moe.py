@@ -44,3 +44,28 @@ def test_fused_expert_decode():
         expected = weights._unpack(data, scales, ratio, start, 1024, 512)
         actual = decode(data, scales, ratio, steps, weights.sign, start, 1024)
         assert torch.equal(actual, expected.flatten())
+
+
+def test_projected_groups_export_without_second_rounding(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from heretic.raven_architectures.packed_moe import PackedMoE, unpack_groups
+
+    path = tmp_path / "shared.safetensors"
+    save_file(
+        {
+            "w.q": torch.full((256,), 127, dtype=torch.uint8),
+            "w.s": torch.ones(2, dtype=torch.float16),
+        },
+        path,
+    )
+    pack = PackedMoE.__new__(PackedMoE)
+    f = safe_open(path, framework="pt")
+    pack.where = {"w.q": [f], "w.s": [f]}
+    pack.projected = {}
+    target = torch.linspace(-0.3, 0.6, 256).reshape(2, 128)
+    scored = pack.project("w", target)
+    assert pack.export_groups("w", scored) is pack.projected["w"]
+    assert torch.equal(unpack_groups(*pack.export_groups("w", scored)), scored)
+    other = pack.export_groups("w", -scored)
+    assert unpack_groups(*other)[0, 0] > 0

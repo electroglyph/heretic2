@@ -360,6 +360,10 @@ class RavenSearch(Raven):
         self.factors = {}
         self.scores = {}
         cfg = self.settings
+        if "ara" not in cfg.model_fields_set and any(
+            getattr(writer, "raven_combined", False) for writer in self.modules.values()
+        ):
+            cfg.ara = True
         if cfg.project_reference_inputs and (
             not cfg.ara or cfg.preservation_prompts is None or projection_prompts
         ):

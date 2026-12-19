@@ -3100,3 +3100,30 @@ def test_routed_projection_resume(tmp_path):
         return weights
 
     torch.testing.assert_close(replay(mod), replay(restored))
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_packed_combined_default_and_opt_out(disabled):
+    from heretic.modifiers.raven_ara import paired_arm
+
+    ctx = Hybrid()
+    for writer in ctx.projections:
+        writer.raven_combined = True
+    mod = window_search()
+    if disabled:
+        mod.settings.ara = False
+    mod.init(ctx)
+    assert mod.settings.ara is not disabled
+    if disabled:
+        assert mod.ara is None
+        return
+    row = dict(parameters=mod.nominees[0]["parameters"], compliance_rate=0.5, kl_divergence=0.01)
+    assert paired_arm([row], 0.1, modifier=mod)[1] == "attention"
+    mod.ara.ffn = dict(mod.modules)
+    rows = [row]
+    for expected in ("combined", "attention", "ffn"):
+        _, arm = paired_arm(rows, 0.1, modifier=mod)
+        assert arm == expected
+        rows.append(dict(row, parameters=dict(row["parameters"], ara=arm)))
+    history = [dict(row, trial=1, phase="discovery")]
+    assert next(mod._budgeted_candidates(history, 0.1, 40))[2].ara == "combined"

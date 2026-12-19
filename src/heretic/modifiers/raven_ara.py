@@ -700,6 +700,17 @@ def refine_columns(
         return out, stats
 
 
+def comparison_order(modifier, params=None):
+    """Prioritize the joint packed comparison without changing Optuna choices."""
+    arms = arms_for(modifier, params)
+    if "combined" in arms and any(
+        getattr(writer, "raven_combined", False)
+        for writer in getattr(modifier, "modules", {}).values()
+    ):
+        return ("raven", "combined", *(arm for arm in arms if arm not in ("raven", "combined")))
+    return arms
+
+
 def paired_arm(rows, limit, *, modifier=None):
     """Finish a matched set before moving to another measured Raven parent."""
     native = [r for r in rows if r["parameters"].get("ara", "raven") == "raven"]
@@ -735,7 +746,7 @@ def paired_arm(rows, limit, *, modifier=None):
         )
 
     for r in sorted(native, key=priority):
-        for arm in arms_for(modifier, r["parameters"])[1:]:
+        for arm in comparison_order(modifier, r["parameters"])[1:]:
             if arm not in seen[key(r)]:
                 return r, arm
 
@@ -937,7 +948,7 @@ def independent_search(modifier, rows, limit, budget):
     Reconstruct from completed rows for both Optuna resume and the in-memory
     search. Duplicate parameters or rounded writes consume no slot.
     """
-    arms = arms_for(modifier)
+    arms = comparison_order(modifier)
     slots = len(arms) + 1
     per_writer = None if budget is None else max(1, budget // slots)
 
