@@ -421,8 +421,20 @@ def schedule(
     projections=(),
 ):
     """Keep paired trials out of single-window optimizer histories."""
+    from .raven_sampler import RavenSampler
+
+    if isinstance(getattr(study, "sampler", None), RavenSampler):
+        study.sampler.kl_limit = limit
     same = [r for r in rows if r["evidence_id"] == evidence_id]
     n = len(same)
+    # Derived trials consume startup budget even though they are excluded
+    # from the GP fit. Reserve a free draw if controls took every other slot.
+    period = max(4, interval)
+    if (
+        n >= budget and (n + 1) % period == 0
+        and not any(r.get("phase") == "optimizer" for r in same[-(period - 1):])
+    ):
+        return
     if getattr(modifier, "memory_fit", None):
         # Preserve optimizer slots and the ordinary follow-up schedule.
         slot = n % 2 == 0 if n < budget else n % 4 == 1
@@ -689,7 +701,10 @@ def sensitivity_probe(modifier, ctx, rows, limit):
     ]
     if not candidates:
         return
-    parent = max(candidates, key=lambda r: (r["compliance_rate"], -r["kl_divergence"]))
+    constrained = len(tried) % 2 and any(r["compliance_rate"] == 1 for r in rows)
+    parent = min(candidates, key=lambda r: (
+        constrained and r["kl_divergence"] >= limit, selection_key(r)
+    ))
     params = parent["parameters"].copy()
     params.pop("recipe", None)
     p = modifier.parameters_class.from_dict(params)
@@ -976,10 +991,73 @@ def joint_probe(modifier, ctx, rows, limit):
     }
 
 
+def clipping_probe(rows, limit):
+    """Redistribute capped edit norm to uncapped writers on a repeated window."""
+    import json
+
+    def window(row):
+        p = row["parameters"]
+        return (row.get("projection"), p.get("ara"), p.get("source"),
+                p.get("center"), p.get("left"), p.get("right"))
+
+    counts = Counter()
+    tested = set()
+    candidates = []
+    for row in rows:
+        p = row["parameters"]
+        if row.get("sensitivity", {}).get("stage") == "redistribute":
+            tested.add(window(row))
+        if p.get("allocation") or p.get("companion") or p.get("recipe", "base") != "base":
+            continue
+        if p.get("memory_read") or p.get("memory_write"):
+            continue
+        clipped = set(map(int, row.get("clipped_writers", ())))
+        if clipped and row.get("fitted_relative_norm"):
+            counts.update((window(row), i) for i in clipped)
+            if row["kl_divergence"] >= limit and row["compliance_rate"] > 0:
+                candidates.append((row, clipped))
+    for row, clipped in sorted(candidates, key=lambda item: selection_key(item[0])):
+        key = window(row)
+        if key in tested or not any(counts[key, i] > 1 for i in clipped):
+            continue
+        norms = {int(i): v for i, v in row["fitted_relative_norm"].items() if v > 0}
+        capped = clipped & norms.keys()
+        free = norms.keys() - clipped
+        if not capped or not free:
+            continue
+        # Reduce total squared norm in proportion to the measured KL excess.
+        # Reassign part of the capped share, respecting observed headroom.
+        scale = math.sqrt(limit / row["kl_divergence"])
+        cap = max(norms[i] for i in capped)
+        # Never give a nearly silent writer a large multiplier just because
+        # it has headroom. Bound added energy by its own measured energy.
+        room = {i: max(0, min(norms[i]**2, cap**2 - norms[i]**2)) for i in free}
+        total = sum(room.values())
+        if not total:
+            continue
+        energy = sum(norms[i]**2 for i in capped)
+        transfer = min(total, energy * (1 - scale))
+        weights = {i: scale * math.sqrt(1 - transfer / energy) for i in capped}
+        for i in free:
+            extra = transfer * room[i] / total
+            weights[i] = scale * math.sqrt(1 + extra / norms[i]**2)
+        params = row["parameters"].copy()
+        params.pop("recipe", None)
+        if "projection" in row:
+            params["projection"] = row["projection"]
+        return params, dict(phase="sensitivity", parent_trial=row["trial"],
+                            allocation=json.dumps(weights, sort_keys=True),
+                            sensitivity={"stage": "redistribute"})
+
+
 def allocation_probes(modifier, ctx, rows, limit):
     """Alternate existing comparison slots. Offline callers can consume both."""
     probes = (joint_probe, sensitivity_probe)
     previous = [r for r in rows if r["parameters"].get("allocation")]
+    if limit > 0 and len(previous) % 3 == 2:
+        proposal = clipping_probe(rows, limit)
+        if proposal:
+            yield proposal
     if previous and previous[-1].get("sensitivity", {}).get("stage") == "joint":
         probes = probes[::-1]
     for probe in probes:

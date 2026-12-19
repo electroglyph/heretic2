@@ -1500,9 +1500,15 @@ class RavenSearch(Raven):
         if self.stream_fit is None or not rows:
             return
 
+        constrained = (
+            any(r["compliance_rate"] == 1 for r in rows)
+            and sum(str(r.get("adaptive_phase", "")).startswith("stream_") for r in rows) % 2 == 0
+        )
+
         def priority(row):
             # Reward progress on the least successful prompt without naming it.
             return (
+                constrained and row["kl_divergence"] >= max_kld,
                 -row["compliance_rate"],
                 -min(row["hits_by_prompt"]),
                 row["kl_divergence"],
@@ -1708,6 +1714,8 @@ class RavenSearch(Raven):
             return False
         spec, attrs = proposal
         attrs["phase"] = "adaptive"
+        if "allocation" in spec:
+            attrs["allocation"] = spec.pop("allocation")
         for field in ("memory_read", "memory_write", "memory_balance"):
             attrs[field] = spec.pop(field, 0.0)
         study.enqueue_trial(spec, user_attrs=attrs)
@@ -1741,6 +1749,8 @@ class RavenSearch(Raven):
                 marker, {"budget": budget, "max_kld": self.settings.adaptive_max_kld}
             )
         saved = study.user_attrs[marker]
+        if isinstance(study.sampler, RavenSampler):
+            study.sampler.kl_limit = saved["max_kld"]
 
         def advance(active, _trial):
             trials = active.get_trials(deepcopy=False)

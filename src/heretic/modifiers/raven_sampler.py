@@ -15,13 +15,13 @@ def _derived(trial):
     ))
 
 
-def _search_values(trial):
+def _search_values(trial, limit=None):
     # Replay legacy KL penalties and tied perfect screens without rewriting the journal.
     from .raven_evaluation import search_score
 
     result = trial.user_attrs.get("result", {})
     if trial.values and len(trial.values) == 1 and "kl_divergence" in result and "compliance_rate" in result:
-        return [search_score(result)]
+        return [search_score(result, limit=limit)]
     return trial.values
 
 
@@ -38,6 +38,7 @@ class RavenSampler(GPSampler):
         self.seed = seed
         self.random_percent = random_percent
         self.startup = n_startup_trials
+        self.kl_limit = None
 
     def configure_history(self, *, preservation, projections=()):
         """Describe the categorical fields actually enabled by the notebook."""
@@ -69,7 +70,7 @@ class RavenSampler(GPSampler):
                 space[key] = dist
         return space
 
-    def _observation(self, trial, space):
+    def _observation(self, trial, space, limit=None):
         from optuna.trial import create_trial
 
         params = trial.params.copy()
@@ -82,7 +83,7 @@ class RavenSampler(GPSampler):
                 raise ValueError(f"Cannot recover Raven {key} for trial {trial.number}")
             params[key] = saved[key]
             distributions[key] = space[key]
-        return create_trial(params=params, distributions=distributions, values=_search_values(trial))
+        return create_trial(params=params, distributions=distributions, values=_search_values(trial, limit))
 
     def sample_relative(self, study, trial, search_space):
         if (
@@ -99,7 +100,20 @@ class RavenSampler(GPSampler):
             from optuna import create_study
 
             completed = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
-            if any(
+            # Count actual optimizer turns so fixed probes cannot lock the
+            # GP into one objective. The stored study keeps the raw scores.
+            limit = None
+            if self.kl_limit and any(
+                t.user_attrs.get("result", {}).get("compliance_rate") == 1
+                for t in completed
+            ):
+                turns = sum(
+                    t.user_attrs.get("result", {}).get("phase") == "optimizer"
+                    for t in completed
+                )
+                if turns % 2 == 0:
+                    limit = self.kl_limit
+            if limit or any(
                 _derived(t) or not search_space.keys() <= t.params.keys()
                 or _search_values(t) != t.values
                 for t in completed
@@ -107,15 +121,24 @@ class RavenSampler(GPSampler):
                 shadow = create_study(directions=study.directions)
                 shadow.add_trials(
                     [
-                        self._observation(t, search_space)
+                        self._observation(t, search_space, limit)
                         for t in completed
                         if not _derived(t)
                     ]
                 )
-                # GPSampler writes relative parameters to the running trial.
-                # The filtered study has its own storage and trial IDs.
+                # GPSampler needs the running trial from its own storage.
+                count = len(shadow.get_trials(deepcopy=False))
+                if count < 2 and count < self.startup:
+                    return {}
+                number = trial.number
                 shadow.ask()
                 trial = shadow.get_trials(deepcopy=False, states=(TrialState.RUNNING,))[0]
+                # The outer study completed startup. Do not impose the full
+                # startup budget again on the filtered observations.
+                if count < self.startup:
+                    sampler = GPSampler(seed=(self.seed or 0) + number, n_startup_trials=2)
+                    with torch.enable_grad():
+                        return sampler.sample_relative(shadow, trial, search_space)
                 study = shadow
         # Heretic disables gradients for model evaluation. GP fitting needs them on CPU.
         with torch.enable_grad():

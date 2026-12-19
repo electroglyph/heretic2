@@ -726,3 +726,34 @@ def test_packed_control_duplicate_does_not_block_next_comparison(n, budget, orig
     assert attrs["origin"] == origin and attrs["adaptive_digest"] == "new"
     assert params.pop("projection") == "probe_fit"
     assert len(attempts) == 2 and attempts[0] != attempts[1] == (attrs["parent_trial"], params)
+
+
+def test_repeated_clipping_shifts_bounded_energy_at_fixed_projection():
+    import json
+    from heretic.modifiers.raven_controls import clipping_probe
+
+    row = dict(trial=1, parameters=dict(center=1, left=1, right=1), projection="scales",
+               clipped_writers=[1], fitted_relative_norm={"0": .2, "1": .4, "2": 1e-9},
+               compliance_rate=.9, kl_divergence=.2)
+    assert clipping_probe([row], .1) is None
+    rows = [row, dict(row, trial=2, compliance_rate=.95)]
+    spec, attrs = clipping_probe(rows, .1)
+    weights = json.loads(attrs["allocation"])
+    assert spec["projection"] == "scales" and attrs["parent_trial"] == 2
+    assert weights["1"] < weights["0"] and weights["2"] == pytest.approx(1.)
+    assert sum((weights[k] * v)**2 for k, v in row["fitted_relative_norm"].items()) == pytest.approx(.1)
+    rows.append(dict(row, trial=3, sensitivity=attrs["sensitivity"]))
+    assert clipping_probe(rows, .1) is None
+
+
+def test_derived_history_cannot_consume_every_optimizer_turn():
+    from heretic.modifiers.raven_controls import schedule
+
+    rows = [dict(trial=i, evidence_id="e", parameters={"memory_read": .5},
+                 phase="adaptive") for i in range(7)]
+    calls = []
+    mod = SimpleNamespace(memory_fit=True, settings=SimpleNamespace(adaptive=True))
+    for n in (6, 7):
+        schedule(None, mod, rows[:n], "e", None, lambda *_: calls.append(n),
+                 budget=5, interval=4, seed=1, limit=.1)
+    assert calls == [6]

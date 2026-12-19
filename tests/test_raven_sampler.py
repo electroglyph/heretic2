@@ -507,3 +507,32 @@ def test_strength_at_exclusive_cutoff_switches_direction_on_full_screen():
 
     assert 1 < strengths(.975)[0] < strengths(.5)[0]
     assert 0 < strengths(1.)[0] < 1
+
+
+def test_gp_alternates_after_perfect_derived_trial_without_second_startup(monkeypatch):
+    sampler = RavenSearch.sampler_class(seed=1, n_startup_trials=4)
+    sampler.kl_limit = .1
+    study = optuna.create_study(sampler=sampler, direction="maximize")
+    dist = optuna.distributions.FloatDistribution(0., 1.)
+    observed = []
+
+    def record(self, active, trial, space):
+        values = [t.value for t in active.trials if t.value is not None]
+        assert len(values) >= self._n_startup_trials
+        observed.append(values)
+        return {"x": .3}
+
+    monkeypatch.setattr(GPSampler, "sample_relative", record)
+    for i, (rate, kl) in enumerate([(.65, .09), (.95, .2), (1., .22), (.7, .1)]):
+        attrs = dict(result=dict(compliance_rate=rate, kl_divergence=kl, phase="adaptive"))
+        if i >= 2:
+            attrs["memory_read"] = 1.
+        study.add_trial(optuna.trial.create_trial(
+            params={"x": i / 4}, distributions={"x": dist}, value=rate, user_attrs=attrs))
+    for _ in range(2):
+        trial = study.ask()
+        trial.suggest_float("x", 0., 1.)
+        trial.set_user_attr("result", dict(compliance_rate=.4, kl_divergence=.1, phase="optimizer"))
+        study.tell(trial, .4)
+    assert observed == [[.65, -1.5], [.65, .95, .4]]
+    assert study.trials[1].value == .95

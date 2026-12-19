@@ -603,11 +603,15 @@ def frontier(rows, limit=None, *, balanced=False):
                 stalled = not perfect and parent["compliance_rate"] <= stalled_at
                 options.append((parent, gain, visits, stalled))
 
+    constrained = limit and probes % 4 == 3 and any(
+        r["compliance_rate"] == 1 for r in rows
+    )
     # A stall changes priority only. Never suppress a fresh configuration.
     def priority(item):
         parent, _, visits, stalled = item
         perfect = parent["compliance_rate"] == 1
         return (
+            bool(constrained and parent["kl_divergence"] >= limit),
             perfect != (probes % 2 == 0),
             stalled,
             visits if balanced and not perfect else 0,

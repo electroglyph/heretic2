@@ -740,3 +740,45 @@ def test_joint_strength_leader_survives_resume_and_refines_kl():
     assert parent == 1
     assert mid.strength == pytest.approx((leader.strength + p.strength) / 2)
     assert mid.memory_read == pytest.approx((leader.memory_read + .5) / 2)
+
+
+def test_constrained_block_keeps_allocation_through_enqueue():
+    p = Parameters(1, 1., 1, 1, 0, 0, 1., 1., 1., 1.)
+    rows = [dict(trial=1, parameters=p.to_dict(), compliance_rate=.8, kl_divergence=.2)]
+    for i in range(8):
+        q = replace(p, memory_read=(i + 1) / 10)
+        rows.append(dict(trial=i + 2, parameters=q.to_dict(), parent_trial=1,
+                         compliance_rate=1., kl_divergence=.22))
+    allocated = replace(p, allocation='{"1": 0.6}')
+    rows.append(dict(trial=10, parameters=allocated.to_dict(),
+                     compliance_rate=.65, kl_divergence=.09))
+    mod = object.__new__(RavenSearch)
+    mod.memory_fit = MemoryFit({})
+
+    def unique(ctx, history, candidates):
+        phase, parent, q = next(candidates)
+        return q.to_dict(), dict(adaptive_phase=phase, parent_trial=parent)
+
+    mod._unique_probe = unique
+    queued = []
+    study = NS(enqueue_trial=lambda spec, user_attrs: queued.append((spec, user_attrs)))
+    assert mod.enqueue_memory(study, None, rows, .1)
+    spec, attrs = queued.pop()
+    assert "allocation" not in spec and attrs["allocation"] == allocated.allocation
+    assert attrs["parent_trial"] == 10
+    assert attrs["memory_read"] == attrs["memory_write"] == .5
+
+
+def test_over_budget_recurrent_parent_reduces_both_then_brackets():
+    p = Parameters(1, 1., 1, 1, 0, 0, 1., 1., 1., 1.)
+    high = replace(p, memory_read=1.)
+    rows = [dict(trial=1, parameters=p.to_dict(), compliance_rate=.7, kl_divergence=.2),
+            dict(trial=2, parameters=high.to_dict(), compliance_rate=1., kl_divergence=.4)]
+    _, _, low = next(probes(rows, .1))
+    assert low.strength == low.memory_read == .5
+    for i in range(2, 9):
+        q = low if i == 2 else replace(high, memory_read=i)
+        rows.append(dict(trial=i + 1, parent_trial=1, parameters=q.to_dict(),
+                         compliance_rate=.8, kl_divergence=.08 if i == 2 else .3))
+    _, _, mid = next(probes(rows, .1))
+    assert mid.strength == mid.memory_read == .75

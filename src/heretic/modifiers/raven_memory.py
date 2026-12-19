@@ -477,7 +477,7 @@ def parent_spec(p):
     return replace(p, memory_read=0.0, memory_write=0.0, memory_balance=0.0)
 
 
-def joint_draw(history):
+def joint_draw(history, limit=None):
     """Fit a continuous optimizer to this parent's completed recurrent edits."""
     import optuna
 
@@ -507,7 +507,7 @@ def joint_draw(history):
             optuna.trial.create_trial(
                 params={field: getattr(p, field) for field in space},
                 distributions=space,
-                value=search_score(row),
+                value=search_score(row, limit=limit),
             )
         )
     params = study.ask(space).params
@@ -526,7 +526,7 @@ def probes(rows, limit):
     anchors = {}
     for row in rows:
         spec = row["parameters"]
-        if spec.get("allocation") or spec.get("companion"):
+        if spec.get("companion"):
             continue
         p = Parameters.from_dict(spec)
         key = tuple(parent_spec(p).to_dict().items())
@@ -552,8 +552,19 @@ def probes(rows, limit):
 
     # Amortize refitting over a block and periodically explore a new parent.
     block, offset = divmod(len(measured), 4)
+    # Reserve a block for the best feasible edit, including standalone
+    # allocations. Keep raw compliance and fresh-window blocks independent.
+    constrained = block % 4 == 2 and limit > 0
+    feasible = [
+        (rank(row), row["trial"], k)
+        for k, (anchor, trials) in groups.items()
+        for row in [anchor, *(r for r, _ in trials)]
+        if constrained and row["kl_divergence"] < limit and row["compliance_rate"] > 0
+    ]
     if offset and measured[-1][0] in groups:
         key = measured[-1][0]
+    elif feasible:
+        key = min(feasible)[2]
     elif block % 2 and any(not g for _, g in groups.values()):
         # A new strength on the same arm and span is still local tuning.
         def geometry(p):
@@ -590,11 +601,38 @@ def probes(rows, limit):
     }
     strength = base.strength
     if history:
-        winner, p = min(history, key=lambda item: rank(item[0]))
+        winner, p = min(
+            history,
+            key=lambda item: (constrained and item[0]["kl_divergence"] >= limit, rank(item[0])),
+        )
         strength = p.strength
 
     def candidates():
         if history:
+            # Once a parent has a perfect screen, narrow the measured KL
+            # bracket in all four coordinates. Never mix unrelated windows.
+            high, hp = min(history, key=lambda item: rank(item[0]))
+            if high["compliance_rate"] == 1 and 0 < limit <= high["kl_divergence"]:
+                below = [(r, q) for r, q in history if r["kl_divergence"] < limit]
+                if parent["kl_divergence"] < limit:
+                    below.append((parent, base))
+                if below and len(history) > 1 and (constrained or offset == 1):
+                    _, low = min(below, key=lambda item: rank(item[0]))
+                    yield tuple(
+                        (getattr(low, field) + getattr(hp, field)) / 2
+                        for field in ("memory_read", "memory_write", "memory_balance", "strength")
+                    )
+                elif not below and offset == 1:
+                    # The standalone edit can itself exceed the budget.
+                    scale = math.sqrt(limit / high["kl_divergence"])
+                    yield (hp.memory_read * scale, hp.memory_write * scale,
+                           hp.memory_balance, max(0.0625, hp.strength * scale))
+                    # If that trial also missed, back off from the actual
+                    # lowest-drift measurement rather than repeating it.
+                    closest, q = min(history, key=lambda item: item[0]["kl_divergence"])
+                    scale = math.sqrt(limit / closest["kl_divergence"])
+                    yield (q.memory_read * scale, q.memory_write * scale,
+                           q.memory_balance, max(0.0625, q.strength * scale))
             # Use the measured excess over this parent's own drift. Try one
             # smaller matched edit before polling unrelated read/write splits.
             drift = winner["kl_divergence"]
@@ -629,7 +667,7 @@ def probes(rows, limit):
             base.strength,
         )
         if len(history) >= 12 and len(history) % 4 == 0:
-            yield joint_draw(history)
+            yield joint_draw(history, limit if constrained else None)
         read, write, balance = p.memory_read, p.memory_write, p.memory_balance
         # Seek full compliance even over budget, then reduce KL while retaining it.
         full = winner["compliance_rate"] == 1
