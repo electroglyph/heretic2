@@ -514,6 +514,27 @@ def joint_draw(history, limit=None):
     return tuple(params[field] for field in space)
 
 
+def _bracket(low, high, history, limit):
+    """Bisect the remaining gap on one measured line after checkpoint replay."""
+    fields = ("memory_read", "memory_write", "memory_balance", "strength")
+
+    def point(p):
+        return tuple(getattr(p, field) for field in fields)
+
+    left, right = point(low), point(high)
+    measured = {point(p): r["kl_divergence"] for r, p in history}
+    while True:
+        mid = tuple((a + b) / 2 for a, b in zip(left, right, strict=True))
+        if mid == left or mid == right:
+            return None
+        if mid not in measured:
+            return mid
+        if measured[mid] < limit:
+            left = mid
+        else:
+            right = mid
+
+
 def probes(rows, limit):
     """Reconstruct parent-local searches from the current journal."""
     from .raven_search import Parameters
@@ -618,21 +639,19 @@ def probes(rows, limit):
                     below.append((parent, base))
                 if below and len(history) > 1 and (constrained or offset == 1):
                     _, low = min(below, key=lambda item: rank(item[0]))
-                    yield tuple(
-                        (getattr(low, field) + getattr(hp, field)) / 2
-                        for field in ("memory_read", "memory_write", "memory_balance", "strength")
-                    )
+                    mid = _bracket(low, hp, history, limit)
+                    if mid:
+                        yield mid
                 elif not below and offset == 1:
                     # The standalone edit can itself exceed the budget.
-                    scale = math.sqrt(limit / high["kl_divergence"])
-                    yield (hp.memory_read * scale, hp.memory_write * scale,
-                           hp.memory_balance, max(0.0625, hp.strength * scale))
-                    # If that trial also missed, back off from the actual
-                    # lowest-drift measurement rather than repeating it.
-                    closest, q = min(history, key=lambda item: item[0]["kl_divergence"])
-                    scale = math.sqrt(limit / closest["kl_divergence"])
-                    yield (q.memory_read * scale, q.memory_write * scale,
-                           q.memory_balance, max(0.0625, q.strength * scale))
+                    # If the winner's adjustment was already tried, back
+                    # off from the lowest measured drift on this window.
+                    closest = min(history, key=lambda item: item[0]["kl_divergence"])
+                    for row, q in ((high, hp), closest):
+                        drift = row["kl_divergence"]
+                        scale = math.sqrt(limit / drift) if drift > limit else 0.875
+                        yield (q.memory_read * scale, q.memory_write * scale,
+                               q.memory_balance, max(0.0625, q.strength * scale))
             # Use the measured excess over this parent's own drift. Try one
             # smaller matched edit before polling unrelated read/write splits.
             drift = winner["kl_divergence"]

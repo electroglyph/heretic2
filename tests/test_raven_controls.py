@@ -757,3 +757,48 @@ def test_derived_history_cannot_consume_every_optimizer_turn():
         schedule(None, mod, rows[:n], "e", None, lambda *_: calls.append(n),
                  budget=5, interval=4, seed=1, limit=.1)
     assert calls == [6]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_startup_ends_on_total_budget_after_derived_trials(packed):
+    from heretic.modifiers.raven_controls import schedule, schedule_packed, schedule_single
+
+    rows = [dict(trial=i, phase="adaptive", parameters={}, evidence_id="run")
+            for i in range(1, 7)]
+    rows[1]["parameters"] = {"allocation": '{"0":1}'}
+    rows[3]["parameters"] = {"companion": "paired"}
+    model = SimpleNamespace(settings=SimpleNamespace(adaptive=True, ara=False),
+                            stream_fit=None)
+    def ordinary(queue, mod, history, evidence_id, ctx):
+        assert len(history) == 4 and queue.startup_budget == 4
+        args = (queue, mod, history, evidence_id, ctx)
+        options = dict(limit=.1, budget=6, interval=4, compliance_seed=None, next_probe=None)
+        if packed:
+            schedule_packed(*args, **options, scale_ridges={}, clipped_fraction=.5,
+                            seed=1, score=None)
+        else:
+            schedule_single(*args, **options, followup=None)
+
+    schedule(None, model, rows, "run", None, ordinary, budget=6, interval=4,
+             seed=1, limit=.1, projections=("probe_fit",) if packed else ())
+
+
+def test_short_interval_has_distinct_allocation_and_pair_turns(monkeypatch):
+    from heretic.modifiers import raven_controls as controls
+
+    calls = []
+    def allocations(*args):
+        calls.append("allocation")
+        return iter(())
+
+    def pairs(*args):
+        calls.append("pair")
+        return iter(())
+
+    monkeypatch.setattr(controls, "allocation_probes", allocations)
+    monkeypatch.setattr(controls, "pair_refinements", pairs)
+    rows = [dict(evidence_id="e", parameters={}, phase="coverage") for _ in range(4)]
+    for n in (2, 4):
+        controls.schedule(None, None, rows[:n], "e", None, lambda *_: None,
+                          budget=8, interval=2, seed=1, limit=.1)
+    assert calls == ["allocation", "pair"]

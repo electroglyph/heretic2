@@ -15,6 +15,20 @@ def _derived(trial):
     ))
 
 
+def _boost(trial):
+    # Queued gains are conditional. Older journals can store the effective
+    # value only in the measured parameters.
+    attrs = trial.user_attrs
+    params = attrs.get("result", {}).get("parameters", attrs.get("parameters", {}))
+    return params.get("boost", trial.params.get("boost", 1.0))
+
+
+def _gp_control(trial):
+    # Free GP draws always use baseline gain. Only the strength scheduler
+    # and the categorical TPE can model a non-unit gain.
+    return _derived(trial) or _boost(trial) != 1.0
+
+
 def _search_values(trial, limit=None):
     # Replay legacy KL penalties and tied perfect screens without rewriting the journal.
     from .raven_evaluation import search_score
@@ -54,6 +68,7 @@ class RavenSampler(GPSampler):
 
     def infer_relative_search_space(self, study, trial):
         space = super().infer_relative_search_space(study, trial)
+        space.pop("boost", None)
         fields = getattr(self, "history_fields", {})
         if trial.number < self.startup or fields.keys() <= space.keys():
             return space
@@ -62,7 +77,7 @@ class RavenSampler(GPSampler):
             if key in space or dist.single() or not completed:
                 continue
             if all(
-                _derived(t)
+                _gp_control(t)
                 or t.distributions.get(key) == dist
                 or (key not in t.params and key in _saved_categories(t, key))
                 for t in completed
@@ -114,7 +129,7 @@ class RavenSampler(GPSampler):
                 if turns % 2 == 0:
                     limit = self.kl_limit
             if limit or any(
-                _derived(t) or not search_space.keys() <= t.params.keys()
+                _gp_control(t) or not search_space.keys() <= t.params.keys()
                 or _search_values(t) != t.values
                 for t in completed
             ):
@@ -123,12 +138,12 @@ class RavenSampler(GPSampler):
                     [
                         self._observation(t, search_space, limit)
                         for t in completed
-                        if not _derived(t)
+                        if not _gp_control(t)
                     ]
                 )
                 # GPSampler needs the running trial from its own storage.
                 count = len(shadow.get_trials(deepcopy=False))
-                if count < 2 and count < self.startup:
+                if not count or (count < 2 and count < self.startup):
                     return {}
                 number = trial.number
                 shadow.ask()
@@ -169,9 +184,13 @@ def compliance_draw(study, rows, seed):
     for t in observations:
         space.update(t.distributions)
     space.pop("boost", None)
-    gains = sorted({1.0, *(t.params.get("boost", 1.0) for t in observations)})
-    if gains != [1.0]:
-        space["boost"] = optuna.distributions.CategoricalDistribution(gains)
+    gains = {
+        t.number: history[t.number]["parameters"].get("boost", _boost(t))
+        for t in observations
+    }
+    levels = sorted({1.0, *gains.values()})
+    if levels != [1.0]:
+        space["boost"] = optuna.distributions.CategoricalDistribution(levels)
     if not space:
         return None
     sampler = optuna.samplers.TPESampler(
@@ -182,7 +201,7 @@ def compliance_draw(study, rows, seed):
     for t in observations:
         row = history[t.number]
         # Older startup trials may omit default preservation and ranking.
-        values = {"boost": 1.0, **row["parameters"], **t.params}
+        values = {**row["parameters"], **t.params, "boost": gains[t.number]}
         if not space.keys() <= values.keys():
             continue
         params = {k: values[k] for k in space}

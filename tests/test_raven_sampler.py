@@ -536,3 +536,40 @@ def test_gp_alternates_after_perfect_derived_trial_without_second_startup(monkey
         study.tell(trial, .4)
     assert observed == [[.65, -1.5], [.65, .95, .4]]
     assert study.trials[1].value == .95
+
+
+def test_gp_uses_only_unit_gain_but_tpe_models_saved_boost(monkeypatch):
+    from heretic.modifiers.raven_sampler import compliance_draw
+
+    study = optuna.create_study(direction="maximize")
+    rows = []
+    for i, gain in enumerate((1., 1.5, 1., .75)):
+        trial = study.ask()
+        trial.suggest_float("strength", .0625, 8.)
+        if i == 1:
+            trial.suggest_categorical("boost", [gain])
+        row = dict(trial=i + 1, compliance_rate=(i + 1) / 5, kl_divergence=.05,
+                   parameters=dict(trial.params, boost=gain))
+        rows.append(row)
+        trial.set_user_attr("result", row)
+        study.tell(trial, row["compliance_rate"])
+
+    gp, tpe = [], []
+    def inspect_gp(self, active, trial, space):
+        gp.extend(t.value for t in active.trials if t.state.is_finished())
+        return {}
+
+    ask = optuna.study.Study.ask
+    def inspect_tpe(self, **kwargs):
+        if "fixed_distributions" in kwargs:
+            tpe.extend(t.params["boost"] for t in self.trials)
+        return ask(self, **kwargs)
+
+    monkeypatch.setattr(GPSampler, "sample_relative", inspect_gp)
+    monkeypatch.setattr(optuna.study.Study, "ask", inspect_tpe)
+    sampler = RavenSearch.sampler_class(seed=1, n_startup_trials=4)
+    study.ask()
+    sampler.sample_relative(study, study.trials[-1], study.trials[0].distributions)
+    assert gp == [.2, .6]
+    assert compliance_draw(study, rows, 2)["boost"] == 1.
+    assert tpe == [1., 1.5, 1., .75]

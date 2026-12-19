@@ -793,7 +793,9 @@ def run():
             from heretic.modifiers.raven_options import enqueue_strength
 
             def advance_strength(active, _trial):
-                enqueue_strength(active, settings.n_trials)
+                enqueue_strength(
+                    active, settings.n_trials, getattr(modifier.settings, "adaptive_max_kld", None)
+                )
 
             callbacks.append(advance_strength)
             advance_strength(study, None)

@@ -782,3 +782,15 @@ def test_over_budget_recurrent_parent_reduces_both_then_brackets():
                          compliance_rate=.8, kl_divergence=.08 if i == 2 else .3))
     _, _, mid = next(probes(rows, .1))
     assert mid.strength == mid.memory_read == .75
+
+
+def test_recurrent_bracket_advances_after_failed_midpoint_on_resume():
+    from heretic.modifiers.raven_memory import _bracket
+
+    low = Parameters(1, 1., 1, 1, 0, 0, 1., 1., 1., 1.)
+    high = replace(low, memory_read=1., strength=2.)
+    mid = replace(low, memory_read=.5, strength=1.5)
+    history = [(dict(kl_divergence=.1), mid)]
+    assert _bracket(low, high, history, .1) == (.25, 0., 0., 1.25)
+    history.append((dict(kl_divergence=.08), replace(low, memory_read=.25, strength=1.25)))
+    assert _bracket(low, high, history, .1) == (.375, 0., 0., 1.375)

@@ -427,6 +427,7 @@ def schedule(
         study.sampler.kl_limit = limit
     same = [r for r in rows if r["evidence_id"] == evidence_id]
     n = len(same)
+    startup = n < budget
     # Derived trials consume startup budget even though they are excluded
     # from the GP fit. Reserve a free draw if controls took every other slot.
     period = max(4, interval)
@@ -435,6 +436,15 @@ def schedule(
         and not any(r.get("phase") == "optimizer" for r in same[-(period - 1):])
     ):
         return
+    # Keep a fixed boundary in the filtered history. Otherwise every
+    # derived edit extends startup by another trial on a cold resume.
+    def single(row):
+        params = row["parameters"]
+        return not any(params.get(k) for k in (
+            "companion", "allocation", "memory_read", "memory_write"
+        ))
+
+    single_budget = budget if startup else sum(single(r) for r in same[:budget])
     if getattr(modifier, "memory_fit", None):
         # Preserve optimizer slots and the ordinary follow-up schedule.
         slot = n % 2 == 0 if n < budget else n % 4 == 1
@@ -448,12 +458,7 @@ def schedule(
             if not r["parameters"].get("memory_read")
             and not r["parameters"].get("memory_write")
         ]
-    singles = [
-        r
-        for r in same
-        if not r["parameters"].get("companion")
-        and not r["parameters"].get("allocation")
-    ]
+    singles = [r for r in same if single(r)]
 
     def explore():
         params, attrs = discovery(modifier, singles, seed, projections)
@@ -484,7 +489,7 @@ def schedule(
                 return False
             # Reuse the startup slot for discovery. After startup an empty
             # queue lets the optimizer propose the next trial normally.
-            return explore() if len(singles) < budget else None
+            return explore() if startup else None
         # Matched controls bypass the normal adaptive packed digest check.
         if (
             projections
@@ -531,7 +536,7 @@ def schedule(
                     return False
                 if user_attrs.get("origin") in ("pair_refinement", "window_projection"):
                     return False
-                return explore()
+                return explore() if startup else None
             user_attrs = dict(
                 user_attrs, adaptive_digest=proposal[1]["adaptive_digest"]
             )
@@ -541,12 +546,14 @@ def schedule(
     # Count non-recurrent work for comparison slots. Otherwise the even
     # startup turns for allocation and complementary spans always go to memory.
     n = len(same)
-    if n and n % (4 * interval) == interval + 2:
+    # At interval two the usual offset coincides with pair refinement.
+    allocation_slot = interval + 2 if interval > 2 else interval
+    if n and n % (4 * interval) == allocation_slot:
         plan = next(allocation_probes(modifier, ctx, same, limit), None)
         if plan:
             return submit(*plan)
     if projections and n and n % (4 * interval) in (1, 3 * interval + 1):
-        if n < budget:
+        if startup:
             control = projection_control(singles, ridges, limit, projections=projections)
             if control:
                 return submit(*control)
@@ -581,6 +588,8 @@ def schedule(
             return submit(*pair)
 
     class Queue:
+        startup_budget = single_budget
+
         def get_trials(self, *args, **kwargs):
             return study.get_trials(*args, **kwargs)
 
@@ -1425,6 +1434,7 @@ def schedule_single(
 ):
     from heretic.modifiers.raven_ara import enqueue
 
+    budget = getattr(study, "startup_budget", budget)
     if enqueue(
         study, modifier, rows, limit, interval, budget, compliance_seed=compliance_seed
     ):
@@ -1656,6 +1666,7 @@ def schedule_packed(
 ):
     from heretic.modifiers.raven_ara import enqueue
 
+    budget = getattr(study, "startup_budget", budget)
     if enqueue(
         study, modifier, rows, limit, interval, budget, compliance_seed=compliance_seed
     ):
@@ -1698,7 +1709,7 @@ def schedule_packed(
         if proposal:
             params, attrs = proposal
             plan = params, dict(attrs, phase="adaptive" if n else "window_seed")
-    if plan is None:
+    if plan is None and n < budget:
         plan = next_probe(modifier, rows, evidence_id)
     if plan is None:
         return
