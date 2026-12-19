@@ -414,13 +414,24 @@ def schedule(
 ):
     """Keep paired trials out of single-window optimizer histories."""
     same = [r for r in rows if r["evidence_id"] == evidence_id]
+    n = len(same)
+    if getattr(modifier, "memory_fit", None):
+        if n < budget and modifier.settings.adaptive and modifier.enqueue_memory(
+            study, ctx, same, limit
+        ):
+            return
+        # A global recurrence update cannot be split into independent windows.
+        same = [
+            r for r in same
+            if not r["parameters"].get("memory_read")
+            and not r["parameters"].get("memory_write")
+        ]
     singles = [
         r
         for r in same
         if not r["parameters"].get("companion")
         and not r["parameters"].get("allocation")
     ]
-    n = len(same)
 
     def explore():
         params, attrs = discovery(modifier, singles, seed, projections)

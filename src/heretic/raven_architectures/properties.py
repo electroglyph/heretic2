@@ -240,3 +240,37 @@ def describe_fit(summary, config, p):
             3: "three-position preservation on the higher-risk half of active writers",
         }[p.get("input_fit", 0)]
     return cfg, fit, startup
+
+
+def delta_writer(module):
+    """Value-first recurrence with separate write and erase gates."""
+    if not callable(getattr(module, "_core", None)):
+        return False
+    if not all(isinstance(getattr(module, key, None), nn.Linear)
+               for key in ("v_proj", "o_proj", "b_proj", "rda_w_proj")):
+        return False
+    conv = getattr(getattr(module, "v_conv1d", None), "weight", None)
+    return (
+        isinstance(conv, nn.Parameter)
+        and conv.ndim == 2
+        and conv.shape[0] == module.v_proj.out_features
+        and getattr(module.v_conv1d, "bias", None) is None
+        and module.b_proj.out_features > 0
+        and module.b_proj.in_features == module.rda_w_proj.in_features == module.v_proj.in_features
+        and module.b_proj.out_features == module.rda_w_proj.out_features
+        and module.v_proj.out_features == module.o_proj.in_features
+        and module.v_proj.out_features % module.b_proj.out_features == 0
+    )
+
+
+def delta_writers(model):
+    found = {}
+    if not callable(getattr(model, "batch", None)):
+        return found
+    for i, layer in enumerate(model.get_layers()):
+        for name in ("self_attn", "linear_attn"):
+            module = getattr(layer, name, None)
+            if delta_writer(module):
+                found[i] = module
+                break
+    return found

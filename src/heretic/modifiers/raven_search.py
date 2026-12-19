@@ -16,7 +16,8 @@ import torch
 from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
-from heretic.modifiers import raven_ara, raven_options
+from heretic.modifiers import raven_ara, raven_memory, raven_options
+from heretic.raven_architectures.properties import delta_writers
 
 from .raven_evaluation import selection_key
 from heretic.modifiers.raven import (
@@ -209,6 +210,7 @@ class Settings(RavenSettings):
     local_fractions: list[PositiveFloat] = Field(default_factory=list)
     screen_windows: bool = False
     adaptive: bool = True
+    recurrent_edits: bool = True
     adaptive_max_kld: PositiveFloat = 0.1
     scan_contrast_peak: bool = True
     compare_input_fits: bool = False
@@ -247,9 +249,14 @@ class Parameters:
     boost: float = 1.0
     companion: str = ""
     allocation: str = ""
+    memory_read: float = 0.0
+    memory_write: float = 0.0
 
     def to_dict(self):
         data = asdict(self)
+        if not self.memory_read and not self.memory_write:
+            data.pop("memory_read")
+            data.pop("memory_write")
         if not self.companion:
             data.pop("companion")
         if not self.allocation:
@@ -357,6 +364,8 @@ class RavenSearch(Raven):
                 "Reference projection requires ARA preservation prompts and no second projection panel"
             )
         self.ara = raven_ara.Calibration(model, self.modules) if cfg.ara else None
+        layers = delta_writers(model) if cfg.recurrent_edits else {}
+        self.memory_fit = raven_memory.MemoryFit(layers) if layers else None
         streams = bool(attention_streams(model, self.modules))
         if streams and "screen_windows" not in cfg.model_fields_set:
             cfg.screen_windows = True
@@ -415,6 +424,11 @@ class RavenSearch(Raven):
                         for p in prompts
                     ]
                 )
+                if self.memory_fit is not None:
+                    if len(prompts) - n < 3:
+                        self.memory_fit = None
+                    else:
+                        self.memory_fit.panels.append(prompts[n:])
                 probes.extend(prompts[:n])
                 group = "bad" if groups else "good"
                 with (
@@ -1646,6 +1660,19 @@ class RavenSearch(Raven):
                 }
         return None
 
+    def enqueue_memory(self, study, ctx, rows, limit):
+        if not getattr(self, "memory_fit", None) or len(rows) < 4 or len(rows) % 2:
+            return False
+        proposal = self._unique_probe(ctx, rows, raven_memory.probes(rows, limit))
+        if not proposal:
+            return False
+        spec, attrs = proposal
+        attrs["phase"] = "adaptive"
+        for field in ("memory_read", "memory_write"):
+            attrs[field] = spec.pop(field)
+        study.enqueue_trial(spec, user_attrs=attrs)
+        return True
+
     def adaptive_startup(self, study, budget, ctx, score_names):
         """Queue one trial at a time so each comparison sees completed scores."""
         from optuna.trial import TrialState
@@ -1704,6 +1731,13 @@ class RavenSearch(Raven):
                     }
                 )
             count = len(rows)
+            if self.enqueue_memory(active, ctx, rows, saved["max_kld"]):
+                return
+            rows = [
+                r for r in rows
+                if not r["parameters"].get("memory_read")
+                and not r["parameters"].get("memory_write")
+            ]
             if count % 16 == 6 and self.settings.preservation_prompts is not None:
                 from .raven_controls import allocation_probes
 
@@ -1842,6 +1876,8 @@ class RavenSearch(Raven):
             else 1.0,
             getattr(trial, "user_attrs", {}).get("companion", ""),
             getattr(trial, "user_attrs", {}).get("allocation", ""),
+            getattr(trial, "user_attrs", {}).get("memory_read", 0.0),
+            getattr(trial, "user_attrs", {}).get("memory_write", 0.0),
         )
 
         if params.ara in ("ffn", "joint_ffn", "routed") and not params.companion and not params.allocation:
@@ -1914,6 +1950,19 @@ class RavenSearch(Raven):
         self.amounts = {}
         self.requested_amounts = {}
         self.edits = {}
+        self.memory_weights = {}
+        if parameters.memory_read or parameters.memory_write:
+            if not all(math.isfinite(x) for x in (parameters.memory_read, parameters.memory_write)):
+                raise ValueError("Nonfinite recurrent gain")
+            if not getattr(self, "memory_fit", None) or parameters.companion:
+                raise ValueError("Recurrent edit requires a compatible calibrated decoder and single window")
+            try:
+                self._write_window(ctx, parameters)
+                self.memory_fit.apply(self, ctx, parameters)
+            except BaseException:
+                self.reset_model(ctx)
+                raise
+            return
         if not parameters.companion:
             return self._write_window(ctx, parameters)
         first, second, projection = parameters.split_windows()
@@ -2615,6 +2664,11 @@ class RavenSearch(Raven):
                 continue
             digest.update(layer.to_bytes(8, "little"))
             digest.update(current.contiguous().view(torch.uint8).numpy())
+        for (i, name), weight in sorted(getattr(self, "memory_weights", {}).items()):
+            current = weight.detach().cpu()
+            if not torch.equal(current, self.snapshots[weight]):
+                digest.update(f"memory.{i}.{name}".encode())
+                digest.update(current.contiguous().view(torch.uint8).numpy())
         return digest.hexdigest()
 
     @torch.no_grad()
@@ -2644,6 +2698,7 @@ class RavenSearch(Raven):
         measured mixtures. Its trials never reduce the Raven budget.
         refinement_budget adds at most that many unique writer comparisons
         after the main screen and before fitting standalone ARA.
+        Compatible recurrent writers add up to 20 comparisons after screening.
         """
         if not self.settings.screen_windows:
             raise ValueError("Adaptive search requires window screening")
@@ -2744,6 +2799,13 @@ class RavenSearch(Raven):
                     yield "complementary", None, Parameters.from_dict(pair)
                     for parent, spec in pair_refinements(rows, max_kld):
                         yield "complementary", parent["trial"], Parameters.from_dict(spec)
+
+            if getattr(self, "memory_fit", None):
+                while candidate := next(raven_memory.probes(rows, max_kld), None):
+                    previous = len(rows)
+                    yield candidate
+                    if previous == len(rows):
+                        break
 
         try:
             for phase, parent, p in proposals():

@@ -47,9 +47,9 @@ def _legacy_cache_input(module, args, kwargs):
 
 
 def _adapt_hybrid_cache(model):
-    from heretic.raven_architectures.properties import hybrid_convolution
+    from heretic.raven_architectures.properties import delta_writer, hybrid_convolution
 
-    if not hybrid_convolution(model.config):
+    if not hybrid_convolution(model.config) and not any(map(delta_writer, model.modules())):
         return
     params = signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
@@ -629,11 +629,7 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+    def batch(self, prompts: list[Prompt]) -> BatchEncoding:
         chats = [
             self._apply_system_role(
                 [
@@ -664,13 +660,19 @@ class Model:
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
 
-        inputs = self.tokenizer(
+        return self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
         ).to(self.model.device)
 
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        inputs = self.batch(prompts)
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
         kwargs.setdefault("do_sample", False)

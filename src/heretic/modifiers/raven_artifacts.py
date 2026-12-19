@@ -246,9 +246,16 @@ def save_adapter(
     writes = {edit.module.weight: edit for edit in modifier.edits.values()}
     tensors = {}
     ranks = {}
+    dense = []
+    recurrent = set(getattr(modifier, "memory_weights", {}).values())
     for name, module in model.named_modules():
         weight = getattr(module, "weight", None)
         if weight is None or weight not in snapshots:
+            continue
+        if weight in recurrent:
+            dense.append(name)
+            for key, value in module.state_dict().items():
+                tensors[f"base_model.model.{name}.{key}"] = value.detach().cpu().contiguous()
             continue
         edit = writes[weight]
         a = (
@@ -272,10 +279,15 @@ def save_adapter(
         tensors[f"base_model.model.{name}.lora_B.weight"] = b
         ranks[name] = rank
 
-    if not tensors or len(ranks) != len(snapshots):
+    if not tensors or len(ranks) + len(dense) != len(snapshots):
         raise RuntimeError(
             "Could not map all RavenSearch weight edits to PEFT adapter modules."
         )
+    targets = list(ranks)
+    if not targets:
+        from peft.utils.constants import DUMMY_TARGET_MODULES
+
+        targets = DUMMY_TARGET_MODULES
     LoraConfig(
         # Native decoders generate outside the module. PEFT’s causal wrapper
         # requires the Transformers generation hook even for a forward pass.
@@ -284,7 +296,8 @@ def save_adapter(
         else None,
         base_model_name_or_path=base_model,
         revision=revision,
-        target_modules=list(ranks),
+        target_modules=targets,
+        modules_to_save=dense or None,
         r=1,
         lora_alpha=1,
         rank_pattern=ranks,
@@ -307,6 +320,10 @@ def weight_digest(modifier):
             digest.update(
                 module.weight.detach().cpu().contiguous().view(torch.uint8).numpy()
             )
+    for key, w in sorted(getattr(modifier, "memory_weights", {}).items()):
+        if w in modifier.snapshots:
+            digest.update(str(key).encode())
+            digest.update(w.detach().cpu().contiguous().view(torch.uint8).numpy())
     return digest.hexdigest()
 
 
@@ -349,6 +366,21 @@ def edit_measurements(modifier, parameters, tensors=None):
             rounding_error_norm=write.diagnostics.get(
                 "rounding_error_norm", float(residual.norm())
             ),
+        )
+    slots = {write.module.weight: i for i, write in modifier.edits.items()}
+    for (layer, name), w in sorted(getattr(modifier, "memory_weights", {}).items()):
+        i = slots.get(w, max(result, default=-1) + 1)
+        old = modifier.snapshots[w]
+        edited = w.detach().cpu()
+        delta = edited.float() - old.float()
+        if tensors is not None:
+            tensors[f"delta.{i}"] = delta
+        norm = float(delta.norm())
+        result[i] = dict(
+            shape=list(delta.shape), dtype=str(w.dtype), layer=layer, kind=name,
+            stock_sha256=digest(old), edited_sha256=digest(edited),
+            changed=int(delta.count_nonzero()), delta_norm=norm,
+            relative_norm=norm / max(float(old.float().norm()), 1e-12),
         )
     return result
 
