@@ -141,3 +141,14 @@ def test_rendered_calibration_offsets():
     assert rows.tolist() == [0, 0, 0]
     assert positions.tolist() == [-1, 3, 5]
     assert "offset_mapping" not in batch
+
+
+@pytest.mark.parametrize("modes", [0, 2, 3])
+def test_stream_labels_follow_available_preservation_modes(modes):
+    summary = {"discovery": {"residual_streams": 2, "preservation_modes": modes}}
+    config = {"modifier": {"RavenSearch": {}}}
+    for offset, label in enumerate(
+        ("scaled stream gates", "stream displacement fit"), 1
+    ):
+        _, fit, _ = props.describe_fit(summary, config, {"input_fit": modes + offset})
+        assert fit == label

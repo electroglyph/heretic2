@@ -405,6 +405,8 @@ def write_evidence(
             coeff.contiguous()
         )
     names = {id(module): name for name, module in model.model.named_modules()}
+    for (kind, layer), rows in getattr(modifier, "projection_inputs", {}).items():
+        tensors[f"projection.{kind}.{layer}"] = rows.contiguous()
     tensors.update(modifier.risk_tensors())
     if getattr(modifier, "ara", None):
         tensors.update(modifier.ara.tensors)
@@ -474,7 +476,7 @@ def write_evidence(
                 "gate_responses and gate_relative_norms use [writer, ridge, probe] and [writer, ridge]. Injection arrays use [writer, prompt, stream].",
                 "Take mean target_injection over fitting prompts for selected writers as H. Let P be diagonal with stream_steps squared divided by their window mean (floor 1e-20), plus 0.1.",
                 "For source S compute P H inv(H.T P H + 0.1 I) stream_coordinates[S] in float64. Each writer row through rank, cast to float32, times gate.R.L gives its coefficient matrix.",
-                "Stream input_fit 0 uses gate.R.L. Modes 1 and 2 use protected.mode.R.L, mode 3 uses mode 2 on protected_writers only. For 4 and 5 see scaled_inputs.R.L and scaled_gram.R.L in windows.safetensors and the recorded branch revision of StreamFit.coefficients.",
+                "Stream input_fit 0 uses gate.R.L. Up to discovery.preservation_modes, modes 1 and 2 use protected.mode.R.L and mode 3 uses mode 2 on protected_writers only. The next two modes use scaled inputs and displacement fitting respectively when available.",
                 "Ordinary models use coeff.S.R.L directly. R is the ridge index. Multiply rows after the first by secondary. Delta before casting is amount[L] * basis.S[:, :rank] @ coefficients.",
                 "For a local fraction above zero, mix local_axis.L and local_coeff.R.L with the shared fit using mix_local before applying the norm cap. Stream local axes use the normalized mean target injection at each writer.",
                 "Predicted gain measures projected error reduction with reference leakage on fixed inputs. Full forwards rerank nominees. Trials use fresh pooled hits with lower screening KL breaking ties under the cap.",
@@ -508,6 +510,11 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
         raise RuntimeError("Saved fit checksum mismatch")
     names = {id(module): name for name, module in model.model.named_modules()}
     values = load_file(str(file))
+    modifier.projection_inputs = {}
+    for key, rows in values.items():
+        if key.startswith("projection."):
+            _, kind, layer = key.split(".")
+            modifier.projection_inputs[kind, int(layer)] = rows
     modifier.modules = model.writers
     modifier.snapshots, modifier.factors, modifier.bank = {}, {}, {}
     modifier.stream_fit = None
@@ -516,7 +523,7 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     modifier.ridges, modifier.radius = info["ridges"], info["radius"]
     modifier.prompt_hashes = info["calibration_prompt_ids"]
     modifier.discovery = info["discovery"]
-    modifier.startup_windows = modifier.discovery["startup_windows"]
+    modifier.startup_windows = modifier.discovery.get("startup_windows", [])
     modifier.normalized_sources = {
         int(i): v for i, v in modifier.discovery["normalized_sources"].items()
     }

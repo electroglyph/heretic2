@@ -189,17 +189,30 @@ def checkpoint_writers(config, keys, *, model_id, fail):
 
 
 def describe_fit(summary, config, p):
-    parallel = (summary.get("discovery") or {}).get("residual_streams", 1) > 1
+    discovery = summary.get("discovery") or {}
+    parallel = discovery.get("residual_streams", 1) > 1
     cfg = fit_options(config, parallel)
     if parallel:
-        fit = {
-            0: "native stream gates",
-            1: "stream gates preserving −8 and −2",
-            2: "stream gates preserving −8, −2 and −1",
-            3: "three-position stream gates on the higher-risk half of active writers",
-            4: "scaled stream gates",
-            5: "stream displacement fit",
-        }[p["input_fit"]]
+        # Scaled and displacement fits immediately follow the available
+        # preservation modes. Older manifests only recorded the settings.
+        modes = discovery.get("preservation_modes")
+        if modes is None:
+            writers = discovery.get("writers")
+            selective = cfg.get("selective_preservation", True) and (
+                writers is None or len(writers) > 1
+            )
+            modes = (
+                (3 if selective else 2)
+                if cfg.get("preservation_prompts") is not None
+                else 0
+            )
+        labels = (
+            "native stream gates",
+            "stream gates preserving −8 and −2",
+            "stream gates preserving −8, −2 and −1",
+            "three-position stream gates on the higher-risk half of active writers",
+        )[: modes + 1] + ("scaled stream gates", "stream displacement fit")
+        fit = labels[p.get("input_fit", 0)]
         startup = (
             "adaptive startup slots. Parallel residual streams use jointly allocated writer updates. "
             f"The guard offset was {cfg.get('guard_offset')}. Startup screens windows and uses completed "

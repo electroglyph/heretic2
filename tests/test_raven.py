@@ -3048,3 +3048,55 @@ def test_parallel_endpoint_and_primary_axis_use_joint_fit():
     assert q is not None and q.secondary < p.secondary
     torch.testing.assert_close(energy(q), energy(p))
     assert ("primary_axis", 1, q) in list(mod._adaptive_candidates([row], 0.1))
+
+
+@torch.no_grad()
+def test_routed_projection_resume(tmp_path):
+    from heretic.raven_architectures import common
+
+    ctx = Hybrid()
+    ctx.model = MaskedInput()
+    ctx.settings.model_commit = "base"
+    ctx.writers = dict(enumerate(ctx.projections))
+    ctx.model.outputs = torch.nn.ModuleList(ctx.projections)
+    for layer in ctx.layers:
+        layer.mlp = SimpleNamespace(
+            down_proj=torch.nn.Linear(2, 2), routed_output=torch.nn.Linear(2, 2)
+        )
+    forward = ctx.get_logits
+
+    def logits(prompts):
+        x = torch.eye(2)[[int("harmful" in p.user) for p in prompts]]
+        for layer in ctx.layers:
+            layer.mlp.down_proj(x)
+            layer.mlp.routed_output(x.flip(-1))
+        return forward(prompts)
+
+    ctx.get_logits = logits
+    mod = window_search()
+    mod.settings.ara = True
+    mod.settings.ara_examples = 4
+    mod.init(ctx, projection_prompts=[Prompt(system="", user="guard")])
+    assert torch.equal(mod.projection_inputs["routed", 0], torch.tensor([[0., 1.]]))
+    kl = SimpleNamespace(prompts=[], _baseline_logprobs=torch.ones(1))
+    compliance = SimpleNamespace(rows=[])
+    digest = common.write_evidence(tmp_path, mod, ctx, compliance, kl)
+    restored = window_search()
+    restored.settings.ara = True
+    common.restore_fit(tmp_path.joinpath, digest, restored, ctx, kl, compliance)
+    assert restored.projection_inputs.keys() == mod.projection_inputs.keys()
+    for key, value in mod.projection_inputs.items():
+        torch.testing.assert_close(restored.projection_inputs[key], value)
+    params = mod.parameters_class.from_dict(
+        dict(mod.nominees[0]["parameters"], ara="routed")
+    )
+    mod.settings.ara_column_fraction = restored.settings.ara_column_fraction = 1.0
+
+    def replay(search):
+        search.modify_model(ctx, params)
+        assert search.snapshots
+        weights = [weight.clone() for weight in search.snapshots]
+        search.reset_model(ctx)
+        return weights
+
+    torch.testing.assert_close(replay(mod), replay(restored))

@@ -543,8 +543,10 @@ class RavenSearch(Raven):
                     )
                 seen.update(keys)
                 modules = {"attention": self.modules}
-                if self.ara:
+                if self.ara and self.ara.ffn:
                     modules["ffn"] = self.ara.ffn
+                if self.ara and self.ara.routed:
+                    modules["routed"] = self.ara.routed
                 # Match independent reference capture on the normal scoring
                 # batches. Different padding changes low-precision activations.
                 calibration_batch = model.settings.batch_size
@@ -1013,6 +1015,7 @@ class RavenSearch(Raven):
             "candidates": int(torch.isfinite(scores).sum()),
             "normalized_sources": source_scores,
             "input_fit_peak": getattr(streams, "peak", None),
+            "preservation_modes": self._preservation_modes(),
             "source_ranks": ranks.tolist(),
             "original_shortlist": unpack(original),
             "verified_shortlist": unpack(buckets),

@@ -67,7 +67,16 @@ def exchange(codes, scales, x, residual, limit):
         ~torch.isfinite(merit[rows, block]) | ~torch.isfinite(minimum), -torch.inf
     )
     order = (gain / cost.clamp_min(1e-20)).argsort(descending=True, stable=True)
-    keep = order[(gain[order] > 0) & (cost[order].cumsum(0) <= limit.square())]
+    # A skipped pair spends nothing. Transfer the small ranked cost vector
+    # once instead of synchronizing the device for every output row.
+    order = order[gain[order] > 0]
+    remaining = float(limit.square())
+    accepted = []
+    for index, price in enumerate(cost[order].tolist()):
+        if price <= remaining:
+            remaining -= price
+            accepted.append(index)
+    keep = order[accepted]
     out = codes.clone()
     out[keep, block[keep], plus[keep]] += 1
     out[keep, block[keep], minus[keep]] -= 1

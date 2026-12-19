@@ -113,3 +113,17 @@ def test_reachability_retains_continuous_control(monkeypatch):
     assert singles == [2, 0]
     assert len(mod.discovery["block_windows"]) == 6
     json.dumps(mod.discovery, allow_nan=False)
+
+
+def test_exchange_skips_unaffordable_pairs():
+    x = torch.zeros(1, 128)
+    x[0, :2] = torch.tensor([1.0, -1.0])
+    result, count = exchange(
+        torch.zeros(3, 1, 128),
+        torch.tensor([[1.0], [2.0], [1.0]]),
+        x,
+        torch.tensor([[10.0], [12.0], [2.0]]),
+        torch.tensor(3.0),
+    )
+    assert count == 2
+    assert result.abs().sum((1, 2)).tolist() == [2, 0, 2]
