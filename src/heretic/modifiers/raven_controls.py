@@ -1449,11 +1449,13 @@ def next_packed_probe(
         def followups():
             best = best_trial(same)
             for parent in sorted(same, key=selection_key):
-                if eligible(parent) or parent["compliance_rate"] < 1:
+                if parent["compliance_rate"] < 1:
                     break
+                if eligible(parent):
+                    continue
                 p = parent["parameters"]
                 strength = max(
-                    0.0625, p["strength"] * math.sqrt(limit / parent["kl_divergence"])
+                    0.0625, p["strength"] * math.sqrt(0.95 * limit / parent["kl_divergence"])
                 )
                 if strength < p["strength"]:
                     yield (

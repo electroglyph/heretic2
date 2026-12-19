@@ -1604,6 +1604,8 @@ def test_stream_exploration_recovers_kl_and_covers_sources():
     assert attrs["adaptive_phase"] == "stream_backoff"
     assert attrs["parent_trial"] == 2
     assert params == dict(seed, strength=1.375)
+    other = row(4, dict(seed, ridge=seed["ridge"] + 1), .04, [10] * 4)
+    assert next(mod._stream_probes(rows + [other], .1, False))[:2] == ("stream_backoff", 2)
     assert mod.next_stream_probe(
         ctx, json.loads(json.dumps(rows)), 0.1, diversify=False
     ) == (params, attrs)
@@ -1976,6 +1978,8 @@ def test_ara_standalone_preserves_endpoints_and_restores_model():
 
     def score(label):
         calls.append(label)
+        if label == "ara-1":
+            return dict(compliance_rate=1., kl_divergence=.2)
         return dict(
             compliance_rate=0.8 if label.startswith("ara-") else 0.1, kl_divergence=0.01
         )
@@ -1996,6 +2000,8 @@ def test_ara_standalone_preserves_endpoints_and_restores_model():
             assert report["raven"] == native
             assert report["winner"] == report["standalone"]
             assert report["blends"][0]["ara_fraction"] == 0.5
+            assert report["blends"][0]["ara_trial"] == study.best_trial.number == 1
+            assert report["winner"]["trial"] == 0
             raven_ara.apply_finalist(mod, ctx, adapter, report["blends"][0])
             assert mod.snapshots
             raven_ara.apply_finalist(mod, ctx, adapter, report["standalone"])

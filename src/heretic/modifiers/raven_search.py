@@ -1510,9 +1510,9 @@ class RavenSearch(Raven):
 
         perfect = [r for r in ranked if r["compliance_rate"] == 1]
         recovered = {
-            raven_options.method_key(r) for r in perfect if r["kl_divergence"] < max_kld
+            raven_options.edit_key(r, "strength") for r in perfect if r["kl_divergence"] < max_kld
         }
-        over = [r for r in perfect if raven_options.method_key(r) not in recovered]
+        over = [r for r in perfect if raven_options.edit_key(r, "strength") not in recovered]
         # Alternate KL recovery and ranked refinements when both exist.
         last = next(
             (
@@ -1529,12 +1529,12 @@ class RavenSearch(Raven):
             p = Parameters.from_dict(row["parameters"])
             # Quadratic KL is only an initial estimate. Once we have a
             # measured safe lower strength, bisect the observed bracket.
-            shape = replace(p, strength=0)
+            shape = raven_options.edit_key(row, "strength")
             measured = [
                 (r["parameters"]["strength"], r["kl_divergence"])
                 for r in rows
                 if r["parameters"]["strength"] <= p.strength
-                and replace(Parameters.from_dict(r["parameters"]), strength=0) == shape
+                and raven_options.edit_key(r, "strength") == shape
             ]
             lower = max((s for s, kl in measured if kl < max_kld), default=0)
             upper, kl = min(
@@ -2565,7 +2565,7 @@ class RavenSearch(Raven):
             selected = []
             for arm in raven_ara.arms_for(self):
                 group = (r for r in rows if r["parameters"].get("ara", "raven") == arm)
-                leader = raven_ara.best_eligible(group, limit)
+                leader = min(group, key=selection_key, default=None)
                 if leader is not None:
                     selected.append(leader)
             return selected

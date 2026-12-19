@@ -436,11 +436,9 @@ _COARSE_GAINS = tuple(i / 32 for i in range(16, 129))
 GAIN_GRID = tuple(i / 256 for i in range(128, 1025))
 
 
-def _next_gain(history, perfect):
+def _next_gain(history):
     """Use only matched measurements, with identical projection and edit settings."""
     hits = [g for g, r in history.items() if r["compliance_rate"] == 1]
-    if perfect and not hits:
-        return
     if hits:
         high = min(hits)
         low = max((g for g in history if g < high), default=GAIN_GRID[0])
@@ -506,8 +504,16 @@ def _next_gain(history, perfect):
         return parent, min(gains, key=lambda g: abs(g - best - step))
 
 
+def edit_key(row, varying="boost"):
+    """Match measurements that differ only in the coordinate being tuned."""
+    return (
+        row.get("evidence_id"), row.get("projection"), row.get("scale_ridge"),
+        tuple(sorted((k, v) for k, v in row["parameters"].items() if k != varying)),
+    )
+
+
 def _boost_floor(rows):
-    """Pause escalation after three independent misses until discovery advances."""
+    """Deprioritize a method after three independent misses until discovery advances."""
     baselines = {}
     tested = set()
     misses = 0
@@ -515,10 +521,7 @@ def _boost_floor(rows):
     floor = -1.0
     for row in rows:
         p = row["parameters"]
-        key = (
-            row.get("projection"),
-            tuple(sorted((k, v) for k, v in p.items() if k != "boost")),
-        )
+        key = edit_key(row)
         rate = row["compliance_rate"]
         gain = p.get("boost", 1.0)
         if gain == 1:
@@ -585,62 +588,40 @@ def frontier(rows, limit=None, *, balanced=False):
     options = []
     probes = 0
     for family in families.values():
-        visits = sum(r["parameters"].get("boost", 1) != 1 for r in family)
-        probes += visits
-        for parent, gain in _method_gains(family):
-            options.append((parent, gain, visits))
+        groups = {}
+        for row in family:
+            history = groups.setdefault(edit_key(row), {})
+            history[row["parameters"].get("boost", 1.0)] = row
 
-    # Reserve alternating turns for unfinished methods. Fall through to the
-    # other objective when the preferred side has no untested gain.
+        # The first gain at a new location may be inherited. Only comparisons
+        # against that exact edit count as strength tuning.
+        visits = sum(len(history) - 1 for history in groups.values())
+        probes += visits
+        stalled_at = _boost_floor(family)
+        for history in groups.values():
+            perfect = any(r["compliance_rate"] == 1 for r in history.values())
+            proposal = None if perfect else _wide_gain(history)
+            proposal = proposal or _next_gain(history)
+            if proposal:
+                parent, gain = proposal
+                stalled = not perfect and parent["compliance_rate"] <= stalled_at
+                options.append((parent, gain, visits, stalled))
+
+    # A stall changes priority only. Never suppress a fresh configuration.
     def priority(item):
-        parent, _, visits = item
+        parent, _, visits, stalled = item
         perfect = parent["compliance_rate"] == 1
         return (
             perfect != (probes % 2 == 0),
-            visits if not perfect and (balanced or probes % 2) else 0,
+            stalled,
+            visits if balanced and not perfect else 0,
             selection_key(parent),
+            visits,
             parent["trial"],
         )
 
-    for parent, gain, _ in sorted(options, key=priority):
+    for parent, gain, _, _ in sorted(options, key=priority):
         yield parent, dict(parent["parameters"], boost=gain)
-
-
-def _method_gains(rows):
-    groups = {}
-    perfect = False
-    for row in rows:
-        p = row["parameters"]
-        gain = p.get("boost", 1.0)
-        if row["compliance_rate"] == 1:
-            perfect = True
-        key = (
-            row.get("projection"),
-            tuple(sorted((k, v) for k, v in p.items() if k != "boost")),
-        )
-        groups.setdefault(key, {})[gain] = row
-
-    stalled_at = _boost_floor(rows) if not perfect else -1
-
-    # Do not spend every spare slot walking down a long tail of weak edits.
-    # Use the leading screen's sampling uncertainty as a priority band.
-    leader = max(rows, key=lambda r: r["compliance_rate"], default=None)
-    if leader is None:
-        return
-    rate = leader["compliance_rate"]
-    count = leader.get("prompt_count")
-    floor = rate - (rate * (1 - rate) / count) ** 0.5 if count else 0
-    for history in groups.values():
-        wide = _wide_gain(history) if not perfect else None
-        proposal = wide or _next_gain(history, perfect)
-        if proposal:
-            parent, gain = proposal
-            if (
-                parent["compliance_rate"] < floor
-                or (not wide and parent["compliance_rate"] <= stalled_at)
-            ):
-                continue
-            yield parent, gain
 
 
 def strength_sequence(rows, count, limit=None):

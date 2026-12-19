@@ -175,7 +175,7 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
         return [p["boost"] for _, p in frontier(rows, 0.1)]
 
     assert gains(row(0)) == []
-    assert gains(row(39), row(18, source=1)) == [1 + 3 / 256]
+    assert gains(row(39), row(18, source=1)) == [1 + 3 / 256, 1.125]
     assert gains(row(37)) == [1.03125]
     assert gains(row(36)) == [1.0625]
     assert gains(row(30)) == [1.125]
@@ -191,7 +191,7 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
     assert gains(row(30), row(40, 1.125, 0.1)) == [1.0625]
     assert gains(row(30), row(40, 1.125, 0.099)) == [1.0625]
     fine = list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
-    assert [p["boost"] for _, p in fine] == [1.015625]
+    assert {r["parameters"]["source"]: p["boost"] for r, p in fine} == {0: 1.015625, 1: 1 + 6 / 256}
 
 
 def test_offline_measured_sequence_reacts_to_results_and_replays():
@@ -252,13 +252,14 @@ def test_boost_pause_requires_distinct_failures_and_new_discovery():
     add(2, 0.6)
     add(2, 0.6, 1.125)
     add(3, 0.59)
-    assert boosts_stalled(rows) and not list(frontier(rows, 0.1))
+    assert boosts_stalled(rows)
+    assert next(frontier(rows))[0]["parameters"]["source"] == 3
     add(4, 0.7)
-    assert [r["parameters"]["source"] for r, _ in frontier(rows, 0.1)] == [4]
+    assert [r["parameters"]["source"] for r, _ in frontier(rows, 0.1)] == [4, 3]
     add(4, 0.6, 1.125)
-    assert not list(frontier(rows, 0.1))
+    assert {r["parameters"]["source"] for r, _ in frontier(rows)} == {3, 4}
     add(5, 1.0)
-    assert next(frontier(rows, 0.1))[1]["boost"] < 1
+    assert any(p["boost"] < 1 for _, p in frontier(rows))
 
 
 def test_pair_scores_excluded_from_gp(monkeypatch):
@@ -437,3 +438,49 @@ def test_strength_slots_alternate_between_methods_after_success():
     assert parent is challenger and spec["boost"] > 1
     rows.append(dict(challenger, trial=4, parameters=spec, compliance_rate=.9))
     assert next(frontier(rows))[0] is winner
+
+
+@pytest.mark.parametrize("field", ["source", "left", "center", "ridge", "strength", "scale_ridge"])
+def test_configuration_history_survives_reselection_without_blocking_neighbors(field):
+    import json
+    from heretic.modifiers.raven_options import frontier
+
+    p = dict(source=1, left=1, center=2, strength=.3, ridge=.05, boost=1.)
+    base = dict(trial=1, parameters=p, compliance_rate=.5, prompt_count=40,
+                kl_divergence=.12, scale_ridge=.01)
+    perfect = dict(base, trial=2, parameters=dict(p, boost=1.125), compliance_rate=1.)
+    new = dict(base, trial=3, parameters=p.copy(), compliance_rate=.9)
+    if field == "scale_ridge":
+        new[field] *= 2
+    else:
+        new["parameters"][field] *= 2
+    rows = [base, perfect, new]
+    proposals = list(frontier(rows))
+    assert proposals == list(frontier(json.loads(json.dumps(rows))))
+    assert [(r["trial"], q["boost"]) for r, q in proposals] == [(3, 1.0625), (2, 1.0625)]
+    rows.append(dict(new, trial=4, parameters=proposals[0][1], compliance_rate=1.))
+    assert [(r["trial"], q["boost"]) for r, q in frontier(rows)] == [(2, 1.0625), (4, 1.03125)]
+
+
+def test_packed_followup_recovers_another_perfect_window_after_a_win():
+    from types import SimpleNamespace
+    from heretic.modifiers.raven_controls import next_packed_probe
+
+    mod = SimpleNamespace(nominees=[], input_fit_limit=lambda source: 0)
+    first = dict(trial=1, evidence_id="run", phase="window_seed", projection="nearest",
+                 parameters=dict(source=1, strength=1.), compliance_rate=1., kl_divergence=.03)
+    other = dict(first, trial=2, parameters=dict(source=2, strength=1.), kl_divergence=.1)
+    params, attrs = next_packed_probe(mod, [first, other], "run", budget=10, interval=4,
+                                      limit=.1, reserve_count=1, seed=1, projections=["nearest"])
+    assert attrs["parent_trial"] == 2 and 0 < params["strength"] < 1
+
+
+def test_ordinary_strength_turn_favors_progress_before_visit_count():
+    from heretic.modifiers.raven_options import frontier
+
+    base = dict(trial=1, parameters=dict(boost=1.), compliance_rate=.8, kl_divergence=.12)
+    improved = dict(base, trial=2, parameters=dict(boost=1.125), compliance_rate=.95)
+    fresh = dict(base, trial=3, parameters=dict(ara="attention"), compliance_rate=.1)
+    rows = [base, improved, fresh]
+    assert next(frontier(rows))[0] is improved
+    assert next(frontier(rows, balanced=True))[0] is fresh

@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from .raven_evaluation import selection_key
+from .raven_evaluation import search_score, selection_key
 
 ARMS = ("raven", "attention", "ffn", "combined")
 ROUTED_ARMS = ("routed", "joint_ffn", "joint_combined")
@@ -1106,14 +1106,7 @@ def mixture_fraction(points, limit):
     ordered = sorted(points)
     if len(ordered) < 2:
         raise ValueError("Measure both endpoints before searching mixtures")
-    best = min(
-        ordered,
-        key=lambda x: (
-            points[x]["kl_divergence"] >= limit,
-            -points[x]["compliance_rate"],
-            points[x]["kl_divergence"],
-        ),
-    )
+    best = min(ordered, key=lambda x: selection_key(points[x]))
     i = ordered.index(best)
     neighbors = ordered[max(0, i - 1) : i] + ordered[i + 1 : i + 2]
     other = max(neighbors, key=lambda x: abs(x - best))
@@ -1269,10 +1262,8 @@ def search_standalone(
     from optuna.trial import TrialState
 
     model = ctx.get_model()
-    native = best_eligible(
-        (r for r in raven_rows if r["parameters"].get("ara", "raven") == "raven"),
-        limit,
-    )
+    native_rows = [r for r in raven_rows if r["parameters"].get("ara", "raven") == "raven"]
+    native = min(native_rows, key=selection_key, default=None)
     if budget < 1 or mixtures < 0 or study.direction.name != "MAXIMIZE":
         raise ValueError("Expected a positive ARA budget and a maximization study")
 
@@ -1295,9 +1286,7 @@ def search_standalone(
             parameters=params.to_dict(),
         )
         trial.set_user_attr("measurement", row)
-        if row["kl_divergence"] >= limit:
-            return -row["kl_divergence"]
-        return row["compliance_rate"]
+        return search_score(row)
 
     def completed():
         return [
@@ -1317,7 +1306,7 @@ def search_standalone(
             if checkpoint:
                 checkpoint(completed())
         trials = completed()
-        standalone = best_eligible(trials, limit)
+        standalone = min(trials, key=selection_key, default=None)
         blends = []
         if native and standalone and mixtures:
             outputs = None
@@ -1359,8 +1348,8 @@ def search_standalone(
                 points[fraction] = row
                 blends.append(row)
         return {
-            "raven": native,
-            "standalone": standalone,
+            "raven": best_eligible(native_rows, limit),
+            "standalone": best_eligible(trials, limit),
             "trials": trials,
             "blends": blends,
             "winner": best_eligible([*raven_rows, *trials, *blends], limit),
