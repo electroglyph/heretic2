@@ -209,3 +209,61 @@ def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
     ):
         torch.testing.assert_close(run(), expected)
     assert seen == [(2, 10)] * 2 + [(2, 1)] * 2
+
+
+def test_unembedding_keeps_fp32_logits():
+    from heretic.raven_architectures.nemochonk_model import OutputProjection
+
+    for device in (
+        ["cpu", "cuda"]
+        if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        else ["cpu"]
+    ):
+        w = torch.ones(16, 32, device=device, dtype=torch.bfloat16)
+        x = torch.ones(2, 3, 32, device=device, dtype=torch.bfloat16)
+        x[..., 0] = 0.015625
+        expected = torch.nn.functional.linear(x.float(), w.float())
+        assert not torch.equal(expected, expected.bfloat16().float())
+        torch.testing.assert_close(
+            OutputProjection(w, True)(x), expected, rtol=0, atol=0
+        )
+        assert OutputProjection(w, False)(x).dtype == torch.bfloat16
+
+
+def test_ffn_only_proposal_records_a_real_writer():
+    from optuna.trial import FixedTrial
+
+    from heretic.modifiers.raven_search import Parameters, RavenSearch, Settings
+
+    net = tiny()
+    model = backend.RavenModel(NS(batch_size=2), net, NS(eos_token_id=1))
+    mod = RavenSearch(NS(), Settings(ara=True, screen_windows=True))
+    mod.modules = model.writers
+    mod.ara = raven_ara.Calibration(model, mod.modules)
+    mod.bases = {0: torch.ones(32, 1)}
+    mod.ridges = [1.0]
+    mod.radius = 2
+    mod.max_rank = 1
+    trial = FixedTrial(
+        {
+            "source": 0,
+            "center": 2,
+            "rank": 1,
+            "ridge": 1.0,
+            "left": 0,
+            "right": 0,
+            "strength": 0.5,
+            "decay": 1.0,
+            "edge": 1.0,
+            "secondary": 1.0,
+            "ara": "ffn",
+            "local_fraction": 0.0,
+        }
+    )
+    p = mod.suggest_parameters(None, trial)
+    assert p.center == 1
+    assert set(mod.window_amounts(Parameters.from_dict(p.to_dict()))) == {1}
+    p.right = 1
+    assert set(mod.window_amounts(p)) == {1}
+    p.ara = "combined"
+    assert set(mod.window_amounts(p)) == {1, 2}

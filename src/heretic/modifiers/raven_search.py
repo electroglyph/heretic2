@@ -1798,7 +1798,7 @@ class RavenSearch(Raven):
         center = trial.suggest_categorical("center", sorted(self.modules))
         radius = self.radius
         source = trial.suggest_categorical("source", sorted(self.bases))
-        return Parameters(
+        params = Parameters(
             source,
             trial.suggest_categorical("ridge", self.ridges),
             min(self.rank_limit(source), trial.suggest_int("rank", 1, self.max_rank)),
@@ -1830,6 +1830,14 @@ class RavenSearch(Raven):
             getattr(trial, "user_attrs", {}).get("allocation", ""),
         )
 
+        if params.ara == "ffn" and not params.companion and not params.allocation:
+            # Preserve the proposed span when possible. Record the effective
+            # center so a mixer-only proposal cannot score the stock model.
+            if not any(params.center - params.left <= i <= params.center + params.right
+                       for i in self.ara.ffn):
+                params.center = min(self.ara.ffn, key=lambda i: abs(i - center))
+        return params
+
     def _boost_weights(self, p, weights):
         """Bias only incremental strength using frozen calibration risk."""
         if p.boost <= 1 or len(weights) < 2:
@@ -1856,6 +1864,8 @@ class RavenSearch(Raven):
         indices = [
             i for i in self.modules if p.center - p.left <= i <= p.center + p.right
         ]
+        if p.ara == "ffn" and getattr(self, "ara", None) is not None:
+            indices = [i for i in indices if i in self.ara.ffn]
         if not self.settings.screen_windows:
             weights = {i: p.amplitude(i) for i in indices}
             factors = self._boost_weights(p, weights)
@@ -1930,11 +1940,8 @@ class RavenSearch(Raven):
             raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
-            if p.ara == "ffn":
-                # An attention-only block cannot contribute to the joint FFN fit.
-                amounts = {i: v for i, v in amounts.items() if i in self.ara.ffn}
-                if not amounts:
-                    return
+            if not amounts:
+                return
             baseline = self.window_amounts(replace(p, boost=1.0)) if p.boost > 1 else {}
             # Fit the original full window even for isolated measurements.
             # Changing the stream inverse would also change every retained writer.

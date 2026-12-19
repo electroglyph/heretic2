@@ -199,7 +199,10 @@ class Mixer(nn.Module):
                 .float()
                 .view(b, n, cfg["n_heads"], -1)
             )
-            importance = F.linear(x, weights["weights_proj.weight"]).float()
+            importance = (
+                F.linear(x, weights["weights_proj.weight"]).float()
+                * (query.size(-1) * cfg["n_heads"]) ** -0.5
+            )
             scores = (
                 (query @ idx.float()[:, None].transpose(-1, -2)).relu()
                 * importance[..., None]
@@ -374,11 +377,32 @@ class Backbone(nn.Module):
         return SimpleNamespace(last_hidden_state=hidden)
 
 
+class OutputProjection(nn.Module):
+    """Keep the native BF16 table while returning unrounded FP32 logits."""
+
+    def __init__(self, weight, fp32):
+        super().__init__()
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.fp32 = fp32
+
+    def forward(self, x):
+        if not self.fp32:
+            return F.linear(x, self.weight)
+        if x.is_cuda and x.dtype == torch.bfloat16:
+            logits = torch.mm(
+                x.reshape(-1, x.size(-1)), self.weight.T, out_dtype=torch.float32
+            )
+            return logits.view(*x.shape[:-1], -1)
+        return F.linear(x.float(), self.weight.float())
+
+
 class Decoder(nn.Module):
     def __init__(self, config, read):
         super().__init__()
         self.model = Backbone(config, read)
-        self.lm_head = linear(read("output.weight"), "output.weight")
+        self.lm_head = OutputProjection(
+            read("output.weight"), config.get("unemb_logits_in_fp32", False)
+        )
         self.device = self.lm_head.weight.device
         self.config = SimpleNamespace(
             hc_count=len(self.model.readout), num_hidden_layers=len(self.model.layers)
