@@ -526,3 +526,37 @@ def test_silent_projection_recovers_on_first_hit():
     assert silent_projections(rows) == {"a": 3}
     rows.append(dict(rows[0], compliance_rate=0.05))
     assert not silent_projections(rows)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_projection_control_checks_requested_bytes_and_records_parent(duplicate):
+    from functools import partial
+    from heretic.modifiers.raven_controls import schedule
+
+    p = Parameters(2, 1.0, 2, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    row = dict(
+        trial=1, phase="coverage", evidence_id="e", parameters=p.to_dict(),
+        projection="probe_fit", compliance_rate=0.5, kl_divergence=0.01,
+        adaptive_digest="hybrid" if duplicate else "probe_fit", hit_indices=[0],
+    )
+    model = SimpleNamespace(
+        parameters_class=Parameters,
+        modify_model=lambda *_: None,
+        reset_model=lambda *_: None,
+        _applied_digest=lambda: model.method,
+    )
+    model._unique_probe = partial(RavenSearch._unique_probe, model)
+    queued = []
+    study = SimpleNamespace(
+        enqueue_trial=lambda params, user_attrs: queued.append((params, user_attrs))
+    )
+    schedule(
+        study, model, [row], "e", None, None, budget=8, interval=4,
+        seed=1, limit=0.1, projections=("probe_fit", "hybrid", "stochastic"),
+    )
+    ((params, attrs),) = queued
+    expected = "stochastic" if duplicate else "hybrid"
+    assert params.pop("projection") == attrs["adaptive_digest"] == expected
+    assert params == row["parameters"] and attrs["parent_trial"] == 1
+    child = dict(row, parameters=params, projection=expected)
+    record_comparison(child, row, attrs["changed_field"], model, {})

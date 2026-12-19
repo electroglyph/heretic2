@@ -452,6 +452,14 @@ def schedule(
     ):
         return explore()
 
+    from .raven_packed import projection_control
+
+    ridges = {
+        m: None
+        for m in projections
+        if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid", "response_hybrid")
+    }
+
     def submit(params, user_attrs):
         if _defer_matched(same, params, user_attrs, interval):
             # Reuse the startup slot for discovery. After startup an empty
@@ -471,11 +479,26 @@ def schedule(
             if "allocation" in user_attrs:
                 values["allocation"] = user_attrs["allocation"]
             p = modifier.parameters_class.from_dict(values)
-            proposal = modifier._unique_probe(
-                ctx, same,
-                [(user_attrs["phase"], user_attrs.get("parent_trial"), p)],
-                projection=method,
-            )
+            # Adaptive probes inherit the parent's packing method. An explicit
+            # projection comparison keeps its parent only for reporting.
+            parent = user_attrs.get("parent_trial")
+            if user_attrs.get("changed_field") in ("projection", "scale_ridge"):
+                parent = None
+            skipped = set()
+            while True:
+                proposal = modifier._unique_probe(
+                    ctx, same, [(user_attrs["phase"], parent, p)], projection=method
+                )
+                if proposal is not None or user_attrs.get("origin") != "packing_control":
+                    break
+                # Different methods can produce identical bytes on this parent.
+                # Try the remaining unmeasured methods before giving up the slot.
+                skipped.add(method)
+                control = projection_control(singles, ridges, limit, skipped=skipped)
+                if not control:
+                    break
+                params, user_attrs = control
+                method = params["projection"]
             if proposal is None:
                 modifier.pending = None
                 if user_attrs.get("origin") == "pair_refinement":
@@ -492,13 +515,6 @@ def schedule(
         if plan:
             return submit(*plan)
     if projections and 0 < n < budget and n % (4 * interval) in (1, 3 * interval + 1):
-        from .raven_packed import projection_control
-
-        ridges = {
-            m: None
-            for m in projections
-            if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid")
-        }
         control = projection_control(singles, ridges, limit)
         if control:
             return submit(*control)

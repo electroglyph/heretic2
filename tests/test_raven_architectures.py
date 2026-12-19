@@ -185,3 +185,20 @@ def test_bonsai_both_projectors_receive_run_settings(monkeypatch):
         assert call.kwargs["max_relative_norm"] == 0.2
         assert call.kwargs["scale_projections"] == {"scales": 0.3}
     assert all(w.module.matrix.packed == b"stock" for w in writes)
+
+
+def test_bonsai_card_follows_mixed_window_replay():
+    import json
+    from heretic.modifiers.raven_search import Parameters
+    from heretic.raven_architectures.bonsai import describe_winner
+
+    params = Parameters(1, 1.0, 2, 1, 0, 0, 0.4, 1.0, 1.0, 1.0).to_dict()
+    winner = dict(projection="probe_fit", parameters=params)
+    ridges = {"scales": 0.1}
+    assert describe_winner(winner, ridges) == "probe_fit and writer mode raven"
+    second = dict(params, center=4, ara="ffn")
+    params["companion"] = json.dumps(dict(parameters=second, projection="scales"))
+    assert describe_winner(winner, ridges) == (
+        "probe_fit and writer mode raven for the first window "
+        "and scales regression with ridge 0.1 and writer mode ffn for the second"
+    )

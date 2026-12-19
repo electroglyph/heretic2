@@ -845,6 +845,26 @@ def project(
     return edited, stats
 
 
+def describe_winner(winner, scale_projections):
+    """Describe each window using the same projection fallback as replay."""
+    from heretic.modifiers.raven_search import Parameters
+
+    def describe(method, window):
+        if method in scale_projections:
+            method = f"{method} regression with ridge {scale_projections[method]}"
+        return f"{method} and writer mode {window.ara}"
+
+    primary = winner["projection"]
+    params = Parameters.from_dict(winner["parameters"])
+    if not params.companion:
+        return describe(primary, params)
+    first, second, other = params.split_windows()
+    return (
+        f"{describe(primary, first)} for the first window "
+        f"and {describe(other if other is not None else primary, second)} for the second"
+    )
+
+
 def export_winner(ctx, modifier, winner, base_digest, path):
     from heretic.modifiers.raven_search import Parameters
 

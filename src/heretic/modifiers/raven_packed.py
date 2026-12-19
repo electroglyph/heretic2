@@ -59,9 +59,9 @@ def silent_projections(rows):
     }
 
 
-def projection_control(rows, ridges, limit):
+def projection_control(rows, ridges, limit, *, skipped=()):
     """Compare each untested packing family on a measured native request."""
-    observed = {r["projection"] for r in rows}
+    observed = {r["projection"] for r in rows} | set(skipped)
     parents = [
         r
         for r in rows
