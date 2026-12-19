@@ -37,6 +37,28 @@ def silent_error(row):
     return transfer_error(gains) if gains else float("inf")
 
 
+def silent_projections(rows):
+    """Deprioritize sustained misses only after other methods have scored."""
+    windows = {}
+    successful = set()
+    for row in rows:
+        p = row["parameters"]
+        if p.get("companion") or p.get("allocation"):
+            continue
+        method = row["projection"]
+        if row["compliance_rate"]:
+            successful.add(method)
+        else:
+            windows.setdefault(method, set()).add(
+                (p["center"] - p["left"], p["center"] + p["right"])
+            )
+    return {
+        method: len(seen)
+        for method, seen in windows.items()
+        if successful and method not in successful and len(seen) >= 3
+    }
+
+
 def projection_control(rows, ridges, limit):
     """Compare each untested packing family on a measured native request."""
     observed = {r["projection"] for r in rows}

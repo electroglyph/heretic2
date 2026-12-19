@@ -404,3 +404,125 @@ def test_geometry_offline_reads_writer_norms_from_screen_results():
     assert edit_norm(row) == 5
     del row["ara_metrics"]["2.ffn"]["delta_norm"]
     assert edit_norm(row) is None
+
+
+def test_pair_budget_and_refinement_replay():
+    from heretic.modifiers.raven_controls import complementary, pair_refinements
+
+    def single(i, kl, hits):
+        p = Parameters(i, 1.0, 2, i, 0, 0, 0.4, 1.0, 1.0, 1.0)
+        return dict(
+            trial=i,
+            parameters=p.to_dict(),
+            hits_by_prompt=hits,
+            prompt_count=20,
+            compliance_rate=sum(hits) / 20,
+            kl_divergence=kl,
+        )
+
+    rows = [single(1, 0.03, [8, 0]), single(2, 0.05, [0, 7]), single(3, 0.12, [0, 10])]
+    p, attrs = complementary(rows, 0.1)
+    assert attrs["pair_trials"] == [1, 2]
+    pair = dict(p, companion=attrs["companion"])
+    parent = dict(trial=4, parameters=pair, compliance_rate=0.9, kl_divergence=0.08)
+    rows.append(parent)
+    plans = list(pair_refinements(rows, 0.1))
+    assert all(r is parent for r, _ in plans)
+    strengths = []
+    for _, spec in plans:
+        a, b, _ = Parameters.from_dict(spec).split_windows()
+        strengths.append((a.strength, b.strength))
+    assert any(x == 0.4 and y < 0.4 for x, y in strengths)
+    assert any(x < 0.4 and y == 0.4 for x, y in strengths)
+    assert any(x > 0.4 and y > 0.4 for x, y in strengths)
+    rows.append(dict(parent, trial=5, parameters=plans[0][1], compliance_rate=0.8))
+    assert next(pair_refinements(rows, 0.1)) == plans[1]
+    parent["kl_divergence"] = 0.16
+    assert next(pair_refinements(rows, 0.1))[0] is rows[-1]
+    rows.pop()
+    a, b, _ = Parameters.from_dict(next(pair_refinements(rows, 0.1))[1]).split_windows()
+    assert a.strength == b.strength == pytest.approx(0.4 * (0.1 / 0.16) ** 0.5)
+
+
+def test_mixed_packed_pair_schedule_keeps_both_projections():
+    import json
+    from heretic.modifiers.raven_controls import schedule
+
+    p = Parameters(1, 1.0, 2, 1, 0, 0, 0.4, 1.0, 1.0, 1.0).to_dict()
+    q = dict(p, source=4, center=4)
+    rows = [
+        dict(
+            trial=i,
+            evidence_id="e",
+            parameters=p,
+            phase="coverage",
+            projection="probe_fit",
+            compliance_rate=0.25,
+            kl_divergence=0.04,
+        )
+        for i in range(1, 8)
+    ]
+    packed = json.dumps(dict(parameters=q, projection="hybrid"), sort_keys=True)
+    rows.append(
+        dict(
+            rows[0],
+            trial=8,
+            phase="complementary",
+            pair_trials=[1, 2],
+            compliance_rate=0.75,
+            parameters=dict(p, companion=packed),
+        )
+    )
+    queued = []
+    attempts = []
+
+    def check(ctx, same, candidates, projection):
+        phase, parent, params = candidates[0]
+        assert projection == "probe_fit" and parent == 8
+        assert params.split_windows()[2] == "hybrid"
+        attempts.append(params)
+        if len(attempts) > 1:
+            return params.to_dict(), dict(adaptive_digest="verified")
+
+    modifier = SimpleNamespace(parameters_class=Parameters, _unique_probe=check)
+    study = SimpleNamespace(
+        enqueue_trial=lambda params, user_attrs: queued.append((params, user_attrs))
+    )
+    schedule(
+        study,
+        modifier,
+        rows,
+        "e",
+        None,
+        None,
+        budget=8,
+        interval=4,
+        seed=1,
+        limit=0.1,
+        projections=("probe_fit", "hybrid"),
+    )
+    ((params, attrs),) = queued
+    assert attrs["phase"] == "complementary" and attrs["origin"] == "pair_refinement"
+    assert attrs["pair_trials"] == [1, 2] and attrs["adaptive_digest"] == "verified"
+    assert params.pop("projection") == "probe_fit"
+    assert (
+        Parameters.from_dict(dict(params, companion=attrs["companion"])) == attempts[1]
+    )
+
+
+def test_silent_projection_recovers_on_first_hit():
+    from heretic.modifiers.raven_packed import silent_projections
+
+    rows = [
+        dict(
+            projection="a",
+            compliance_rate=0,
+            parameters=dict(center=i, left=0, right=0),
+        )
+        for i in [1, 1, 2, 3]
+    ]
+    assert not silent_projections(rows)
+    rows.append(dict(rows[0], projection="b", compliance_rate=0.5))
+    assert silent_projections(rows) == {"a": 3}
+    rows.append(dict(rows[0], compliance_rate=0.05))
+    assert not silent_projections(rows)

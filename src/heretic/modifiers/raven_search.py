@@ -2716,11 +2716,13 @@ class RavenSearch(Raven):
                         ),
                     )
             if explore_compliance:
-                from .raven_controls import offline_pair
+                from .raven_controls import offline_pair, pair_refinements
 
                 pair = offline_pair(rows, max_kld)
                 if pair:
                     yield "complementary", None, Parameters.from_dict(pair)
+                    for parent, spec in pair_refinements(rows, max_kld):
+                        yield "complementary", parent["trial"], Parameters.from_dict(spec)
 
         try:
             for phase, parent, p in proposals():

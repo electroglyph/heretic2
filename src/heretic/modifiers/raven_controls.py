@@ -250,7 +250,10 @@ def complementary(rows, limit):
             continue
         # A ranking heuristic only. The combined edit gets a fresh full screen.
         cost = a["kl_divergence"] + b["kl_divergence"]
-        key = (min(union), sum(union), extra, -cost)
+        # KL is not additive. Prefer affordable pairs, keeping higher-cost
+        # candidates available when the cheaper comparisons are exhausted.
+        within = max(a["kl_divergence"], b["kl_divergence"]) < limit
+        key = (within, cost < limit, min(union), sum(union), extra, -cost)
         if best is None or key > best[0]:
             best = key, a, b
     if best:
@@ -265,6 +268,55 @@ def complementary(rows, limit):
         return params, dict(
             phase="complementary", companion=spec, pair_trials=[a["trial"], b["trial"]]
         )
+
+
+def pair_refinements(rows, limit):
+    """Refine promising disjoint pairs without losing either writer's projection."""
+    import json
+    from .raven_options import refinement_factors
+
+    def key(p, projection):
+        return projection, tuple(sorted(p.items()))
+
+    seen = {key(r["parameters"], r.get("projection")) for r in rows}
+    pairs = [
+        r for r in rows if r["parameters"].get("companion") and r["compliance_rate"]
+    ]
+    if not pairs:
+        return
+    eligible = max(
+        (r["compliance_rate"] for r in rows if r["kl_divergence"] < limit), default=0
+    )
+
+    # Prefer the best feasible pair and an over-budget challenger with more hits.
+    def order(r):
+        return r["kl_divergence"] >= limit, -r["compliance_rate"], r["kl_divergence"]
+
+    for row in sorted(pairs, key=order):
+        rate, kl = row["compliance_rate"], row["kl_divergence"]
+        if rate < eligible or (kl >= limit and rate <= eligible):
+            continue
+        p = row["parameters"]
+        companion = json.loads(p["companion"])
+        q = companion["parameters"]
+        changes = []
+        if kl >= limit and limit > 0:
+            scale = math.sqrt(limit / kl)
+            changes.append((scale, scale))
+        for factor in refinement_factors(rate, rows):
+            if factor > 1 and kl >= limit:
+                continue
+            changes.extend(((factor, 1), (1, factor), (factor, factor)))
+        for left, right in changes:
+            a, b = p["strength"] * left, q["strength"] * right
+            if not (0.0625 <= a <= 8 and 0.0625 <= b <= 8):
+                continue
+            spec = dict(companion, parameters=dict(q, strength=b))
+            params = dict(p, strength=a, companion=json.dumps(spec, sort_keys=True))
+            identity = key(params, row.get("projection"))
+            if identity not in seen:
+                seen.add(identity)
+                yield row, params
 
 
 def discovery(modifier, rows, seed, projections=()):
@@ -305,7 +357,17 @@ def discovery(modifier, rows, seed, projections=()):
     if modifier.settings.norm_profile:
         params["profile_mix"] = rng.random()
     if projections:
-        params["projection"] = rng.choice(tuple(projections))
+        from .raven_packed import silent_projections
+
+        misses = silent_projections(rows)
+        # Every projection stays reachable. Reduce the share spent on methods
+        # that have failed to transfer across distinct windows in this run.
+        if misses:
+            params["projection"] = rng.choices(
+                projections, weights=[1 / (1 + misses.get(m, 0)) for m in projections]
+            )[0]
+        else:
+            params["projection"] = rng.choice(tuple(projections))
     return params, dict(phase="coverage", adaptive_phase="independent_coverage")
 
 
@@ -416,11 +478,14 @@ def schedule(
             )
             if proposal is None:
                 modifier.pending = None
+                if user_attrs.get("origin") == "pair_refinement":
+                    return False
                 return explore()
             user_attrs = dict(
                 user_attrs, adaptive_digest=proposal[1]["adaptive_digest"]
             )
         study.enqueue_trial(params, user_attrs=user_attrs)
+        return True
 
     if n and n % (4 * interval) == interval + 2:
         plan = next(allocation_probes(modifier, ctx, same, limit), None)
@@ -437,6 +502,22 @@ def schedule(
         control = projection_control(singles, ridges, limit)
         if control:
             return submit(*control)
+    if n and n % (4 * interval) == 2 * interval:
+        for parent, params in pair_refinements(same, limit):
+            attrs = dict(
+                phase="complementary",
+                origin="pair_refinement",
+                parent_trial=parent["trial"],
+                pair_trials=parent.get("pair_trials", []),
+                companion=params.pop("companion"),
+            )
+            if projections:
+                params["projection"] = parent["projection"]
+                if not submit(params, attrs):
+                    continue
+            else:
+                submit(params, attrs)
+            return
     if n and n % (4 * interval) == 0:
         pair = complementary(same, limit)
         if pair:
@@ -1375,8 +1456,12 @@ def next_packed_probe(
                     )
             # Compare projection methods on identical requests before varying the fit.
             if best and best["compliance_rate"]:
+                from .raven_packed import silent_projections
+
+                silent = silent_projections(same)
                 for method in projections:
-                    yield best, "projection", best["parameters"], method
+                    if method not in silent:
+                        yield best, "projection", best["parameters"], method
             for parent, field, params in modifier.matched_probes(same, limit):
                 yield parent, field, params, parent["projection"]
             for parent in sorted(
