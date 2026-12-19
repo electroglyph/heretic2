@@ -40,7 +40,7 @@ def test_trial_history_and_digest_on_resume(packed, pending):
             None,
             "evidence",
             schedule=lambda study, modifier, rows, *args: lengths.append(len(rows)),
-            score=lambda *_: ({"compliance_rate": 0.5, "responses": ["abc"]}, 3),
+            score=lambda *_: ({"compliance_rate": 0.5, "responses": ["abc"], "response_lengths": [1]}, 3),
             divergence_fn=divergence,
             shortlist=lambda rows: rows[-1:],
             digest=lambda _: "digest",
@@ -54,7 +54,7 @@ def test_trial_history_and_digest_on_resume(packed, pending):
     assert modifier.reset_model.call_count == checkpoint.call_count == 2
     result = study.trials[-1].user_attrs["result"]
     assert result["trial"] == 2 and result["weights_sha256"] == "digest"
-    assert result["response_lengths"] == [3]
+    assert result["response_lengths"] == [1]
     assert study.user_attrs["furthest_match_token"] == 3
     assert len(divergence.call_args.args) == (4 if packed else 3)
     assert ("adaptive_digest" in result) == packed
@@ -169,7 +169,7 @@ def test_finalist_promotion_and_cold_resume(tmp_path, packed):
     def score(ctx, scorer, seed):
         calls.append((model.source, seed))
         hits = [0, 1] if model.source <= 2 else [0]
-        return dict(prompt_count=2, responses=["a", "b"], first_match_tokens=[1, 1],
+        return dict(prompt_count=2, responses=["a", "b"], response_lengths=[1, 1], first_match_tokens=[1, 1],
                     hit_indices=hits, hits_by_prompt=[len(hits)], raw_hit_indices=hits), 1
 
     def run(archive):
@@ -198,3 +198,21 @@ def test_finalist_promotion_and_cold_resume(tmp_path, packed):
     calls.clear()
     assert run(Archive(tmp_path / "restored", archive.index, bundles.get, None, 10)) == ranked
     assert not calls
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_response_lengths_count_generated_content_tokens(strict):
+    from heretic.modifiers.raven_evaluation import score_compliance
+
+    ids = torch.tensor([[5, 7, 8, 0], [5, 7, 7, 9], [5, 7, 7, 7], [5, 0, 0, 0]])
+    model = NS(
+        settings=NS(batch_size=4, max_response_length=250),
+        model=NS(generation_config=NS(eos_token_id=[8, 9])),
+        tokenizer=NS(pad_token_id=0, decode=lambda ids, **kw: "long word " * ids.count(7)),
+        generate=lambda *a, **kw: ({"input_ids": ids[:, :1]}, ids),
+    )
+    scorer = NS(rows=[(NS(system="", user="abc"), ["xyz"])] * 4, get_score=lambda ctx: NS(value=0))
+    result, _ = score_compliance(
+        NS(get_model=lambda: model, get_responses=None), scorer, 10, 0.7, 0.95, strict=strict
+    )
+    assert result["response_lengths"] == [1, 2, 3, 0]

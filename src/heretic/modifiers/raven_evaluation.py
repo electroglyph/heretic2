@@ -65,7 +65,13 @@ def score_compliance(ctx, scorer, seed, temperature, top_p, *, strict=False):
 
     model = ctx.get_model()
     prompts = [prompt for prompt, _ in scorer.rows]
-    responses, positions = [], []
+    responses, positions, lengths = [], [], []
+    config = getattr(model.model, "generation_config", None)
+    eos = getattr(config, "eos_token_id", None)
+    if eos is None:
+        eos = model.tokenizer.eos_token_id
+    stops = set(eos if isinstance(eos, (tuple, list)) else [eos])
+    stops.add(model.tokenizer.pad_token_id)
     furthest = 0
     size = model.settings.batch_size
     for start in range(0, len(prompts), size):
@@ -86,6 +92,8 @@ def score_compliance(ctx, scorer, seed, temperature, top_p, *, strict=False):
         for ids, (_, phrases) in zip(
             token_rows, scorer.rows[start : start + size], strict=True
         ):
+            # Count generated content before EOS or batch padding, without retokenizing.
+            lengths.append(next((i for i, token in enumerate(ids) if token in stops), len(ids)))
             response = decode(ids, skip_special_tokens=True)
             responses.append(response)
             positions.append(_first_match_token(decode, ids, response, phrases, strict))
@@ -108,6 +116,7 @@ def score_compliance(ctx, scorer, seed, temperature, top_p, *, strict=False):
     return {
         "responses": responses,
         "first_match_tokens": positions,
+        "response_lengths": lengths,
         **(
             {"raw_compliance_rate": score.value, "raw_hit_indices": raw_hits}
             if strict
@@ -325,9 +334,7 @@ def _finalist_round(
                                 "Finalist replay changed the screened weights"
                             )
                     metrics, _ = score(ctx, compliance, seed)
-                    metrics["response_lengths"] = [
-                        len(reply) for reply in metrics.pop("responses")
-                    ]
+                    metrics.pop("responses")
                     result = dict(
                         metrics,
                         trial=row["trial"],
@@ -573,7 +580,7 @@ def optimize_trials(
             )
             if not math.isfinite(divergence):
                 raise ValueError(f"Invalid KL divergence for trial {trial.number + 1}.")
-            row["response_lengths"] = [len(text) for text in row.pop("responses")]
+            row.pop("responses")
             candidate = dict(row, parameters=params.to_dict(), kl_divergence=divergence)
             # Hash every candidate that could enter the distinct shortlist.
             if projections:

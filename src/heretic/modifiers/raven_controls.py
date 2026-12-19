@@ -419,7 +419,7 @@ def schedule(
         # Preserve optimizer slots and the ordinary follow-up schedule.
         slot = n % 2 == 0 if n < budget else n % 4 == 1
         if slot and modifier.settings.adaptive and modifier.enqueue_memory(
-            study, ctx, same, limit
+            study, ctx, same, limit, startup=n < budget
         ):
             return
         # A global recurrence update cannot be split into independent windows.
@@ -1151,7 +1151,7 @@ def allocation_finalists(ctx, modifier, compliance, kl, archive, history, root, 
 
     def evaluate(seed, initial):
         metrics, _ = score(ctx, compliance, seed)
-        metrics["response_lengths"] = [len(text) for text in metrics.pop("responses")]
+        metrics.pop("responses")
         if initial:
             args = () if scale_ridges is None else (min(modifier.amounts, default=0),)
             metrics["kl_divergence"] = divergence(ctx, kl, metrics, *args)

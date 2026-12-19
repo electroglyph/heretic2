@@ -486,3 +486,31 @@ def test_fused_delta_cache_and_weight_round_trip(tmp_path, multimodal):
     torch.testing.assert_close(loaded(**inputs).logits, model(**inputs).logits)
     RavenSearch.reset_model(mod, None)
     assert not mod.snapshots
+
+
+def test_concentrated_startup_visits_unseen_shortlist_before_more_memory():
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    rows = [dict(trial=i, parameters=p.to_dict(), compliance_rate=.5, kl_divergence=.03)
+            for i in range(1, 7)]
+    m = object.__new__(RavenSearch)
+    m.memory_fit = MemoryFit({})
+    other = replace(p, center=5)
+    same_span = replace(p, center=1, left=0, right=2)
+    m.nominees = [dict(parameters=q.to_dict()) for q in (p, same_span, other)]
+    queued = []
+    study = NS(enqueue_trial=lambda spec, user_attrs: queued.append((spec, user_attrs)))
+
+    def propose(ctx, history, candidates):
+        for phase, parent, params in candidates:
+            return params.to_dict(), dict(adaptive_phase=phase, parent_trial=parent)
+        return None
+
+    m._unique_probe = propose
+    assert m.enqueue_memory(study, None, rows, .1, startup=True)
+    assert queued[-1][0] == other.to_dict()
+    assert queued[-1][1]["adaptive_phase"] == "discovery"
+    assert m.enqueue_memory(study, None, rows, .1, startup=False)
+    assert queued[-1][1]["adaptive_phase"] == "memory"
+    rows[-1]["parameters"] = other.to_dict()
+    assert m.enqueue_memory(study, None, rows, .1, startup=True)
+    assert queued[-1][1]["adaptive_phase"] == "memory"

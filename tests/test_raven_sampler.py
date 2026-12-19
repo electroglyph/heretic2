@@ -34,27 +34,35 @@ def test_sampler_fits_only_during_proposal(monkeypatch, random_percent):
     assert len(study.trials) == 5
 
 
+@pytest.mark.parametrize("projections", [(), ("nearest", "scales")])
 @torch.no_grad()
-def test_stream_input_fit_stays_in_joint_gp_after_mixed_startup(monkeypatch):
+def test_stream_input_fit_stays_in_joint_gp_after_mixed_startup(monkeypatch, projections):
     from types import SimpleNamespace
 
     from heretic.config import QuantizationMethod
     from heretic.modifiers.raven_search import Settings
 
-    mod = RavenSearch(SimpleNamespace(quantization=QuantizationMethod.NONE), Settings())
+    mod = RavenSearch(
+        SimpleNamespace(quantization=QuantizationMethod.NONE),
+        Settings(ara=True, explore_preservation=True, local_fractions=[0.5, 1.0]),
+    )
     mod.modules = dict.fromkeys(range(3))
+    mod.ara = SimpleNamespace(ffn=mod.modules, routed={})
     mod.bases = dict.fromkeys(mod.modules, torch.eye(2))
     mod.max_rank = mod.radius = 2
     mod.ridges = [0.1, 1.0]
     mod.stream_fit = SimpleNamespace(peak=1)
     mod.preservation_risk = {0: 1.0}
     sampler = mod.sampler_class(seed=9, n_startup_trials=3)
+    sampler.configure_history(preservation=True, projections=projections)
     study = optuna.create_study(sampler=sampler, direction="maximize")
     for source in mod.bases:
         mode = mod.input_fit_limit(source)
         study.enqueue_trial({"source": source, "input_fit": mode})
         trial = study.ask()
         params = mod.suggest_parameters(None, trial)
+        if projections:
+            trial.suggest_categorical("projection", projections)
         assert params.input_fit == mode
         study.tell(trial, float(mode))
 
@@ -64,6 +72,9 @@ def test_stream_input_fit_stays_in_joint_gp_after_mixed_startup(monkeypatch):
     monkeypatch.setattr(sampler, "sample_independent", fail_independent)
     trial = study.ask()
     params = mod.suggest_parameters(None, trial)
+    if projections:
+        trial.suggest_categorical("projection", projections)
+    assert {"preservation", "ranking", "ara", "local_fraction"} <= trial.params.keys()
     assert 0 <= params.input_fit <= mod.input_fit_limit(params.source)
     assert len({t.distributions["input_fit"] for t in study.trials}) == 1
     study.tell(trial, 0.5)

@@ -27,7 +27,7 @@ def confirm_finalists(
                 raise RuntimeError("Confirmation changed the selected weights")
             for seed in seeds:
                 metrics, _ = score(ctx, compliance, seed)
-                metrics["response_lengths"] = [len(r) for r in metrics.pop("responses")]
+                metrics.pop("responses")
                 results.append(
                     {
                         "trial": row["trial"],

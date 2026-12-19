@@ -1667,9 +1667,27 @@ class RavenSearch(Raven):
                 }
         return None
 
-    def enqueue_memory(self, study, ctx, rows, limit):
+    def enqueue_memory(self, study, ctx, rows, limit, *, startup=False):
         if not getattr(self, "memory_fit", None) or len(rows) < 4:
             return False
+        # Alternate recurrent comparisons with unseen screened spans only while
+        # a single span dominates startup. Reconstruct the choice from history.
+        if startup and len(rows) % 4 == 2 and getattr(self, "nominees", None):
+            def span(p):
+                return p["center"] - p["left"], p["center"] + p["right"]
+
+            counts = Counter(span(r["parameters"]) for r in rows)
+            if max(counts.values()) * 2 > len(rows):
+                unseen = (
+                    ("discovery", None, Parameters.from_dict(r["parameters"]))
+                    for r in self.nominees
+                    if span(r["parameters"]) not in counts
+                )
+                proposal = self._unique_probe(ctx, rows, unseen)
+                if proposal:
+                    spec, attrs = proposal
+                    study.enqueue_trial(spec, user_attrs=dict(attrs, phase="adaptive"))
+                    return True
         proposal = self._unique_probe(ctx, rows, raven_memory.probes(rows, limit))
         if not proposal:
             return False
@@ -1745,7 +1763,9 @@ class RavenSearch(Raven):
                 )
             count = len(rows)
             if after_startup or count % 2 == 0:
-                if self.enqueue_memory(active, ctx, rows, saved["max_kld"]):
+                if self.enqueue_memory(
+                    active, ctx, rows, saved["max_kld"], startup=not after_startup
+                ):
                     return
             if after_startup:
                 return
