@@ -416,7 +416,9 @@ def schedule(
     same = [r for r in rows if r["evidence_id"] == evidence_id]
     n = len(same)
     if getattr(modifier, "memory_fit", None):
-        if n < budget and modifier.settings.adaptive and modifier.enqueue_memory(
+        # Preserve optimizer slots and the ordinary follow-up schedule.
+        slot = n % 2 == 0 if n < budget else n % 4 == 1
+        if slot and modifier.settings.adaptive and modifier.enqueue_memory(
             study, ctx, same, limit
         ):
             return

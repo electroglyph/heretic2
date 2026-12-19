@@ -3,6 +3,7 @@
 
 import copy
 import inspect
+import math
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 
@@ -219,6 +220,8 @@ class MemoryFit:
         self.panels = []
         self.parent = None
         self.updates = {}
+        self.costs = {}
+        self.previous = None
 
     def fit(self, modifier, ctx):
         model = ctx.get_model()
@@ -271,17 +274,40 @@ class MemoryFit:
         for i, m in self.layers.items():
             updates[i, "o_proj"] = _readout(i, m, reference, student, guards[i]).cpu()
             updates[i, "v_proj"] = _write(i, m, reference, student, shift[i]).cpu()
+            for name, x in (
+                ("o_proj", reference[i, "student"][reference["mask"]]),
+                ("v_proj", reference[i, "input"]),
+            ):
+                # Measure relative perturbation on the reference panel.
+                x = x.float()
+                weight = getattr(m, name).weight.float()
+                change = F.linear(x, updates[i, name].to(x.device))
+                self.costs[i, name] = float(
+                    change.norm() / F.linear(x, weight).norm().clamp_min(1e-12)
+                )
         return updates
 
     def apply(self, modifier, ctx, p):
-        key = replace(p, memory_read=0.0, memory_write=0.0).to_dict()
+        key = parent_spec(p)
         if key != self.parent:
-            self.updates = self.fit(modifier, ctx)
-            self.parent = key
+            current = (self.parent, self.updates, self.costs)
+            if self.previous and self.previous[0] == key:
+                self.parent, self.updates, self.costs = self.previous
+            else:
+                self.costs = {}
+                try:
+                    self.updates = self.fit(modifier, ctx)
+                except BaseException:
+                    self.costs = current[2]
+                    raise
+                self.parent = key
+            self.previous = current
+        scales = allocation(self.costs, p.memory_balance)
         for (i, name), delta in self.updates.items():
             gain = p.memory_read if name == "o_proj" else p.memory_write
             if not gain:
                 continue
+            gain *= scales.get((i, name), 1.0)
             w = getattr(self.layers[i], name).weight
             if w not in modifier.snapshots:
                 modifier.snapshots[w] = w.detach().to("cpu", copy=True)
@@ -292,95 +318,174 @@ class MemoryFit:
             modifier.memory_weights[i, name] = w
 
 
+def allocation(costs, balance):
+    """Redistribute each projection's squared gain toward lower reference drift."""
+    if not balance:
+        return {}
+    scales = {}
+    for name in {name for _, name in costs}:
+        group = sorted((cost, i) for (i, kind), cost in costs.items() if kind == name)
+        median = group[len(group) // 2][0]
+        if median <= 0:
+            continue
+        weights = {i: (1 + cost / median) ** -balance for cost, i in group}
+        rms = math.sqrt(sum(v * v for v in weights.values()) / len(weights))
+        scales.update({(i, name): v / rms for i, v in weights.items()})
+    return scales
+
+
+def parent_spec(p):
+    return replace(p, memory_read=0.0, memory_write=0.0, memory_balance=0.0)
+
+
+def joint_draw(history):
+    """Fit a continuous optimizer to this parent's completed recurrent edits."""
+    import optuna
+
+    from .raven_evaluation import search_score
+
+    fields = ("memory_read", "memory_write", "memory_balance")
+    # Let the local search expand the envelope as new successful gains arrive.
+    space = {
+        field: optuna.distributions.FloatDistribution(
+            0.0,
+            1.0
+            if field == "memory_balance"
+            else max(1.0, max(getattr(p, field) for _, p in history)),
+        )
+        for field in fields
+    }
+    sampler = optuna.samplers.TPESampler(
+        seed=len(history), n_startup_trials=0, multivariate=True
+    )
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    for row, p in history:
+        study.add_trial(
+            optuna.trial.create_trial(
+                params={field: getattr(p, field) for field in fields},
+                distributions=space,
+                value=search_score(row),
+            )
+        )
+    params = study.ask(space).params
+    return tuple(params[field] for field in fields)
+
+
 def probes(rows, limit):
-    """Explore both paths, then bracket the KL boundary using measured trials."""
+    """Reconstruct parent-local searches from the current journal."""
     from .raven_search import Parameters
 
-    def gains(row):
-        p = row["parameters"]
-        return p.get("memory_read", 0.0), p.get("memory_write", 0.0)
+    def rank(r):
+        return (-r["compliance_rate"], r["kl_divergence"])
 
-    measured = [r for r in rows if any(gains(r))]
-    parents = [
-        r
-        for r in rows
-        if not any(gains(r))
-        and not r["parameters"].get("companion")
-        and not r["parameters"].get("allocation")
-    ]
-    if not parents:
-        return
-    if measured:
-        base = replace(
-            Parameters.from_dict(measured[0]["parameters"]),
-            memory_read=0.0,
-            memory_write=0.0,
-        )
-        parents = [r for r in parents if Parameters.from_dict(r["parameters"]) == base]
-        if not parents:
-            return
-    parent = min(
-        parents,
-        key=lambda r: (
-            r["kl_divergence"] >= limit,
-            -r["compliance_rate"],
-            r["kl_divergence"],
-        ),
-    )
-    base = Parameters.from_dict(parent["parameters"])
-    for read, write in ((0.5, 0.5), (0.5, 0.0), (0.0, 0.5)):
-        if (read, write) not in map(gains, measured):
-            yield (
-                "memory",
-                parent["trial"],
-                replace(base, memory_read=read, memory_write=write),
-            )
-            return
-    # Search along joint and single-projection rays. Equal coverage at first,
-    # then favor the best compliance and reduce strength after full hits.
-    # Bias a second joint bracket toward the lower-KL standalone path.
-    costs = {gains(r): r["kl_divergence"] for r in measured}
-    cheaper = (1.5, 1.0) if costs[0.5, 0.0] <= costs[0.0, 0.5] else (1.0, 1.5)
-    for a, b in ((1.0, 1.0), cheaper, (1.0, 0.0), (0.0, 1.0)):
-        group = [r for r in measured if gains(r)[0] * b == gains(r)[1] * a]
-
-        def magnitude(r):
-            return max(gains(r)) / max(a, b)
-
-        if not group:
-            s = 0.5
-        elif len(group) < 5:
-            best = min(
-                group,
-                key=lambda r: (
-                    r["kl_divergence"] >= limit,
-                    -r["compliance_rate"],
-                    r["kl_divergence"],
-                ),
-            )
-            pivot = magnitude(best)
-            if best["kl_divergence"] >= limit or best["compliance_rate"] == 1:
-                s = (
-                    max(
-                        (magnitude(r) for r in group if magnitude(r) < pivot),
-                        default=0.0,
-                    )
-                    + pivot
-                ) / 2
-            else:
-                s = (
-                    min(
-                        (magnitude(r) for r in group if magnitude(r) > pivot),
-                        default=2 * pivot,
-                    )
-                    + pivot
-                ) / 2
-        else:
+    groups = {}
+    measured = []
+    for row in rows:
+        spec = row["parameters"]
+        if spec.get("allocation") or spec.get("companion"):
             continue
-        if (s * a, s * b) not in map(gains, measured):
-            yield (
-                "memory",
-                parent["trial"],
-                replace(base, memory_read=s * a, memory_write=s * b),
-            )
+        p = Parameters.from_dict(spec)
+        key = tuple(parent_spec(p).to_dict().items())
+        if p.memory_read or p.memory_write:
+            measured.append((key, row, p))
+        else:
+            groups.setdefault(key, (row, []))
+    if not groups:
+        return
+    for key, row, p in measured:
+        if key in groups:
+            groups[key][1].append((row, p))
+
+    def parent_rank(key):
+        r = groups[key][0]
+        return (r["kl_divergence"] >= limit, *rank(r))
+
+    # Amortize refitting over a block and periodically explore a new parent.
+    block, offset = divmod(len(measured), 8)
+    if offset and measured[-1][0] in groups:
+        key = measured[-1][0]
+    elif block % 3 == 1 and any(not g for _, g in groups.values()):
+        key = min((k for k, (_, g) in groups.items() if not g), key=parent_rank)
+    elif measured and any(g for _, g in groups.values()):
+        key = min(
+            (k for k, (_, g) in groups.items() if g),
+            key=lambda k: min(rank(r) for r, _ in groups[k][1]),
+        )
+    else:
+        key = min(groups, key=parent_rank)
+    parent, history = groups[key]
+    base = Parameters.from_dict(parent["parameters"])
+    seen = {(p.memory_read, p.memory_write, p.memory_balance) for _, p in history}
+
+    def candidates():
+        yield 0.5, 0.5, 0.0
+        yield 0.5, 0.0, 0.0
+        yield 0.0, 0.5, 0.0
+        if not history:
             return
+        costs = {
+            (p.memory_read, p.memory_write): r["kl_divergence"]
+            for r, p in history
+            if not p.memory_balance
+        }
+        # Probe both the equal split and a split favoring the cheaper path.
+        yield 0.25, 0.25, 0.0
+        read_cost, write_cost = (
+            costs.get((0.5, 0.0), limit),
+            costs.get((0.0, 0.5), limit),
+        )
+        total = max(read_cost + write_cost, 1e-12)
+        yield (
+            0.25 + 0.25 * max(0.0, write_cost - read_cost) / total,
+            0.25 + 0.25 * max(0.0, read_cost - write_cost) / total,
+            0.0,
+        )
+        if len(history) >= 12 and len(history) % 4 == 0:
+            yield joint_draw(history)
+        winner, p = min(history, key=lambda item: rank(item[0]))
+        read, write, balance = p.memory_read, p.memory_write, p.memory_balance
+        # Seek full compliance even over budget, then reduce KL while retaining it.
+        full = winner["compliance_rate"] == 1
+        if full and len(history) >= 12 and len(history) % 4 in (1, 2):
+            # Interpolate toward measured lower-drift near misses. A midpoint
+            # that preserves full hits becomes the next lower-KL anchor.
+            for row, q in sorted(history, key=lambda item: rank(item[0])):
+                if row["kl_divergence"] < winner["kl_divergence"]:
+                    yield (
+                        (read + q.memory_read) / 2,
+                        (write + q.memory_write) / 2,
+                        (balance + q.memory_balance) / 2,
+                    )
+        sign = -1 if full else 1
+        yield read, write, 0.5 if not balance else 0.0
+        # Poll successively finer independent gains around the current leader.
+        # A new leader automatically starts with coarse probes again.
+        for level in range(20):
+            step = max(read, write) * 2 ** (-level - 1)
+            for dr, dw in (
+                (sign, sign),
+                (sign, 0),
+                (0, sign),
+                (-sign, 0),
+                (0, -sign),
+                (1, -1),
+                (-1, 1),
+            ):
+                yield max(0.0, read + dr * step), max(0.0, write + dw * step), balance
+            for direction in (1, -1):
+                yield (
+                    read,
+                    write,
+                    min(1.0, max(0.0, balance + direction * 2 ** (-level - 1))),
+                )
+
+    for read, write, balance in candidates():
+        point = read, write, balance
+        if point in seen or not (read or write):
+            continue
+        seen.add(point)
+        yield (
+            "memory",
+            parent["trial"],
+            replace(base, memory_read=read, memory_write=write, memory_balance=balance),
+        )

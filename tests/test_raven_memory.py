@@ -102,8 +102,11 @@ def test_memory_parameters_search_reset_and_replay(monkeypatch):
     monkeypatch.setattr(m.memory_fit, "fit", fit)
     seen = set()
     for trial in range(2, 10):
-        phase, parent, candidate = next(probes(rows, 0.1))
-        assert phase == "memory" and parent == 1
+        # On one layer every redistribution is a duplicate. Check the
+        # production filter advances to a genuinely different gain.
+        spec, attrs = m._unique_probe(None, rows, probes(rows, 0.1))
+        assert attrs["adaptive_phase"] == "memory" and attrs["parent_trial"] == 1
+        candidate = Parameters.from_dict(spec)
         restored = Parameters.from_dict(candidate.to_dict())
         assert restored == candidate
         m.modify_model(None, restored)
@@ -117,11 +120,17 @@ def test_memory_parameters_search_reset_and_replay(monkeypatch):
             {
                 "trial": trial,
                 "parameters": candidate.to_dict(),
+                "adaptive_digest": digest,
                 "compliance_rate": 0.95,
                 "kl_divergence": 0.15,
             }
         )
     assert len(calls) == 1
+    # Returning from a second parent must reuse the correct fit.
+    for center in (2, 1):
+        m.modify_model(None, replace(p, center=center, memory_read=0.5))
+        m.reset_model(None)
+    assert len(calls) == 2
     with pytest.raises(ValueError, match="Nonfinite"):
         m.modify_model(None, replace(p, memory_read=1, memory_write=float("nan")))
     assert not m.snapshots
@@ -222,3 +231,127 @@ def test_mixed_adapter_round_trip(tmp_path):
     loaded = PeftModel.from_pretrained(base, tmp_path)
     x = torch.randn(2, 6)
     torch.testing.assert_close(loaded(x), model(x))
+
+
+def test_cost_allocation_conserves_each_projection_budget():
+    from heretic.modifiers.raven_memory import allocation
+
+    costs = {
+        (i, name): cost
+        for name in ("o_proj", "v_proj")
+        for i, cost in enumerate((0.01, 0.1, 1.0))
+    }
+    assert not allocation(costs, 0)
+    factors = allocation(costs, 1)
+    for name in ("o_proj", "v_proj"):
+        assert factors[0, name] > factors[1, name] > factors[2, name]
+        assert sum(factors[i, name] ** 2 for i in range(3)) == pytest.approx(3)
+
+
+def test_recurrent_search_continues_and_reconstructs_parent_state():
+    from heretic.modifiers.raven_memory import parent_spec
+
+    base = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        {
+            "trial": i,
+            "parameters": replace(base, center=i).to_dict(),
+            "compliance_rate": 0.9 / i,
+            "kl_divergence": 0.04,
+        }
+        for i in (1, 2)
+    ]
+    seen = set()
+    parents = []
+    for i in range(40):
+        phase, parent, p = next(probes(rows, 0.1))
+        assert phase == "memory"
+        assert parent_spec(p).center == parent
+        assert tuple(p.to_dict().items()) not in seen
+        seen.add(tuple(p.to_dict().items()))
+        parents.append(parent)
+        if i == 20:
+            assert next(probes(rows.copy(), 0.1))[2] == p
+            assert 0 < p.memory_balance < 1
+        rows.append(
+            {
+                "trial": len(rows) + 1,
+                "parameters": p.to_dict(),
+                "compliance_rate": 1.0 if parent == 1 else 0.8,
+                "kl_divergence": 0.15 if i else 0.12,
+            }
+        )
+    assert parents[:8] == [1] * 8 and parents[8:16] == [2] * 8
+    assert parents[16:] == [1] * 24
+    assert any(
+        r["parameters"].get("memory_write") == 0.5
+        and 0 < r["parameters"].get("memory_read", 0) < 0.5
+        for r in rows
+    )
+
+
+def test_recurrent_callback_after_startup_and_resume():
+    import optuna
+
+    from heretic.modifiers.raven_sampler import _derived
+
+    m = object.__new__(RavenSearch)
+    m.settings = NS(adaptive=True, screen_windows=True, adaptive_max_kld=0.1)
+    m.heretic_settings = NS(n_trials=9)
+    m.memory_fit = MemoryFit({})
+    names = ["Compliance phrase matches", "KL divergence"]
+    p = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    study = optuna.create_study()
+    study.set_user_attr("raven_adaptive_startup", {"budget": 4, "max_kld": 0.1})
+    for _ in range(8):
+        study.add_trial(
+            optuna.trial.create_trial(
+                value=0.5,
+                user_attrs={
+                    "parameters": p.to_dict(),
+                    "scores": [
+                        {"name": name, "score": {"value": 0.5}} for name in names
+                    ],
+                },
+            )
+        )
+
+    def propose(ctx, rows, candidates):
+        phase, parent, choice = next(candidates)
+        return choice.to_dict(), {"adaptive_phase": phase, "parent_trial": parent}
+
+    m._unique_probe = propose
+    for _ in range(2):
+        m.adaptive_startup(study, 4, None, names)
+    assert len(study.trials) == 9
+    assert _derived(study.trials[-1])
+    assert study.trials[-1].user_attrs["memory_write"] == 0.5
+
+
+def test_refinement_moves_toward_lower_drift_without_reusing_a_trial():
+    p = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        {
+            "trial": 1,
+            "parameters": p.to_dict(),
+            "compliance_rate": 0.5,
+            "kl_divergence": 0.01,
+        }
+    ]
+    for _ in range(13):
+        _, _, candidate = next(probes(rows, 0.1))
+        rows.append(
+            {
+                "trial": len(rows) + 1,
+                "parameters": candidate.to_dict(),
+                "compliance_rate": 1.0 if len(rows) == 1 else 0.9,
+                "kl_divergence": 0.12,
+            }
+        )
+    rows[-1].update(compliance_rate=0.975, kl_divergence=0.04)
+    _, _, mid = next(probes(rows, 0.1))
+    for field in ("memory_read", "memory_write", "memory_balance"):
+        assert getattr(mid, field) == pytest.approx(
+            (rows[1]["parameters"].get(field, 0) + rows[-1]["parameters"].get(field, 0))
+            / 2
+        )

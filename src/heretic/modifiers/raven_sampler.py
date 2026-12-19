@@ -10,7 +10,9 @@ from optuna.trial import TrialState
 
 
 def _derived(trial):
-    return trial.user_attrs.get("companion") or trial.user_attrs.get("allocation")
+    return any(trial.user_attrs.get(field) for field in (
+        "companion", "allocation", "memory_read", "memory_write"
+    ))
 
 
 def _search_values(trial):

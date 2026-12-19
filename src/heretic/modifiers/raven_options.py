@@ -664,6 +664,8 @@ def enqueue_strength(study, total, limit=None):
     """Schedule from raw Optuna draws so replay preserves conditional parameters."""
     from optuna.trial import TrialState
 
+    from .raven_sampler import _derived
+
     trials = study.get_trials(deepcopy=False)
     if len(trials) >= total or any(t.state == TrialState.WAITING for t in trials):
         return
@@ -672,7 +674,7 @@ def enqueue_strength(study, total, limit=None):
         return
     rows = []
     for t in completed:
-        if t.user_attrs.get("allocation") or t.user_attrs.get("companion"):
+        if _derived(t):
             continue
         measurement = t.user_attrs.get("measurement")
         if measurement is not None:

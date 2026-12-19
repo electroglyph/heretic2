@@ -251,9 +251,12 @@ class Parameters:
     allocation: str = ""
     memory_read: float = 0.0
     memory_write: float = 0.0
+    memory_balance: float = 0.0
 
     def to_dict(self):
         data = asdict(self)
+        if not self.memory_balance:
+            data.pop("memory_balance")
         if not self.memory_read and not self.memory_write:
             data.pop("memory_read")
             data.pop("memory_write")
@@ -1661,15 +1664,15 @@ class RavenSearch(Raven):
         return None
 
     def enqueue_memory(self, study, ctx, rows, limit):
-        if not getattr(self, "memory_fit", None) or len(rows) < 4 or len(rows) % 2:
+        if not getattr(self, "memory_fit", None) or len(rows) < 4:
             return False
         proposal = self._unique_probe(ctx, rows, raven_memory.probes(rows, limit))
         if not proposal:
             return False
         spec, attrs = proposal
         attrs["phase"] = "adaptive"
-        for field in ("memory_read", "memory_write"):
-            attrs[field] = spec.pop(field)
+        for field in ("memory_read", "memory_write", "memory_balance"):
+            attrs[field] = spec.pop(field, 0.0)
         study.enqueue_trial(spec, user_attrs=attrs)
         return True
 
@@ -1704,26 +1707,32 @@ class RavenSearch(Raven):
 
         def advance(active, _trial):
             trials = active.get_trials(deepcopy=False)
-            if len(trials) >= min(budget, saved["budget"]) or any(
-                t.state == TrialState.WAITING for t in trials
+            startup = min(budget, saved["budget"])
+            after_startup = len(trials) >= startup
+            if after_startup and (
+                not getattr(self, "memory_fit", None)
+                or len(trials) >= getattr(self.heretic_settings, "n_trials", startup)
+                or len(trials) % 4
             ):
+                return
+            if any(t.state == TrialState.WAITING for t in trials):
                 return
             rows = []
             for trial in trials:
                 if trial.state != TrialState.COMPLETE:
                     continue
                 attrs = trial.user_attrs
-                if "adaptive_phase" not in attrs:
+                if not after_startup and "adaptive_phase" not in attrs:
                     return
                 scores = {r["name"]: r["score"]["value"] for r in attrs["scores"]}
                 rows.append(
                     {
                         "trial": trial.number + 1,
-                        "phase": attrs["adaptive_phase"],
+                        "phase": attrs.get("adaptive_phase", "optimizer"),
                         "edit_norm": attrs.get("edit_norm"),
                         "origin": attrs.get("origin"),
                         "parent_trial": attrs.get("parent_trial"),
-                        "adaptive_digest": attrs["adaptive_digest"],
+                        "adaptive_digest": attrs.get("adaptive_digest"),
                         "sensitivity": attrs.get("sensitivity", {}),
                         "parameters": attrs["parameters"],
                         "compliance_rate": scores[compliance],
@@ -1731,7 +1740,10 @@ class RavenSearch(Raven):
                     }
                 )
             count = len(rows)
-            if self.enqueue_memory(active, ctx, rows, saved["max_kld"]):
+            if after_startup or count % 2 == 0:
+                if self.enqueue_memory(active, ctx, rows, saved["max_kld"]):
+                    return
+            if after_startup:
                 return
             rows = [
                 r for r in rows
@@ -1878,6 +1890,7 @@ class RavenSearch(Raven):
             getattr(trial, "user_attrs", {}).get("allocation", ""),
             getattr(trial, "user_attrs", {}).get("memory_read", 0.0),
             getattr(trial, "user_attrs", {}).get("memory_write", 0.0),
+            getattr(trial, "user_attrs", {}).get("memory_balance", 0.0),
         )
 
         if params.ara in ("ffn", "joint_ffn", "routed") and not params.companion and not params.allocation:
@@ -1954,6 +1967,8 @@ class RavenSearch(Raven):
         if parameters.memory_read or parameters.memory_write:
             if not all(math.isfinite(x) for x in (parameters.memory_read, parameters.memory_write)):
                 raise ValueError("Nonfinite recurrent gain")
+            if not 0 <= parameters.memory_balance <= 1 or min(parameters.memory_read, parameters.memory_write) < 0:
+                raise ValueError("Invalid recurrent allocation")
             if not getattr(self, "memory_fit", None) or parameters.companion:
                 raise ValueError("Recurrent edit requires a compatible calibrated decoder and single window")
             try:
@@ -2698,7 +2713,7 @@ class RavenSearch(Raven):
         measured mixtures. Its trials never reduce the Raven budget.
         refinement_budget adds at most that many unique writer comparisons
         after the main screen and before fitting standalone ARA.
-        Compatible recurrent writers add up to 20 comparisons after screening.
+        Recurrent comparisons have a separate budget that scales with screening.
         """
         if not self.settings.screen_windows:
             raise ValueError("Adaptive search requires window screening")
@@ -2801,9 +2816,12 @@ class RavenSearch(Raven):
                         yield "complementary", parent["trial"], Parameters.from_dict(spec)
 
             if getattr(self, "memory_fit", None):
-                while candidate := next(raven_memory.probes(rows, max_kld), None):
+                for _ in range(max(20, budget // 2)):
                     previous = len(rows)
-                    yield candidate
+                    for candidate in raven_memory.probes(rows, max_kld):
+                        yield candidate
+                        if previous != len(rows):
+                            break
                     if previous == len(rows):
                         break
 
