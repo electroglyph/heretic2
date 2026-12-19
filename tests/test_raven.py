@@ -1367,7 +1367,7 @@ def test_adaptive_refits_each_family_after_cross_and_replays():
     p = mod.parameters_class(2, 0.05, 4, 2, 2, 2, 0.5, 1.0, 1.0, 1.0)
     # Use four synthetic output axes to exercise the bounded rank sweep.
     mod.bases = {i: torch.eye(4) for i in mod.bases}
-    mod.preservation_bank = {1: True}
+    mod.preservation_bank = {(2, 2, p.ridge, i): torch.eye(4) for i in mod.modules}
     rows = [
         dict(
             trial=i + 1,
@@ -2982,3 +2982,46 @@ def test_packed_gp_recovers_effective_categories_on_resume(tmp_path):
     free.suggest_int("x", 0, 4)
     assert set(free.relative_params) == {"x", "preservation", "ranking", "projection"}
     assert resumed.trials[0].params == {"x": study.trials[0].params["x"]}
+
+
+def test_parallel_endpoint_and_primary_axis_use_joint_fit():
+    ctx = ParallelHybrid()
+    mod = window_search()
+
+    def split_streams(layer, args, output):
+        x = output[..., :2]
+        return torch.cat((x, x * x.new_tensor([1, 0]), x, -x), -1)
+
+    with ctx.layers[2].register_forward_hook(split_streams):
+        mod.init(ctx)
+    p = mod.parameters_class(2, mod.ridges[0], 2, 2, 1, 1, 0.5, 1.0, 1.0, 1.0)
+    row = dict(
+        trial=1,
+        parameters=p.to_dict(),
+        hits_by_prompt=[1],
+        compliance_rate=1.0,
+        kl_divergence=0.05,
+        phase="discovery",
+    )
+    probes = list(mod._stream_probes([row], 0.1, False))
+    shorter = [q for phase, _, q in probes if phase.startswith("stream_endpoint")]
+    assert [q.rank for q in shorter] == [2, 1]
+    for q in shorter:
+        assert q.strength == p.strength
+        mod.modify_model(ctx, q)
+        assert set(mod.amounts) == {1, 2}
+        mod.reset_model(ctx)
+
+    def energy(q):
+        amounts = mod.window_amounts(q)
+        coeff = mod._stream_coefficients(amounts, q)
+        return sum(
+            a**2 * (c[0].square().sum() + q.secondary**2 * c[1:].square().sum())
+            for i, a in amounts.items()
+            for c in [coeff[i]]
+        )
+
+    q = mod.primary_axis_probe(p)
+    assert q is not None and q.secondary < p.secondary
+    torch.testing.assert_close(energy(q), energy(p))
+    assert ("primary_axis", 1, q) in list(mod._adaptive_candidates([row], 0.1))

@@ -1579,6 +1579,9 @@ class RavenSearch(Raven):
                         row["trial"],
                         replace(p, center=center, left=center - lo, right=hi - center),
                     )
+            yield from self._endpoint_probes(
+                p, sorted(self.window_amounts(p)), row["trial"], "stream_"
+            )
             for fraction in self.settings.local_fractions:
                 yield "stream_local", row["trial"], replace(p, local_fraction=fraction)
             for _, q in self.strength_probes(p):
@@ -2198,21 +2201,10 @@ class RavenSearch(Raven):
                 if row["phase"] == "rank" and row.get("parent_trial") == trial
             )
             yield from self._kl_controls(measured, max_kld, "rank_strength")
-            if len(window) > 1:
-                # Count actual writers, including models with intervening
-                # convolution layers. Keep each retained request unchanged.
-                center = min(p.center, window[-2])
-                shorter = replace(
-                    p,
-                    center=center,
-                    left=center - window[0],
-                    right=window[-2] - center,
-                    strength=p.strength
-                    if streams
-                    else p.strength * math.sqrt((len(window) - 1) / len(window)),
-                )
-                yield "endpoint", trial, shorter
-                yield "endpoint_rank", trial, replace(shorter, rank=1)
+            yield from self._endpoint_probes(p, window, trial)
+            axis = self.primary_axis_probe(p)
+            if axis is not None:
+                yield "primary_axis", trial, axis
             fractions = self.settings.local_fractions
             if fractions and not streams:
                 fractions = [min(fractions)]
@@ -2351,6 +2343,27 @@ class RavenSearch(Raven):
                     yield "ridge", replace(p, ridge=ridge)
         yield from spans
 
+    def _endpoint_probes(self, p, window, trial, prefix=""):
+        """Drop one actual writer and let parallel streams refit their joint inverse."""
+        if len(window) < 2:
+            return
+        center = min(p.center, window[-2])
+        strength = p.strength
+        if self.stream_fit is None:
+            strength *= math.sqrt((len(window) - 1) / len(window))
+        if strength < 0.0625:
+            return
+        shorter = replace(
+            p,
+            center=center,
+            left=center - window[0],
+            right=window[-2] - center,
+            strength=strength,
+        )
+        yield prefix + "endpoint", trial, shorter
+        if p.rank > 1:
+            yield prefix + "endpoint_rank", trial, replace(shorter, rank=1)
+
     def primary_axis_probe(self, p):
         """Bisect the angle between the full request and its first axis.
 
@@ -2358,15 +2371,24 @@ class RavenSearch(Raven):
         caps. The actual edit still requires an independent KL measurement.
         """
         if (
-            self.stream_fit is not None
-            or p.rank < 2
+            p.rank < 2
             or p.local_fraction
             or p.profile_mix
+            or p.companion
+            or p.allocation
         ):
             return None
         primary = secondary = 0.0
-        for layer, amount in self.window_amounts(p).items():
-            coeff = self.coefficients_for(p, layer).double()
+        amounts = self.window_amounts(p)
+        joint = (
+            self._stream_coefficients(amounts, p)
+            if self.stream_fit is not None
+            else None
+        )
+        for layer, amount in amounts.items():
+            coeff = (
+                joint[layer] if joint is not None else self.coefficients_for(p, layer)
+            ).double()
             primary += amount**2 * float(coeff[0].square().sum())
             secondary += (amount * p.secondary) ** 2 * float(coeff[1:].square().sum())
         if not (primary > 0 and secondary > 0 and math.isfinite(primary + secondary)):
