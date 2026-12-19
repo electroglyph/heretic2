@@ -277,7 +277,11 @@ def save_adapter(
             "Could not map all RavenSearch weight edits to PEFT adapter modules."
         )
     LoraConfig(
-        task_type="CAUSAL_LM",
+        # Native decoders generate outside the module. PEFT’s causal wrapper
+        # requires the Transformers generation hook even for a forward pass.
+        task_type="CAUSAL_LM"
+        if callable(getattr(model, "prepare_inputs_for_generation", None))
+        else None,
         base_model_name_or_path=base_model,
         revision=revision,
         target_modules=list(ranks),

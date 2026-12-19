@@ -267,3 +267,36 @@ def test_ffn_only_proposal_records_a_real_writer():
     assert set(mod.window_amounts(p)) == {1}
     p.ara = "combined"
     assert set(mod.window_amounts(p)) == {1, 2}
+
+
+def test_native_peft_round_trip(tmp_path):
+    from peft import PeftModel
+
+    from heretic.modifiers.raven_artifacts import save_adapter
+
+    net = tiny()
+    layer = net.model.layers[1]
+    edits = {}
+    snapshots = {}
+    rng = torch.Generator().manual_seed(123)
+    for rank, module in enumerate((layer.attention.wo, layer.mlp.down_proj), 1):
+        snapshots[module.weight] = module.weight.clone()
+        edits[rank] = NS(
+            module=module,
+            layer=1,
+            coeff=torch.randn(rank, module.in_features, generator=rng) * 0.1,
+            basis=torch.randn(module.out_features, rank, generator=rng) * 0.1,
+        )
+    mod = NS(edits=edits, snapshots=snapshots, amounts={1: 0.5})
+    save_adapter(net, mod, tmp_path, "local", None)
+    ids = torch.arange(12).view(2, 6)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    stock = net(ids, mask)
+    for edit in edits.values():
+        edit.module.weight.addmm_(edit.basis, edit.coeff, alpha=0.5)
+    expected = net(ids, mask)
+    assert not torch.allclose(expected, stock)
+    for w, orig in snapshots.items():
+        w.copy_(orig)
+    loaded = PeftModel.from_pretrained(net, str(tmp_path))
+    torch.testing.assert_close(loaded(input_ids=ids, attention_mask=mask), expected)
