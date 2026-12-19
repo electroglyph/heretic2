@@ -4,11 +4,18 @@
 from random import Random
 
 import torch
+from optuna.distributions import CategoricalDistribution
 from optuna.samplers import GPSampler
+from optuna.trial import TrialState
 
 
 def _derived(trial):
     return trial.user_attrs.get("companion") or trial.user_attrs.get("allocation")
+
+
+def _saved_categories(trial, key):
+    result = trial.user_attrs.get("result", {})
+    return result if key == "projection" else result.get("parameters", {})
 
 
 class RavenSampler(GPSampler):
@@ -19,6 +26,51 @@ class RavenSampler(GPSampler):
         self.seed = seed
         self.random_percent = random_percent
         self.startup = n_startup_trials
+
+    def configure_history(self, *, preservation, projections=()):
+        """Describe the categorical fields actually enabled by the notebook."""
+        from heretic.modifiers.raven_options import OPTIONS, RANKINGS
+
+        self.history_fields = {}
+        if preservation:
+            self.history_fields["preservation"] = CategoricalDistribution(OPTIONS)
+            self.history_fields["ranking"] = CategoricalDistribution(("", *RANKINGS[1:]))
+        if projections:
+            self.history_fields["projection"] = CategoricalDistribution(projections)
+        return self
+
+    def infer_relative_search_space(self, study, trial):
+        space = super().infer_relative_search_space(study, trial)
+        fields = getattr(self, "history_fields", {})
+        if trial.number < self.startup or fields.keys() <= space.keys():
+            return space
+        completed = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
+        for key, dist in fields.items():
+            if key in space or dist.single() or not completed:
+                continue
+            if all(
+                _derived(t)
+                or t.distributions.get(key) == dist
+                or (key not in t.params and key in _saved_categories(t, key))
+                for t in completed
+            ):
+                space[key] = dist
+        return space
+
+    def _observation(self, trial, space):
+        from optuna.trial import create_trial
+
+        params = trial.params.copy()
+        distributions = trial.distributions.copy()
+        for key in getattr(self, "history_fields", {}):
+            if key not in space or key in params:
+                continue
+            saved = _saved_categories(trial, key)
+            if key not in saved or saved[key] not in space[key].choices:
+                raise ValueError(f"Cannot recover Raven {key} for trial {trial.number}")
+            params[key] = saved[key]
+            distributions[key] = space[key]
+        return create_trial(params=params, distributions=distributions, values=trial.values)
 
     def sample_relative(self, study, trial, search_space):
         if (
@@ -33,18 +85,16 @@ class RavenSampler(GPSampler):
         # cannot be attributed to those parameters in the GP fit.
         if trial.number >= self.startup and search_space:
             from optuna import create_study
-            from optuna.trial import TrialState, create_trial
 
             completed = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
-            if any(_derived(t) for t in completed):
+            if any(
+                _derived(t) or not search_space.keys() <= t.params.keys()
+                for t in completed
+            ):
                 shadow = create_study(directions=study.directions)
                 shadow.add_trials(
                     [
-                        create_trial(
-                            params=t.params,
-                            distributions=t.distributions,
-                            values=t.values,
-                        )
+                        self._observation(t, search_space)
                         for t in completed
                         if not _derived(t)
                     ]

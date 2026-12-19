@@ -2947,3 +2947,38 @@ def test_queued_defaults_stay_in_joint_gp_space():
     free.suggest_int("x", 0, 3)
     raven_options.suggest(settings, free)
     assert set(free.relative_params) == set(space)
+
+
+def test_packed_gp_recovers_effective_categories_on_resume(tmp_path):
+    import optuna
+    from optuna.storages import JournalStorage
+    from optuna.storages.journal import JournalFileBackend
+
+    from heretic.modifiers.raven_sampler import RavenSampler
+
+    path = str(tmp_path / "packed.log")
+    storage = JournalStorage(JournalFileBackend(path))
+    study = optuna.create_study(storage=storage, study_name="packed")
+    for i in range(3):
+        trial = study.ask()
+        trial.suggest_int("x", 0, 4)
+        trial.set_user_attr(
+            "result",
+            dict(
+                parameters=dict(preservation="row" if i else "native", ranking=""),
+                projection="probe_fit" if i else "nearest",
+            ),
+        )
+        study.tell(trial, float(i))
+    sampler = RavenSampler(seed=4, n_startup_trials=3).configure_history(
+        preservation=True, projections=("probe_fit", "nearest")
+    )
+    resumed = optuna.load_study(
+        storage=JournalStorage(JournalFileBackend(path)),
+        study_name="packed",
+        sampler=sampler,
+    )
+    free = resumed.ask()
+    free.suggest_int("x", 0, 4)
+    assert set(free.relative_params) == {"x", "preservation", "ranking", "projection"}
+    assert resumed.trials[0].params == {"x": study.trials[0].params["x"]}
