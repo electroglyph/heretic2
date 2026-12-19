@@ -1676,18 +1676,33 @@ class RavenSearch(Raven):
             def span(p):
                 return p["center"] - p["left"], p["center"] + p["right"]
 
-            counts = Counter(span(r["parameters"]) for r in rows)
-            if max(counts.values()) * 2 > len(rows):
-                unseen = (
-                    ("discovery", None, Parameters.from_dict(r["parameters"]))
-                    for r in self.nominees
-                    if span(r["parameters"]) not in counts
-                )
-                proposal = self._unique_probe(ctx, rows, unseen)
-                if proposal:
-                    spec, attrs = proposal
-                    study.enqueue_trial(spec, user_attrs=dict(attrs, phase="adaptive"))
-                    return True
+            # Check each arm separately. Unrelated coverage can hide a
+            # recurrent search that never leaves its first screened span.
+            counts, totals = Counter(), Counter()
+            for row in rows:
+                p = row["parameters"]
+                if p.get("companion") or p.get("allocation"):
+                    continue
+                arm = p.get("ara", "raven")
+                counts[arm, span(p)] += 1
+                totals[arm] += 1
+
+            def unseen():
+                for (arm, _), count in counts.most_common():
+                    if count < 4 or count * 2 <= totals[arm]:
+                        continue
+                    for nominee in self.nominees:
+                        spec = nominee["parameters"]
+                        if (arm, span(spec)) in counts:
+                            continue
+                        if arm in raven_ara.arms_for(self, spec):
+                            yield "discovery", None, Parameters.from_dict(dict(spec, ara=arm))
+
+            proposal = self._unique_probe(ctx, rows, unseen())
+            if proposal:
+                spec, attrs = proposal
+                study.enqueue_trial(spec, user_attrs=dict(attrs, phase="adaptive"))
+                return True
         proposal = self._unique_probe(ctx, rows, raven_memory.probes(rows, limit))
         if not proposal:
             return False

@@ -270,7 +270,7 @@ def test_recurrent_search_continues_and_reconstructs_parent_state():
         assert tuple(p.to_dict().items()) not in seen
         seen.add(tuple(p.to_dict().items()))
         parents.append(parent)
-        if i == 20:
+        if i == 16:
             assert next(probes(rows.copy(), 0.1))[2] == p
             assert 0 < p.memory_balance < 1
         rows.append(
@@ -281,8 +281,8 @@ def test_recurrent_search_continues_and_reconstructs_parent_state():
                 "kl_divergence": 0.15 if i else 0.12,
             }
         )
-    assert parents[:8] == [1] * 8 and parents[8:16] == [2] * 8
-    assert parents[16:] == [1] * 24
+    assert parents[:4] == [1] * 4 and parents[4:8] == [2] * 4
+    assert parents[8:] == [1] * 32
     assert any(
         r["parameters"].get("memory_write") == 0.5
         and 0 < r["parameters"].get("memory_read", 0) < 0.5
@@ -647,3 +647,60 @@ def test_notebook_allocation_survives_recurrent_turns(monkeypatch):
         limit=0.1,
     )
     assert calls == [6]
+
+
+def test_other_arms_cannot_mask_concentrated_recurrent_window():
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        dict(trial=i, parameters=replace(p, center=i).to_dict())
+        for i in range(4, 10)
+    ]
+    rows += [
+        dict(trial=i, parameters=replace(p, ara="combined", memory_read=i / 10).to_dict())
+        for i in range(10, 14)
+    ]
+    m = object.__new__(RavenSearch)
+    m.memory_fit = MemoryFit({})
+    m.ara = NS(ffn={8: True})
+    m.nominees = [dict(parameters=replace(p, center=i).to_dict()) for i in (4, 8)]
+    queued = []
+
+    def propose(ctx, history, candidates):
+        phase, _, params = next(candidates)
+        return params.to_dict(), dict(adaptive_phase=phase)
+
+    m._unique_probe = propose
+    study = NS(enqueue_trial=lambda spec, user_attrs: queued.append(spec))
+    assert m.enqueue_memory(study, None, rows, .1, startup=True)
+    assert queued == [replace(p, center=8, ara="combined").to_dict()]
+
+
+def test_memory_explores_new_span_before_same_window_variant():
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0)
+    parents = [p, replace(p, strength=1.1), replace(p, center=5)]
+    rows = [
+        dict(trial=i, parameters=q.to_dict(), compliance_rate=1 / i, kl_divergence=.02)
+        for i, q in enumerate(parents, 1)
+    ]
+    for i in range(4):
+        _, parent, q = next(probes(rows, .1))
+        assert parent == 1
+        rows.append(dict(trial=i + 4, parameters=q.to_dict(), compliance_rate=.9,
+                         kl_divergence=.02))
+    assert next(probes(rows, .1))[1] == 3
+
+
+def test_independent_coverage_ignores_followup_volume():
+    from heretic.modifiers.raven_controls import discovery
+
+    mod = NS(modules=range(8), bases=range(8), ridges=[1.0], radius=3,
+             rank_limit=lambda _: 1, input_fit_limit=lambda _: 0,
+             settings=NS(ara=True, local_fractions=[], norm_profile=[]))
+    p = Parameters(1, 1.0, 1, 2, 1, 1, 1.0, 1.0, 1.0, 1.0, ara="combined")
+    rows = [dict(phase="adaptive", parameters=p.to_dict()) for _ in range(20)]
+    for _ in range(4):
+        spec, attrs = discovery(mod, rows, 42)
+        rows.append(dict(parameters=spec, **attrs))
+    assert {r["parameters"]["ara"] for r in rows[-4:]} == {
+        "combined", "attention", "ffn", "raven"
+    }

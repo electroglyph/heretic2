@@ -540,11 +540,19 @@ def probes(rows, limit):
         return rank(r)
 
     # Amortize refitting over a block and periodically explore a new parent.
-    block, offset = divmod(len(measured), 8)
+    block, offset = divmod(len(measured), 4)
     if offset and measured[-1][0] in groups:
         key = measured[-1][0]
-    elif block % 3 == 1 and any(not g for _, g in groups.values()):
-        key = min((k for k, (_, g) in groups.items() if not g), key=parent_rank)
+    elif block % 2 and any(not g for _, g in groups.values()):
+        # A new strength on the same arm and span is still local tuning.
+        def geometry(p):
+            return p.ara, p.center - p.left, p.center + p.right
+
+        tried = {geometry(p) for _, _, p in measured}
+        key = min(
+            (k for k, (_, g) in groups.items() if not g),
+            key=lambda k: (geometry(Parameters.from_dict(dict(k))) in tried, parent_rank(k)),
+        )
     elif measured and any(g for _, g in groups.values()):
         key = min(
             (k for k, (_, g) in groups.items() if g),

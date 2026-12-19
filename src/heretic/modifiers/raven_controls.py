@@ -332,7 +332,15 @@ def discovery(modifier, rows, seed, projections=()):
     if modifier.settings.ara:
         from .raven_ara import arms_for
 
-        params["ara"] = pick("ara", arms_for(modifier))
+        # Follow-ups must not crowd an arm out of independent discovery.
+        coverage = Counter(
+            r["parameters"].get("ara", "raven") for r in rows
+            if r.get("adaptive_phase") == "independent_coverage"
+            or r.get("phase") in ("coverage", "independent_coverage")
+        )
+        arms = arms_for(modifier, params)
+        least = min(coverage[a] for a in arms)
+        params["ara"] = rng.choice([a for a in arms if coverage[a] == least])
     if modifier.settings.local_fractions:
         params["local_fraction"] = rng.choice([0.0, *modifier.settings.local_fractions])
     if modifier.settings.norm_profile:
