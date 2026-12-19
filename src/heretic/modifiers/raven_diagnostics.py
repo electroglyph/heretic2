@@ -257,9 +257,9 @@ def research(
         method = anchor["projection"]
         arms = {"stock": None, "anchor": (method, params)}
         if ara:
-            from heretic.modifiers.raven_ara import holdout_controls
+            from heretic.modifiers.raven_ara import arms_for, holdout_controls
 
-            arms.update(holdout_controls(params, method))
+            arms.update(holdout_controls(params, method, arms=arms_for(modifier, params)))
         for mode in modifier.input_fit_order(params["source"]):
             if mode != params["input_fit"]:
                 arms[f"input_fit_{mode}"] = (method, dict(params, input_fit=mode))
@@ -296,9 +296,9 @@ def research(
     else:
         arms = {"stock": None, "anchor": params}
         if ara:
-            from heretic.modifiers.raven_ara import holdout_controls
+            from heretic.modifiers.raven_ara import arms_for, holdout_controls
 
-            arms.update(holdout_controls(params))
+            arms.update(holdout_controls(params, arms=arms_for(modifier, params)))
         for fraction in [0.0, *fractions]:
             if fraction != params["local_fraction"]:
                 arms[f"local_{fraction:g}"] = dict(params, local_fraction=fraction)

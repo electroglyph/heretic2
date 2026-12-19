@@ -349,9 +349,9 @@ def discovery(modifier, rows, seed, projections=()):
         input_fit=rng.randint(0, modifier.input_fit_limit(source)),
     )
     if modifier.settings.ara:
-        from .raven_ara import ARMS
+        from .raven_ara import arms_for
 
-        params["ara"] = pick("ara", ARMS)
+        params["ara"] = pick("ara", arms_for(modifier))
     if modifier.settings.local_fractions:
         params["local_fraction"] = rng.choice([0.0, *modifier.settings.local_fractions])
     if modifier.settings.norm_profile:

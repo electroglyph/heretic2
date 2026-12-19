@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace as NS
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -35,9 +36,16 @@ def tiny():
         elif key.endswith("logit"):
             shape = (3,)
         elif ".experts." in key:
+            rows, cols = (32, 64) if ".w1." in key else (64, 32)
             if key.endswith("_scale"):
-                return torch.full((32, 1), 119, dtype=torch.uint8)
-            return torch.randint(256, (32, 16), generator=rng, dtype=torch.uint8)
+                return torch.full((rows, cols // 32), 119, dtype=torch.uint8)
+            return torch.randint(256, (rows, cols // 2), generator=rng, dtype=torch.uint8)
+        elif "routed_expert_down_proj" in key:
+            shape = (64, 32)
+        elif "routed_expert_up_proj" in key:
+            shape = (32, 64)
+        elif "routed_expert_norm" in key:
+            shape = (64,)
         elif "indexer." in key:
             name = key.split(".")[-2]
             shape = {
@@ -99,16 +107,18 @@ def test_cache_and_streams():
     assert r[2].shape == (2, 3, 32)
 
 
-def test_native_export(tmp_path):
+@pytest.mark.parametrize("routed", [False, True])
+def test_native_export(tmp_path, routed):
     net = tiny()
     net.source = tmp_path
-    writer = net.model.layers[1].attention.wo
+    layer = net.model.layers[1]
+    writer = layer.mlp.routed_output if routed else layer.attention.wo
     key = writer.native_key
     scale = key.replace(".weight", ".qscale_weight")
     original = writer.weight.clone()
     data = {
         key: original,
-        scale: torch.ones(32, 2),
+        scale: torch.ones(32, writer.in_features // 4),
         "packed": torch.arange(12, dtype=torch.uint8),
     }
     save_file(data, tmp_path / "test.safetensors")
@@ -128,12 +138,10 @@ def test_native_export(tmp_path):
     saved = load_file(out / "test.safetensors")
     assert torch.equal(saved["packed"], data["packed"])
     assert torch.equal(saved[key], writer.weight)
-    assert saved[scale][0].tolist() == [2.0, 1.0]
+    assert saved[scale][0].tolist() == [2.0] + [1.0] * (writer.in_features // 4 - 1)
 
 
 def test_packed_gpu_and_delta_state():
-    import pytest
-
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         pytest.skip("requires BF16 CUDA")
     pytest.importorskip("triton")
@@ -206,9 +214,10 @@ def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
     with (
         layer.attention.wo.register_forward_hook(hook),
         layer.mlp.down_proj.register_forward_hook(hook),
+        layer.mlp.routed_output.register_forward_hook(hook),
     ):
         torch.testing.assert_close(run(), expected)
-    assert seen == [(2, 10)] * 2 + [(2, 1)] * 2
+    assert seen == [(2, 10)] * 3 + [(2, 1)] * 3
 
 
 def test_unembedding_keeps_fp32_logits():
@@ -265,6 +274,13 @@ def test_ffn_only_proposal_records_a_real_writer():
     assert set(mod.window_amounts(Parameters.from_dict(p.to_dict()))) == {1}
     p.right = 1
     assert set(mod.window_amounts(p)) == {1}
+    assert raven_ara.arms_for(mod, dict(center=2, left=0, right=0)) == ("raven", "attention")
+    assert raven_ara.arms_for(mod, dict(center=0, left=0, right=0)) == raven_ara.ARMS
+    assert "joint_combined" in raven_ara.arms_for(mod, p.to_dict())
+    p.ara = "routed"
+    p.left = 1
+    assert set(mod.window_amounts(p)) == {1}
+    p.left = 0
     p.ara = "combined"
     assert set(mod.window_amounts(p)) == {1, 2}
 
@@ -279,7 +295,7 @@ def test_native_peft_round_trip(tmp_path):
     edits = {}
     snapshots = {}
     rng = torch.Generator().manual_seed(123)
-    for rank, module in enumerate((layer.attention.wo, layer.mlp.down_proj), 1):
+    for rank, module in enumerate((layer.attention.wo, layer.mlp.down_proj, layer.mlp.routed_output), 1):
         snapshots[module.weight] = module.weight.clone()
         edits[rank] = NS(
             module=module,
@@ -300,3 +316,46 @@ def test_native_peft_round_trip(tmp_path):
         w.copy_(orig)
     loaded = PeftModel.from_pretrained(net, str(tmp_path))
     torch.testing.assert_close(loaded(input_ids=ids, attention_mask=mask), expected)
+
+
+def test_routed_calibration_and_joint_fit(monkeypatch):
+    from heretic.raven_architectures import nemochonk_model
+    from heretic.modifiers.raven_search import Settings
+
+    net = tiny()
+    ids = torch.arange(24).view(4, 6)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    expected = net(ids, mask)
+    monkeypatch.setattr(nemochonk_model, "PREFILL_TOKENS", 5)
+    torch.testing.assert_close(net(ids, mask), expected)
+    model = backend.RavenModel(NS(batch_size=4), net, NS(eos_token_id=1))
+    model._inputs = lambda prompts: {"input_ids": ids, "attention_mask": mask}
+    cal = raven_ara.Calibration(model, model.writers)
+    assert set(cal.routed) == {1}
+    assert cal.routed[1].native_key == "layers.2.routed_expert_up_proj.weight"
+    prompts = list(range(4))
+    for group in ("good", "bad", "validation", "preservation"):
+        sites = [-2, -1] if group == "preservation" else None
+        with cal.collect(model, prompts, group, 4, offsets=sites):
+            x, r, _ = raven.capture(model, model.writers, prompts, streams=sites is None, input_offsets=sites)
+        cal.attention(group, x, 4, r)
+    cal = raven_ara.Calibration(model, model.writers, cal.tensors)
+    assert cal.inputs("routed", "preservation", 1).shape == (4, 2, 64)
+    basis = torch.eye(32)[:, :2]
+    native = torch.eye(8)[:2]
+    for arm, kinds in (
+        ("routed", ["routed"]),
+        ("joint_ffn", ["ffn", "routed"]),
+        ("joint_combined", ["attention", "ffn", "routed"]),
+        ("combined", ["attention", "ffn"]),
+    ):
+        params = NS(ara=arm, ridge=0.1, local_fraction=0.0)
+        writes = list(cal.refine(1, model.writers[1], basis, native, params,
+                                 Settings(ara=True, ara_column_fraction=1.0), sites=1))
+        assert [w.kind for w in writes] == kinds
+        assert all(w.coeff.norm() > 0 for w in writes)
+        responses = [cal.measure(w, native, 1., w.module.weight + basis @ w.coeff, True)
+                     for w in writes]
+        if len(writes) > 1:
+            cal.measure_joint(writes, responses, cal.requested(writes[0], native, 1.))
+            assert len(writes[0].diagnostics["joint_gain"]) == len(prompts)

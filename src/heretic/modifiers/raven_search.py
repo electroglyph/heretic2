@@ -1818,7 +1818,7 @@ class RavenSearch(Raven):
             )
             if self.settings.local_fractions
             else 0.0,
-            trial.suggest_categorical("ara", raven_ara.ARMS)
+            trial.suggest_categorical("ara", raven_ara.arms_for(self))
             if self.settings.ara
             else "raven",
             *raven_options.suggest(self.settings, trial),
@@ -1830,12 +1830,13 @@ class RavenSearch(Raven):
             getattr(trial, "user_attrs", {}).get("allocation", ""),
         )
 
-        if params.ara == "ffn" and not params.companion and not params.allocation:
+        if params.ara in ("ffn", "joint_ffn", "routed") and not params.companion and not params.allocation:
+            eligible = self.ara.routed if params.ara == "routed" else self.ara.ffn
             # Preserve the proposed span when possible. Record the effective
             # center so a mixer-only proposal cannot score the stock model.
             if not any(params.center - params.left <= i <= params.center + params.right
-                       for i in self.ara.ffn):
-                params.center = min(self.ara.ffn, key=lambda i: abs(i - center))
+                       for i in eligible):
+                params.center = min(eligible, key=lambda i: abs(i - center))
         return params
 
     def _boost_weights(self, p, weights):
@@ -1864,8 +1865,9 @@ class RavenSearch(Raven):
         indices = [
             i for i in self.modules if p.center - p.left <= i <= p.center + p.right
         ]
-        if p.ara == "ffn" and getattr(self, "ara", None) is not None:
-            indices = [i for i in indices if i in self.ara.ffn]
+        if p.ara in ("ffn", "joint_ffn", "routed") and getattr(self, "ara", None) is not None:
+            eligible = self.ara.routed if p.ara == "routed" else self.ara.ffn
+            indices = [i for i in indices if i in eligible]
         if not self.settings.screen_windows:
             weights = {i: p.amplitude(i) for i in indices}
             factors = self._boost_weights(p, weights)
@@ -1936,7 +1938,7 @@ class RavenSearch(Raven):
         self.preservation = p.preservation
         shared = self.bases[p.source][:, : p.rank]
         self.basis = shared
-        if p.ara not in raven_ara.ARMS or (p.ara != "raven" and not self.settings.ara):
+        if p.ara not in raven_ara.arms_for(self) or (p.ara != "raven" and not self.settings.ara):
             raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
@@ -2027,11 +2029,11 @@ class RavenSearch(Raven):
                     self.requested_amounts[i] = amount
                     self.amounts[i] = min(amount, self.edit_cap / ratio)
                     slots = [
-                        i if w.kind == "attention" else i + self.ara.offset
+                        i if w.kind == "attention" else i + self.ara.offset * (2 if w.kind == "routed" else 1)
                         for w in writes
                     ]
                     self.edits.update(zip(slots, writes, strict=True))
-                    if len(writes) == 2 and self.settings.screen_windows:
+                    if len(writes) > 1 and self.settings.screen_windows:
                         requested = self.ara.requested(
                             writes[0], coeff, self.amounts[i]
                         )
@@ -2577,7 +2579,7 @@ class RavenSearch(Raven):
 
         def leaders():
             selected = []
-            for arm in raven_ara.ARMS:
+            for arm in raven_ara.arms_for(self):
                 group = (r for r in rows if r["parameters"].get("ara", "raven") == arm)
                 leader = raven_ara.best_eligible(group, limit)
                 if leader is not None:
@@ -2686,7 +2688,7 @@ class RavenSearch(Raven):
                     break
             if self.settings.explore_strength:
                 for parent, params in raven_options.strength_sequence(
-                    rows, 2 * len(raven_ara.ARMS), max_kld
+                    rows, 2 * len(raven_ara.arms_for(self)), max_kld
                 ):
                     yield (
                         "strength_control",

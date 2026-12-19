@@ -247,7 +247,8 @@ class FeedForward(nn.Module):
         self.bias = read(prefix + "router_biases").float()
         self.down = read(prefix + "routed_expert_down_proj.weight")
         self.post_norm = read(prefix + "routed_expert_norm.weight")
-        self.up_routed = read(prefix + "routed_expert_up_proj.weight")
+        key = prefix + "routed_expert_up_proj.weight"
+        self.routed_output = linear(read(key), key)
         values = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
         self.lut = self.gate.new_tensor(values + [-v for v in values])
         self.experts = []
@@ -286,11 +287,13 @@ class FeedForward(nn.Module):
             return shared
         hidden = norm(self.reader.to(before) @ before, self.pre_norm, self.eps)
         hidden = hidden.flatten(0, 1)
-        flat = shared.view(-1, shared.size(-1))
+        # Keep expert workspaces bounded, but expose one batch-shaped input
+        # to Raven's projection hooks, even across prefill chunk boundaries.
+        latent = hidden.new_empty(len(hidden), self.down.size(0))
         for start in range(0, len(hidden), PREFILL_TOKENS):
             end = start + PREFILL_TOKENS
-            flat[start:end].add_(self.route(hidden[start:end]))
-        return shared
+            latent[start:end] = self.route(hidden[start:end])
+        return shared.add_(self.routed_output(latent.view(*x.shape[:2], -1)))
 
     def route(self, hidden):
         scores = F.linear(hidden.float(), self.gate).sigmoid()
@@ -311,8 +314,7 @@ class FeedForward(nn.Module):
                 w1, w2 = [unpack(w[e], s[e], self.lut).to(z) for w, s in self.experts]
                 y[loc] = F.linear(self.activate(F.linear(z[loc // top], w1)), w2)
         result = (y.view(*ids.shape, -1).float() * mix[..., None]).sum(1)
-        out = F.linear(norm(result.to(z), self.post_norm, self.eps), self.up_routed)
-        return out
+        return norm(result.to(z), self.post_norm, self.eps)
 
 
 class Block(nn.Module):

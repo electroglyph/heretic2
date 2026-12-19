@@ -8,6 +8,23 @@ from dataclasses import dataclass, replace
 import torch
 
 ARMS = ("raven", "attention", "ffn", "combined")
+ROUTED_ARMS = ("routed", "joint_ffn", "joint_combined")
+
+
+def arms_for(modifier, params=None):
+    """Keep the sampler space stable, but only compare writers present in a fixed span."""
+    cal = getattr(modifier, "ara", None)
+    routed = getattr(cal, "routed", None)
+    arms = ARMS + ROUTED_ARMS if routed else ARMS
+    if params is None or not getattr(cal, "ffn", None):
+        return arms
+    start = params["center"] - params["left"]
+    end = params["center"] + params["right"]
+    if not any(start <= i <= end for i in cal.ffn):
+        return ("raven", "attention")
+    if routed and not any(start <= i <= end for i in routed):
+        return ARMS
+    return arms
 
 
 @dataclass
@@ -119,6 +136,13 @@ class Calibration:
             i: _ffn(layers[i], w) for i, w in modules.items()
             if not getattr(layers[i], "raven_no_ffn", False)
         }
+        self.routed = {
+            i: writer for i in self.ffn
+            if (writer := getattr(getattr(layers[i], "mlp", None), "routed_output", None)) is not None
+        }
+        # A pre-routed checkpoint must keep its original sampler and writer set.
+        if tensors is not None and not any(k.startswith("ara.routed.") for k in tensors):
+            self.routed.clear()
         self.offset = len(layers)
         self.packed = hasattr(next(iter(modules.values())), "matrix")
         self.gates = {}
@@ -186,6 +210,13 @@ class Calibration:
                         lambda m, args, save=record: save(args[0])
                     )
                 )
+                if i in self.routed:
+                    save_routed = recorder(i, "routed")
+                    stack.enter_context(
+                        self.routed[i].register_forward_pre_hook(
+                            lambda m, args, save=save_routed: save(args[0])
+                        )
+                    )
                 if i in self.gates:
                     record = recorder(i, "gate")
                     stack.enter_context(
@@ -221,6 +252,11 @@ class Calibration:
                         torch.nn.functional.normalize(opening, dim=-1)
                     )
             self._store("ffn", group, i, x)
+            if i in self.routed:
+                routed = torch.cat(rows[i, "routed"])
+                if i in self.connections:
+                    routed = routed * length
+                self._store("routed", group, i, routed)
 
     def _store(self, kind, group, i, x):
         if x.ndim == 3 and group != "preservation":
@@ -297,6 +333,10 @@ class Calibration:
     def prepare(self):
         for i, writer in self.ffn.items():
             for group in ("good", "bad"):
+                if i in self.routed and self.inputs("routed", group, i).shape != (
+                    len(self.inputs("attention", group, i)), self.routed[i].in_features
+                ):
+                    raise ValueError("Mismatched routed calibration rows")
                 if len(self.inputs("ffn", group, i)) != len(
                     self.inputs("attention", group, i)
                 ):
@@ -322,7 +362,7 @@ class Calibration:
 
     def goal(self, kind, group, i, coeff):
         target = self.inputs("attention", group, i) @ coeff.T
-        if kind == "ffn" and i in self.connections:
+        if kind != "attention" and i in self.connections:
             target *= self.tensors[f"ara.transfer.{group}.{i}"]
         return target
 
@@ -331,9 +371,17 @@ class Calibration:
     ):
         # Match the live Raven request, including local components, selective
         # protection and parallel stream allocation. Never read scoring rows.
-        kinds = ("attention", "ffn") if params.ara == "combined" else (params.ara,)
-        if params.ara == "combined" and i not in self.ffn:
-            kinds = ("attention",)
+        modules = {
+            "attention": attention,
+            "ffn": self.ffn.get(i),
+            "routed": self.routed.get(i),
+        }
+        requested = {
+            "combined": ("attention", "ffn"),
+            "joint_ffn": ("ffn", "routed"),
+            "joint_combined": ("attention", "ffn", "routed"),
+        }.get(params.ara, (params.ara,))
+        kinds = [k for k in requested if modules[k] is not None]
         blocks = []
         initial = coeff
         projectors = {}
@@ -347,7 +395,7 @@ class Calibration:
 
             projections = partial(projector, self)
         for kind in kinds:
-            module = attention if kind == "attention" else self.ffn[i]
+            module = modules[kind]
             good = self.references(kind, i, sites)
             bad = self.inputs(kind, "bad", i)
             target = self.goal(kind, "bad", i, coeff)
@@ -381,9 +429,15 @@ class Calibration:
                     initial = project(coeff)
             blocks.append((kind, module, norm, good, bad, columns))
 
-        if len(blocks) == 2:
-            mixes = self.mixes("bad", i)
-            target = self.goal("attention", "bad", i, coeff)
+        if len(blocks) > 1:
+            # Both FFN branches enter the same stream connection. For FFN-only
+            # fits the goal is already projected onto that connection.
+            mixes = self.mixes("bad", i) if kinds[0] == "attention" else None
+            if mixes is not None:
+                mixes = (mixes[0],) + (mixes[1],) * (len(blocks) - 1)
+            target = self.goal(kinds[0], "bad", i, coeff)
+            if kinds[0] != "attention":
+                initial = coeff.new_zeros(len(coeff), blocks[0][3].size(1))
             fits = joint_columns(
                 [(g, b, c) for _, _, _, g, b, c in blocks],
                 target,
@@ -414,7 +468,7 @@ class Calibration:
             # A dense post-fit correction would violate an explicit column
             # projection or change a constrained local-axis energy fraction.
             preservation = getattr(params, "preservation", "native")
-            combined = params.ara == "combined"
+            combined = len(blocks) > 1
             if (
                 kind == "attention"
                 and getattr(settings, "ara_reference_correction", True)
@@ -460,6 +514,9 @@ class Calibration:
 
     def requested(self, attention, native, amount):
         i = attention.layer
+        if attention.kind != "attention":
+            goal = self.goal(attention.kind, "validation", i, native)
+            return (goal @ attention.basis.T) * amount
         x = (
             attention.module.probes
             if self.packed
@@ -484,10 +541,11 @@ class Calibration:
     def measure_joint(self, writes, responses, requested):
         mixes = self.mixes("validation", writes[0].layer)
         if mixes is not None:
-            responses = [expand(x, m) for x, m in zip(responses, mixes, strict=True)]
-            requested = expand(requested, mixes[0])
+            directions = [mixes[0 if w.kind == "attention" else 1] for w in writes]
+            responses = [expand(x, m) for x, m in zip(responses, directions, strict=True)]
+            requested = expand(requested, directions[0])
         stats = writes[0].diagnostics
-        record_response(stats, "joint", responses[0] + responses[1], requested)
+        record_response(stats, "joint", sum(responses), requested)
         # Leaving both matrices unchanged delivers zero displacement.
         stats["stock_rmse"] = requested.square().mean(1).sqrt().tolist()
 
@@ -506,7 +564,7 @@ def expand(x, mix):
 def joint_columns(
     blocks, target, mixes, ridge, iterations, coeff, *, local_fraction=0.0
 ):
-    """Fit both maps against one displacement. Penalize leakage separately
+    """Fit all maps against one displacement. Penalize leakage separately
     so the solution cannot depend on cancellation on protected examples.
     """
     good = [g[:, c] for g, _, c in blocks]
@@ -521,7 +579,8 @@ def joint_columns(
         * ridge
     )
     start = torch.cat(
-        (coeff[:, blocks[0][2]], coeff.new_zeros(len(coeff), bad[1].size(1))), 1
+        [coeff[:, blocks[0][2]], *(coeff.new_zeros(len(coeff), b.size(1)) for b in bad[1:])],
+        1,
     )
     if mixes is not None:
         # Keep a row per stream. The FFN inputs already include gate and injection norm.
@@ -655,7 +714,7 @@ def refine_columns(
         return out, stats
 
 
-def paired_arm(rows, limit, attempted=()):
+def paired_arm(rows, limit, attempted=(), modifier=None):
     """Finish a matched set before moving to another measured Raven parent."""
     native = [r for r in rows if r["parameters"].get("ara", "raven") == "raven"]
 
@@ -691,7 +750,7 @@ def paired_arm(rows, limit, attempted=()):
         )
 
     for r in sorted(native, key=priority):
-        for arm in ARMS[1:]:
+        for arm in arms_for(modifier, r["parameters"])[1:]:
             if arm not in seen[key(r)] and (r["trial"], arm) not in attempted:
                 return r, arm
 
@@ -837,7 +896,7 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         "adaptive_phase" in r for r in rows
     ):
         return False
-    pair = paired_arm(rows, limit)
+    pair = paired_arm(rows, limit, modifier=modifier)
     if not pair:
         return False
     parent, arm = pair
@@ -861,7 +920,7 @@ def adaptive_controls(modifier, rows, candidates, limit):
     for candidate in candidates:
         yield candidate
         if modifier.settings.ara and rows:
-            pair = paired_arm(rows, limit, attempted)
+            pair = paired_arm(rows, limit, attempted, modifier)
             if pair:
                 parent, arm = pair
                 attempted.add((parent["trial"], arm))
@@ -904,7 +963,7 @@ def strength_controls(modifier, seeds, limit):
         }
         for measured in sorted(paired):
             strength = min(8.0, p.strength * math.sqrt(kl / measured))
-            for arm in ARMS:
+            for arm in arms_for(modifier):
                 yield (
                     "ara_strength",
                     parent["trial"],
@@ -920,7 +979,8 @@ def independent_search(modifier, rows, limit, budget):
     Reconstruct from completed rows for both Optuna resume and the in-memory
     search. Duplicate parameters or rounded writes consume no slot.
     """
-    slots = len(ARMS) + 1
+    arms = arms_for(modifier)
+    slots = len(arms) + 1
     per_writer = None if budget is None else max(1, budget // slots)
 
     def order(row):
@@ -932,7 +992,7 @@ def independent_search(modifier, rows, limit, budget):
         )
 
     def proposals():
-        histories = {arm: [] for arm in ARMS}
+        histories = {arm: [] for arm in arms}
         shared = []
         for row in rows:
             if row["phase"] in (
@@ -1001,7 +1061,7 @@ def independent_search(modifier, rows, limit, budget):
                 leaders.setdefault(row["parameters"].get("ara", "raven"), row)
             for row in leaders.values():
                 p = modifier.parameters_class.from_dict(row["parameters"])
-                for other in dict.fromkeys((*leaders, *ARMS)):
+                for other in dict.fromkeys((*leaders, *arms)):
                     if other != p.ara:
                         yield "ara_transfer", row["trial"], replace(p, ara=other)
 
@@ -1021,10 +1081,10 @@ def independent_search(modifier, rows, limit, budget):
             return
 
 
-def holdout_controls(params, projection=None):
+def holdout_controls(params, projection=None, *, arms=ARMS):
     """Compare writer choices after selection, keeping the winning projection fixed."""
     controls = {}
-    for arm in ARMS:
+    for arm in arms:
         if arm == params["ara"]:
             continue
         candidate = dict(params, ara=arm)

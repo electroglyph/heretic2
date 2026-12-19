@@ -1667,11 +1667,12 @@ def test_stream_probes_follow_layout_and_prompt_scores(layers):
 
 
 @pytest.mark.parametrize("model_type", [Hybrid, ParallelHybrid])
+@pytest.mark.parametrize("routed", [False, True])
 @torch.inference_mode()
-def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
+def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch, routed):
     from dataclasses import replace
 
-    from heretic.modifiers.raven_ara import ARMS, Calibration
+    from heretic.modifiers.raven_ara import arms_for, Calibration
     from heretic.modifiers.raven_options import edit_norm
 
     ctx = model_type()
@@ -1680,11 +1681,16 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
         w = torch.nn.Linear(2, 2, bias=False)
         w.weight.copy_(torch.eye(2))
         layer.mlp = SimpleNamespace(shared_experts=SimpleNamespace(down_proj=w))
+        if routed:
+            layer.mlp.routed_output = torch.nn.Linear(2, 2, bias=False)
+            layer.mlp.routed_output.weight.copy_(torch.eye(2))
 
     def logits(prompts):
         idx = torch.tensor([int("harmful" in p.user) for p in prompts])
         for layer in ctx.layers:
             layer.mlp.shared_experts.down_proj(torch.eye(2)[idx][:, None])
+            if routed:
+                layer.mlp.routed_output(torch.eye(2)[idx][:, None])
         return forward(prompts)
 
     ctx.get_logits = logits
@@ -1693,14 +1699,15 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
     mod.settings.ara_examples = 4
     mod.init(ctx)
     native = mod.parameters_class.from_dict(mod.nominees[0]["parameters"])
-    for arm in ARMS:
+    for arm in arms_for(mod):
         p = replace(native, ara=arm)
         mod.modify_model(ctx, p)
-        expected = (
-            {"attention", "ffn"}
-            if arm == "combined"
-            else {"attention" if arm == "raven" else arm}
-        )
+        expected = {
+            "raven": {"attention"},
+            "combined": {"attention", "ffn"},
+            "joint_ffn": {"ffn", "routed"},
+            "joint_combined": {"attention", "ffn", "routed"},
+        }.get(arm, {arm})
         assert {w.kind for w in mod.edits.values()} == expected
         actual = sum(
             float((w.float() - old.float()).square().sum())
