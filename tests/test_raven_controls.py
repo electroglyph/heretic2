@@ -560,3 +560,48 @@ def test_projection_control_checks_requested_bytes_and_records_parent(duplicate)
     assert params == row["parameters"] and attrs["parent_trial"] == 1
     child = dict(row, parameters=params, projection=expected)
     record_comparison(child, row, attrs["changed_field"], model, {})
+
+
+def test_packed_window_control_keeps_full_request_and_skips_duplicate():
+    from functools import partial
+    from heretic.modifiers.raven_controls import schedule
+    from heretic.modifiers.raven_packed import initial_projection, methods
+
+    ridges = {"bounded_scales": .1, "scales": .1, "scales_ridge_0.001": .001}
+    projections = methods(ridges, row_hybrid=True)
+    assert initial_projection(projections) == "probe_reconstruct"
+    assert "row_hybrid" not in methods(ridges)
+    assert "row_hybrid" in projections
+    p = Parameters(3, 1., 2, 3, 1, 2, .4, 1., 1., 1.).to_dict()
+    row = dict(
+        trial=1, phase="coverage", evidence_id="e", parameters=p,
+        projection="probe_fit", compliance_rate=.5, kl_divergence=.01,
+        adaptive_digest="original", hit_indices=[0],
+    )
+    attempts = []
+    def digest():
+        attempts.append(model.method)
+        return "original" if model.method == "probe_reconstruct" else "new"
+
+    model = SimpleNamespace(
+        parameters_class=Parameters, modify_model=lambda *_: None,
+        reset_model=lambda *_: None, _applied_digest=digest,
+    )
+    model._unique_probe = partial(RavenSearch._unique_probe, model)
+    queued = []
+    study = SimpleNamespace(
+        enqueue_trial=lambda params, user_attrs: queued.append((params, user_attrs))
+    )
+    schedule(
+        study, model, [row], "e", None, None, budget=1, interval=4, seed=1,
+        limit=.1, projections=projections,
+    )
+    assert attempts == ["probe_reconstruct", "row_hybrid"]
+    ((params, attrs),) = queued
+    assert params == dict(p, projection="row_hybrid")
+    assert attrs["origin"] == "window_projection"
+    assert attrs["parent_trial"] == row["trial"]
+    assert attrs["adaptive_digest"] == "new"
+    child = dict(row, projection="row_hybrid", kl_divergence=.007, hit_indices=[0, 1])
+    record_comparison(child, row, attrs["changed_field"], model, ridges)
+    assert child["added_hits"] == [1] and child["delta_kl"] == pytest.approx(-.003)

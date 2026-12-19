@@ -179,8 +179,8 @@ def record_comparison(row, parent, field, modifier, scale_projections=None):
             scale_projections is not None
             and not changed
             and not same_projection
-            and row["projection"] in methods(scale_projections)
-            and parent["projection"] in methods(scale_projections)
+            and row["projection"] in methods(scale_projections, row_hybrid=True)
+            and parent["projection"] in methods(scale_projections, row_hybrid=True)
         )
     if field in ("joint", "fixed_span", "writer_span", "ridge_rank"):
         matched = modifier.refinement_probes(
@@ -452,12 +452,12 @@ def schedule(
     ):
         return explore()
 
-    from .raven_packed import projection_control
+    from .raven_packed import projection_control, window_control
 
     ridges = {
         m: None
         for m in projections
-        if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid", "response_hybrid")
+        if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid", "response_hybrid", "row_hybrid")
     }
 
     def submit(params, user_attrs):
@@ -494,14 +494,14 @@ def schedule(
                 # Different methods can produce identical bytes on this parent.
                 # Try the remaining unmeasured methods before giving up the slot.
                 skipped.add(method)
-                control = projection_control(singles, ridges, limit, skipped=skipped)
+                control = projection_control(singles, ridges, limit, skipped=skipped, projections=projections)
                 if not control:
                     break
                 params, user_attrs = control
                 method = params["projection"]
             if proposal is None:
                 modifier.pending = None
-                if user_attrs.get("origin") == "pair_refinement":
+                if user_attrs.get("origin") in ("pair_refinement", "window_projection"):
                     return False
                 return explore()
             user_attrs = dict(
@@ -514,10 +514,20 @@ def schedule(
         plan = next(allocation_probes(modifier, ctx, same, limit), None)
         if plan:
             return submit(*plan)
-    if projections and 0 < n < budget and n % (4 * interval) in (1, 3 * interval + 1):
-        control = projection_control(singles, ridges, limit)
-        if control:
-            return submit(*control)
+    if projections and n and n % (4 * interval) in (1, 3 * interval + 1):
+        if n < budget:
+            control = projection_control(singles, ridges, limit, projections=projections)
+            if control:
+                return submit(*control)
+        for params, attrs in window_control(singles, projections, limit):
+            # The same packed bytes stay duplicates as this run grows.
+            key = (evidence_id, tuple(sorted(params.items())))
+            duplicates = vars(modifier).setdefault("_duplicate_windows", set())
+            if key in duplicates:
+                continue
+            if submit(params, attrs):
+                return
+            duplicates.add(key)
     if n and n % (4 * interval) == 2 * interval:
         for parent, params in pair_refinements(same, limit):
             attrs = dict(
@@ -1408,6 +1418,7 @@ def next_packed_probe(
     if len(rows) >= budget:
         return None
     from .raven_evaluation import selection_key
+    from .raven_packed import initial_projection
 
     def eligible(r):
         return r["kl_divergence"] < limit
@@ -1519,7 +1530,7 @@ def next_packed_probe(
             method = (
                 leader["projection"]
                 if leader and leader["compliance_rate"]
-                else "probe_fit"
+                else initial_projection(projections)
             )
             return dict(candidate["parameters"], projection=method), {
                 "phase": "window_seed" if not same else "window_scale",
@@ -1545,6 +1556,7 @@ def schedule_packed(
     clipped_fraction,
     score,
     next_probe,
+    projections=None,
 ):
     from heretic.modifiers.raven_ara import enqueue
 
@@ -1557,11 +1569,14 @@ def schedule_packed(
     n = len(rows)
     if n >= budget and (n - budget + 1) % interval:
         return
-    from heretic.modifiers.raven_packed import projection_control
+    from .raven_packed import initial_projection, methods, projection_control
 
+    if projections is None:
+        projections = methods(scale_ridges)
+    initial = initial_projection(projections)
     plan = None
     if n < budget and n % 2:
-        plan = projection_control(rows, scale_ridges, limit)
+        plan = projection_control(rows, scale_ridges, limit, projections=projections)
     # Interleave Raven's adaptive windows with packed projection experiments.
     if n >= budget:
         plan = paired_followup(
@@ -1585,7 +1600,7 @@ def schedule_packed(
             key=selection_key,
             default=None,
         )
-        projection = "probe_fit" if n < budget or not leader else leader["projection"]
+        projection = initial if n < budget or not leader else leader["projection"]
         proposal = modifier.next_adaptive_probe(
             ctx, history, limit, budget=budget, projection=projection
         )
@@ -1602,5 +1617,5 @@ def schedule_packed(
     if "input_fit" in params and not modifier.input_fit_limit(params["source"]):
         params.pop("input_fit")
     if attrs["phase"] != "coverage":
-        params.setdefault("projection", "probe_fit")
+        params.setdefault("projection", initial)
     study.enqueue_trial(params, user_attrs=attrs)

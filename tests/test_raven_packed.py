@@ -318,3 +318,46 @@ def test_response_hybrid_scheduled_after_ordinary_hybrid():
     params, attrs = projection_control(rows, ridges, .1)
     assert params == dict(source=1, projection="response_hybrid")
     assert attrs["parent_trial"] == 0
+
+
+def test_row_hybrid_replay_and_cap():
+    from heretic.modifiers.raven_packed import _round, _row_round
+
+    rng = torch.Generator().manual_seed(31)
+    rand = lambda *shape: torch.randn(*shape, generator=rng)
+    scales = rand(12, 4).abs().half().float()
+    codes = rand(12, 4, 128).round().clamp(-1, 1)
+    base = codes * scales[..., None]
+    delta = rand(*base.shape) * 0.04
+    x = rand(9, 512)
+    desired = delta.flatten(1) @ x.T
+    limit = base.norm() * 0.4
+    rounded, fallback = _row_round(codes, scales, base + delta, limit, 31, x, desired)
+    assert not fallback
+    def loss(t):
+        return (((t - codes) * scales[..., None]).flatten(1) @ x.T - desired).square().sum(1)
+
+    trials = [_round(codes, scales, base + delta, limit, 31 + 1000*i, False) for i in range(4)]
+    torch.testing.assert_close(loss(rounded), torch.stack(list(map(loss, trials))).amin(0))
+    writer = SimpleNamespace(matrix=SimpleNamespace(rotate=lambda x: x), examples=x, probes=rand(5, 512))
+    for cap in (0.4, 0.01):
+        args = writer, base, scales, delta, None, None, "row_hybrid", RIDGES, cap, 31
+        t, d, stats = project(*args)
+        t2, d2, _ = project(*args)
+        assert torch.equal(t, t2) and torch.equal(d, d2)
+        assert stats["selected"] == "row_hybrid"
+        assert (t * d[..., None] - base).norm() <= cap * base.norm()
+
+
+def test_row_round_falls_back_when_individually_best_rows_exceed_cap(monkeypatch):
+    from heretic.modifiers import raven_packed
+
+    base = torch.zeros(2, 1, 128)
+    a, b = base.clone(), base.clone()
+    a[0, 0, 0] = b[1, 0, 0] = 1
+    draws = iter((a, b, a, b))
+    monkeypatch.setattr(raven_packed, "_round", lambda *args: next(draws))
+    t, fallback = raven_packed._row_round(
+        base, torch.ones(2, 1), a+b, torch.tensor(1.), 0, torch.ones(1, 128), torch.ones(2, 1)
+    )
+    assert fallback and torch.equal(t, a)

@@ -15,9 +15,39 @@ def selectors(ridges):
     )
 
 
-def methods(ridges):
+def methods(ridges, *, row_hybrid=False):
     calibrated = ("response_hybrid",) if "bounded_scales" in ridges else ()
-    return (*selectors(ridges), *ridges, "stochastic", "hybrid", *calibrated)
+    extra = ("row_hybrid",) if row_hybrid else ()
+    return (*selectors(ridges), *ridges, "stochastic", "hybrid", *calibrated, *extra)
+
+
+def initial_projection(projections):
+    return "probe_reconstruct" if "probe_reconstruct" in projections else "probe_fit"
+
+
+def window_control(rows, projections, limit):
+    """Compare complete packed windows at fixed settings on the normal screen."""
+    from .raven_evaluation import selection_key
+
+    choices = ("probe_reconstruct", "row_hybrid", "probe_fit")
+    if not set(choices).issubset(projections):
+        return
+    seen = {(r["projection"], tuple(sorted(r["parameters"].items()))) for r in rows}
+    silent = silent_projections(rows)
+    for row in sorted(rows, key=selection_key):
+        if not row["compliance_rate"] or row["kl_divergence"] >= limit:
+            continue
+        p = row["parameters"]
+        if p.get("companion") or p.get("allocation") or row["projection"] not in choices:
+            continue
+        for method in choices:
+            key = method, tuple(sorted(p.items()))
+            if method not in silent and key not in seen:
+                seen.add(key)
+                yield dict(p, projection=method), dict(
+                    phase="matched", parent_trial=row["trial"],
+                    changed_field="projection", origin="window_projection",
+                )
 
 
 def transfer_error(gains):
@@ -59,14 +89,15 @@ def silent_projections(rows):
     }
 
 
-def projection_control(rows, ridges, limit, *, skipped=()):
+def projection_control(rows, ridges, limit, *, skipped=(), projections=None):
     """Compare each untested packing family on a measured native request."""
+    available = methods(ridges) if projections is None else projections
     observed = {r["projection"] for r in rows} | set(skipped)
     parents = [
         r
         for r in rows
         if r["parameters"].get("ara", "raven") == "raven"
-        and r["projection"] == "probe_fit"
+        and r["projection"] in selectors(ridges)
     ]
     if not parents:
         return
@@ -87,9 +118,12 @@ def projection_control(rows, ridges, limit, *, skipped=()):
         if len(chosen) == 1:
             observed.update(chosen)
     # Compare distinct mechanisms before repeating a ridge family.
-    controls = (*selectors(ridges)[1:], "hybrid", "response_hybrid", "stochastic", *ridges)
+    controls = (
+        "probe_reconstruct", "row_hybrid", "probe_fit",
+        "hybrid", "response_hybrid", "stochastic", *ridges,
+    )
     for method in controls:
-        if method not in methods(ridges):
+        if method not in available:
             continue
         if method not in observed:
             return dict(parent["parameters"], projection=method), {
@@ -118,6 +152,23 @@ def _round(codes, scales, target, limit, seed, nearest):
         drop = order[cost[order].cumsum(0) > limit.square()]
         rounded.flatten()[drop] = codes.flatten()[drop]
     return rounded
+
+
+def _row_round(codes, scales, target, limit, seed, x, desired):
+    """Choose trits on fit inputs only. Keep the first draw as a feasible fallback."""
+    best = None
+    for draw in range(4):
+        candidate = _round(codes, scales, target, limit, seed + 1000 * draw, False)
+        offset = (candidate - codes) * scales[..., None]
+        loss = (offset.flatten(1) @ x.T - desired).square().sum(1)
+        if best is None:
+            first = best = candidate
+            minimum = loss
+        else:
+            best = torch.where((loss < minimum)[:, None, None], candidate, best)
+            minimum = torch.minimum(loss, minimum)
+    fallback = bool(((best - codes) * scales[..., None]).norm() > limit)
+    return (first if fallback else best), fallback
 
 
 def bounded_fit(codes, scales, change, delta, limit):
@@ -288,6 +339,9 @@ def project(
     scale_fraction=1.0,
 ):
     """Evaluate candidate codes and binary16 scales. Encode only the selected pair."""
+    row_hybrid = method == "row_hybrid"
+    if row_hybrid:
+        method = "hybrid"
     if method == "response_hybrid":
         if scale_fraction != 1:
             raise ValueError("Invalid packed scale interpolation")
@@ -331,7 +385,11 @@ def project(
     for name in options:
         trits = codes
         if name in ("stochastic", "hybrid", "nearest"):
-            if rounded is None:
+            if row_hybrid:
+                rounded, hybrid_stats["row_fallback"] = _row_round(
+                    codes, scales, base + delta, 0.999 * limit, seed, x, desired
+                )
+            elif rounded is None:
                 rounded = _round(
                     codes, scales, base + delta, 0.999 * limit, seed, name == "nearest"
                 )
@@ -360,7 +418,7 @@ def project(
                 if name not in ridges or not 0 < scale_fraction < 1:
                     raise ValueError("Invalid packed scale interpolation")
                 d = torch.lerp(scales, d.float(), scale_fraction).half()
-            return trits, d, {"selected": name, **hybrid_stats}
+            return trits, d, {"selected": "row_hybrid" if row_hybrid else name, **hybrid_stats}
         actual = trits * d[..., None] - base
         predicted = probe @ actual.flatten(1).T
         if responses is not None:
