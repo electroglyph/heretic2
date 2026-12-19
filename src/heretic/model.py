@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import json
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
 from inspect import signature
+from pathlib import Path
 from typing import Any, TypeAlias, cast
 
 import torch
@@ -30,6 +32,7 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .raven_architectures.packed_moe import PackedMoE
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -58,7 +61,11 @@ def _adapt_hybrid_cache(model):
 
 def get_model_class(
     model: str,
-) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
+) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM] | type[PackedMoE]:
+    manifest = Path(model) / "pack.json"
+    if manifest.is_file() and json.loads(manifest.read_bytes()).get("format") == "pack-of-pups":
+        return PackedMoE
+
     configs = PretrainedConfig.get_config_dict(model)
 
     if any(("vision_config" in config) for config in configs):
