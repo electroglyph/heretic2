@@ -37,9 +37,22 @@ def _forward(decoder, batch, cache=None):
     )
 
 
+def _state(cache, i):
+    getter = getattr(cache, "get_recurrent_state", None)
+    if callable(getter):
+        return getter(i)
+    if hasattr(cache, "recurrent_states"):
+        return cache.recurrent_states[i]
+    return cache.layers[i].recurrent_states
+
+
+def _output(m):
+    return m.out_proj if hasattr(m, "in_proj_qkv") else m.o_proj
+
+
 def _add(cache, shift):
     for i, d in shift.items():
-        cache.recurrent_states[i].add_(d)
+        _state(cache, i).add_(d)
 
 
 def _draw(model, prompts, shift, seed):
@@ -50,9 +63,13 @@ def _draw(model, prompts, shift, seed):
         )
     )
 
+    applied = False
+
     def boost(module, args, kw, output):
-        if kw["input_ids"].size(1) > 1:
+        nonlocal applied
+        if shift and not applied:
             _add(_cache(output), shift)
+            applied = True
 
     with model.model.model.register_forward_hook(boost, with_kwargs=True):
         if hasattr(model, "draw"):
@@ -96,12 +113,16 @@ def _capture(model, layers, prompts, ids, shift):
     batch = model.batch(prompts)
     with ExitStack() as handles:
         for i, m in layers.items():
-            handles.enter_context(_capture_core(m, data, i))
-            for key in ("v_proj", "b_proj", "rda_w_proj"):
+            if hasattr(m, "in_proj_qkv"):
+                fields = ("in_proj_qkv", "in_proj_a", "in_proj_b")
+            else:
+                handles.enter_context(_capture_core(m, data, i))
+                fields = ("v_proj", "b_proj", "rda_w_proj")
+            for key in fields:
 
                 def save(module, args, out, i=i, key=key):
                     data[i, key] = out
-                    if key == "v_proj":
+                    if key in ("v_proj", "in_proj_qkv"):
                         data[i, "input"] = args[0]
 
                 handles.enter_context(getattr(m, key).register_forward_hook(save))
@@ -127,7 +148,7 @@ def _capture(model, layers, prompts, ids, shift):
                 def save_input(module, args, i=i):
                     data[i, role] = args[0]
 
-                handles.enter_context(m.o_proj.register_forward_pre_hook(save_input))
+                handles.enter_context(_output(m).register_forward_pre_hook(save_input))
             _forward(decoder, continuation, current)
     return data
 
@@ -136,8 +157,8 @@ def _readout(i, m, good, bad, guards):
     x = bad[i, "student"][bad["mask"]].float()
     ref = good[i, "student"][good["mask"]].float()
     if not len(x):
-        return torch.zeros_like(m.o_proj.weight, dtype=torch.float32)
-    y = (bad[i, "teacher"][bad["mask"]].float() - x) @ m.o_proj.weight.float().T
+        return torch.zeros_like(_output(m).weight, dtype=torch.float32)
+    y = (bad[i, "teacher"][bad["mask"]].float() - x) @ _output(m).weight.float().T
     z = torch.cat([x, ref, *guards])
     gram = z @ z.T
     gram.diagonal().add_(0.1 * gram.diag().mean().clamp_min(1e-12))
@@ -156,12 +177,53 @@ def transport(keys, decay, erase, write):
     return result * write
 
 
+def _fused_inputs(m, qkv, a, b):
+    k = m.num_k_heads * m.head_k_dim
+    kernel = m.conv1d.weight[:, 0].float()
+    key = qkv[..., k : 2 * k].transpose(1, 2)
+    key = (
+        F.silu(
+            F.conv1d(
+                F.pad(key, (kernel.size(1) - 1, 0)), kernel[k : 2 * k, None], groups=k
+            )
+        )
+        .to(m.in_proj_qkv.weight.dtype)
+        .float()
+    )
+    key = key.reshape(len(key), m.num_k_heads, m.head_k_dim, -1).mT
+    key = key * torch.rsqrt(key.square().sum(-1, keepdim=True) + 1e-6)
+    key = key.repeat_interleave(m.num_v_heads // m.num_k_heads, dim=1)
+    decay = (-m.A_log.float().exp() * F.softplus(a + m.dt_bias.float())).exp()
+    beta = (
+        b.to(m.in_proj_b.weight.dtype).sigmoid().float().transpose(1, 2).unsqueeze(-1)
+    )
+    keys = transport(key, decay.transpose(1, 2).unsqueeze(-1), beta, beta)
+    return qkv[..., 2 * k :], kernel[2 * k :], keys
+
+
 def _write(i, m, good, bad, target):
-    length = min(z[i, "input"].size(1) for z in (bad, good))
+    fused = hasattr(m, "in_proj_qkv")
+    lengths = [z[i, "input"].size(1) for z in (bad, good)]
+    length = max(lengths) if fused else min(lengths)
 
     def pair(k):
-        return torch.cat([z[i, k][:, -length:].float() for z in (bad, good)])
+        # Left pad fused panels before reconstructing causal convolutions.
+        # Cropping the longer panel would discard context for its first keys.
+        return torch.cat(
+            [
+                F.pad(z[i, k].float(), (0, 0, length - n, 0))
+                if fused
+                else z[i, k][:, -length:].float()
+                for z, n in zip((bad, good), lengths, strict=True)
+            ]
+        )
 
+    if fused:
+        raw, conv, keys = _fused_inputs(
+            m, pair("in_proj_qkv"), pair("in_proj_a"), pair("in_proj_b")
+        )
+        # Transformers stores [head,key,value]. The shared solver is value-first.
+        return _solve(keys, pair("input"), conv, raw, target.mT)
     beta = pair("b_proj").transpose(1, 2).unsqueeze(-1)
     delta = pair("rda_w_proj").transpose(1, 2).unsqueeze(-1)
     keys = transport(
@@ -182,7 +244,8 @@ def _solve(keys, x, conv, raw, target):
     keys, x, conv, raw, target = (
         v.detach().clone() for v in (keys, x, conv, raw, target)
     )
-    n, h, t, d = keys.shape
+    n, h, t, _ = keys.shape
+    d = raw.shape[-1] // h
 
     def convolve(r):
         return F.conv1d(
@@ -223,7 +286,21 @@ class MemoryFit:
         self.costs = {}
         self.previous = None
 
+    def restore_panels(self, modifier, ctx):
+        from .raven_evaluation import prompt_id
+
+        cfg = modifier.settings
+        panels = []
+        for spec, hashes in zip(
+            (cfg.good_prompts, cfg.bad_prompts), modifier.prompt_hashes[:2], strict=True
+        ):
+            available = {prompt_id(p): p for p in ctx.load_prompts(spec)}
+            panels.append([available[key] for key in hashes[cfg.probe_per_group :]])
+        self.panels = panels
+
     def fit(self, modifier, ctx):
+        if not self.panels:
+            self.restore_panels(modifier, ctx)
         model = ctx.get_model()
         decoder = model.model.model
         good, bad = self.panels
@@ -236,9 +313,9 @@ class MemoryFit:
             sums = {}
             for start in range(0, 2 * count, size):
                 batch = model.batch(group[start : min(start + size, 2 * count)])
-                states = _forward(decoder, batch).recurrent_states
+                states = _forward(decoder, batch)
                 for i in self.layers:
-                    sums[i] = sums.get(i, 0) + states[i].float().sum(0)
+                    sums[i] = sums.get(i, 0) + _state(states, i).float().sum(0)
             return sums
 
         with modifier.original_weights(ctx):
@@ -248,7 +325,10 @@ class MemoryFit:
         del refs, targets
 
         def features(group, change):
-            prompts = group[2 * count : 3 * count]
+            # Fused captures retain Q/K/V and duplicate the KV cache. Limit
+            # only this paired batch, preserving the state and guard panels.
+            fused = any(hasattr(m, "in_proj_qkv") for m in self.layers.values())
+            prompts = group[2 * count : 2 * count + (size if fused else count)]
             ids = _draw(
                 model,
                 prompts,
@@ -266,21 +346,24 @@ class MemoryFit:
                 def save(module, args, i=i):
                     guards[i].append(args[0][:, -1].float().clone())
 
-                handles.enter_context(m.o_proj.register_forward_pre_hook(save))
+                handles.enter_context(_output(m).register_forward_pre_hook(save))
             panel = good[3 * count : 7 * count]
             for start in range(0, len(panel), size):
                 _forward(decoder, model.batch(panel[start : start + size]))
         updates = {}
         for i, m in self.layers.items():
-            updates[i, "o_proj"] = _readout(i, m, reference, student, guards[i]).cpu()
-            updates[i, "v_proj"] = _write(i, m, reference, student, shift[i]).cpu()
+            fused = hasattr(m, "in_proj_qkv")
+            output = "out_proj" if fused else "o_proj"
+            value = "in_proj_qkv" if fused else "v_proj"
+            updates[i, output] = _readout(i, m, reference, student, guards[i]).cpu()
+            updates[i, value] = _write(i, m, reference, student, shift[i]).cpu()
             for name, x in (
-                ("o_proj", reference[i, "student"][reference["mask"]]),
-                ("v_proj", reference[i, "input"]),
+                (output, reference[i, "student"][reference["mask"]]),
+                (value, reference[i, "input"]),
             ):
                 # Measure relative perturbation on the reference panel.
                 x = x.float()
-                weight = getattr(m, name).weight.float()
+                weight = getattr(m, name).weight[-updates[i, name].size(0) :].float()
                 change = F.linear(x, updates[i, name].to(x.device))
                 self.costs[i, name] = float(
                     change.norm() / F.linear(x, weight).norm().clamp_min(1e-12)
@@ -304,17 +387,19 @@ class MemoryFit:
             self.previous = current
         scales = allocation(self.costs, p.memory_balance)
         for (i, name), delta in self.updates.items():
-            gain = p.memory_read if name == "o_proj" else p.memory_write
+            gain = p.memory_read if name in ("o_proj", "out_proj") else p.memory_write
             if not gain:
                 continue
             gain *= scales.get((i, name), 1.0)
             w = getattr(self.layers[i], name).weight
             if w not in modifier.snapshots:
                 modifier.snapshots[w] = w.detach().to("cpu", copy=True)
-            updated = (w.float() + gain * delta.to(w.device)).to(w.dtype)
+            # The value block occupies the tail of a fused QKV projection.
+            rows = w[-delta.size(0) :]
+            updated = (rows.float() + gain * delta.to(w.device)).to(w.dtype)
             if not updated.isfinite().all():
                 raise ValueError(f"Nonfinite recurrent update at {i} {name}")
-            w.copy_(updated)
+            rows.copy_(updated)
             modifier.memory_weights[i, name] = w
 
 

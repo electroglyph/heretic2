@@ -355,3 +355,134 @@ def test_refinement_moves_toward_lower_drift_without_reusing_a_trial():
             (rows[1]["parameters"].get(field, 0) + rows[-1]["parameters"].get(field, 0))
             / 2
         )
+
+
+def test_restore_calibration_panels_by_identity():
+    from heretic.modifiers.raven_evaluation import prompt_id
+
+    examples = [NS(system="", user=str(i)) for i in range(12)]
+    groups = [examples[::2], examples[1::2]]
+    fit = MemoryFit({})
+    mod = NS(
+        settings=NS(good_prompts=0, bad_prompts=1, probe_per_group=2),
+        prompt_hashes=[[prompt_id(row) for row in group] for group in groups],
+    )
+    fit.restore_panels(mod, NS(load_prompts=lambda i: reversed(groups[i])))
+    assert fit.panels == [group[2:] for group in groups]
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+@torch.no_grad()
+def test_fused_delta_cache_and_weight_round_trip(tmp_path, multimodal):
+    from contextlib import nullcontext
+    from copy import deepcopy
+
+    from peft import PeftModel
+
+    from heretic.modifiers import raven_memory as rm
+    from heretic.modifiers.raven_artifacts import save_adapter
+
+    qwen = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    torch.manual_seed(19)
+    cfg = qwen.Qwen4MoeTextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=6,
+        linear_conv_kernel_dim=3,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=8,
+        ple_layer_ids=[],
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        indexer_head_dim=16,
+        indexer_num_heads=2,
+        pad_token_id=0,
+    )
+    cfg._attn_implementation = "eager"
+    if multimodal:
+        full = qwen.Qwen4MoeConfig(
+            text_config=cfg.to_dict(),
+            vision_config={
+                "depth": 1,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_heads": 2,
+                "out_hidden_size": 32,
+            },
+        )
+        full._attn_implementation = "eager"
+        model = qwen.Qwen4MoeForConditionalGeneration(full).eval()
+    else:
+        model = qwen.Qwen4MoeForCausalLM(cfg).eval()
+    stock = deepcopy(model)
+
+    def batch(prompts):
+        ids = torch.stack(prompts)
+        return {"input_ids": ids, "attention_mask": ids.ne(0).long()}
+
+    def generate(prompts, **kw):
+        assert kw["max_new_tokens"] == 250
+        inputs = batch(prompts)
+        return inputs, model.generate(**inputs, pad_token_id=0, **kw)
+
+    wrapper = NS(
+        batch=batch,
+        model=model,
+        generate=generate,
+        get_layers=lambda: getattr(model.model, "language_model", model.model).layers,
+        tokenizer=NS(eos_token_id=2, pad_token_id=0),
+    )
+    layers = delta_writers(wrapper)
+    assert list(layers) == [0]
+    m = layers[0]
+    good = list(torch.randint(1, 120, (7, 7)))
+    bad = list(torch.randint(1, 120, (7, 9)))
+    good[0][:2] = 0
+    data = rm._capture(wrapper, layers, good[:2], torch.stack(bad[:2]), {})
+    raw, conv, keys = rm._fused_inputs(
+        m, *(data[0, key] for key in ("in_proj_qkv", "in_proj_a", "in_proj_b"))
+    )
+    values = torch.nn.functional.silu(
+        torch.nn.functional.conv1d(
+            torch.nn.functional.pad(raw.transpose(1, 2), (2, 0)),
+            conv[:, None],
+            groups=24,
+        )
+    ).reshape(2, 4, 6, -1)
+    expected = rm._state(rm._forward(model.model, batch(good[:2])), 0)
+    torch.testing.assert_close(keys.mT @ values.mT, expected, atol=1e-7, rtol=1e-4)
+    fit = rm.MemoryFit(layers)
+    fit.panels = [good, bad]
+    mod = NS(
+        original_weights=lambda ctx: nullcontext(),
+        settings=NS(calibration_batch_size=2),
+        heretic_settings=NS(seed=1),
+        snapshots={},
+        memory_weights={},
+        edits={},
+    )
+    p = Parameters(
+        1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0, memory_read=0.5, memory_write=0.5
+    )
+    fit.apply(mod, NS(get_model=lambda: wrapper), p)
+    w = m.in_proj_qkv.weight
+    start = 2 * m.key_dim
+    assert torch.equal(w[:start], mod.snapshots[w][:start])
+    assert not torch.equal(w[start:], mod.snapshots[w][start:])
+    assert not torch.equal(m.out_proj.weight, mod.snapshots[m.out_proj.weight])
+    save_adapter(model, mod, tmp_path, "tiny", None)
+    loaded = PeftModel.from_pretrained(stock, tmp_path).eval()
+    inputs = batch(good[:2])
+    torch.testing.assert_close(loaded(**inputs).logits, model(**inputs).logits)
+    RavenSearch.reset_model(mod, None)
+    assert not mod.snapshots

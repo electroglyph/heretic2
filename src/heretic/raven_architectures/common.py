@@ -522,6 +522,20 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     modifier.norms = {int(i): v for i, v in info["norms"].items()}
     modifier.ridges, modifier.radius = info["ridges"], info["radius"]
     modifier.prompt_hashes = info["calibration_prompt_ids"]
+    if getattr(modifier.settings, "recurrent_edits", False):
+        from heretic.modifiers.raven_memory import MemoryFit
+        from .properties import delta_writers
+
+        layers = delta_writers(model)
+        modifier.memory_fit = (
+            MemoryFit(layers)
+            if layers
+            and all(
+                len(group) >= modifier.settings.probe_per_group + 3
+                for group in modifier.prompt_hashes[:2]
+            )
+            else None
+        )
     modifier.discovery = info["discovery"]
     modifier.startup_windows = modifier.discovery.get("startup_windows", [])
     modifier.normalized_sources = {

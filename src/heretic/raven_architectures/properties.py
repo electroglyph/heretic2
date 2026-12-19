@@ -256,10 +256,47 @@ def delta_writer(module):
         and conv.shape[0] == module.v_proj.out_features
         and getattr(module.v_conv1d, "bias", None) is None
         and module.b_proj.out_features > 0
-        and module.b_proj.in_features == module.rda_w_proj.in_features == module.v_proj.in_features
+        and module.b_proj.in_features
+        == module.rda_w_proj.in_features
+        == module.v_proj.in_features
         and module.b_proj.out_features == module.rda_w_proj.out_features
         and module.v_proj.out_features == module.o_proj.in_features
         and module.v_proj.out_features % module.b_proj.out_features == 0
+    )
+
+
+def fused_delta_writer(module):
+    """Grouped gated delta rule with contiguous Q, K, V and depthwise SiLU."""
+    if not all(
+        isinstance(getattr(module, name, None), nn.Linear)
+        for name in ("in_proj_qkv", "in_proj_a", "in_proj_b", "out_proj")
+    ):
+        return False
+    conv = getattr(module, "conv1d", None)
+    k = getattr(module, "num_k_heads", 0)
+    v = getattr(module, "num_v_heads", 0)
+    keys = k * getattr(module, "head_k_dim", 0)
+    values = v * getattr(module, "head_v_dim", 0)
+    width = keys * 2 + values
+    return (
+        keys > 0
+        and values > 0
+        and v % k == 0
+        and getattr(module, "activation", None) in ("silu", "swish")
+        and isinstance(conv, nn.Conv1d)
+        and conv.in_channels == conv.out_channels == conv.groups == width
+        and conv.bias is None
+        and conv.stride == conv.dilation == (1,)
+        and module.in_proj_qkv.out_features == width
+        and module.out_proj.in_features == values
+        and module.in_proj_a.out_features == module.in_proj_b.out_features == v
+        and module.in_proj_a.in_features
+        == module.in_proj_b.in_features
+        == module.in_proj_qkv.in_features
+        and all(
+            getattr(getattr(module, name, None), "shape", None) == (v,)
+            for name in ("A_log", "dt_bias")
+        )
     )
 
 
@@ -270,7 +307,7 @@ def delta_writers(model):
     for i, layer in enumerate(model.get_layers()):
         for name in ("self_attn", "linear_attn"):
             module = getattr(layer, name, None)
-            if delta_writer(module):
+            if delta_writer(module) or fused_delta_writer(module):
                 found[i] = module
                 break
     return found
