@@ -18,6 +18,8 @@ def arms_for(modifier, params=None):
     cal = getattr(modifier, "ara", None)
     routed = getattr(cal, "routed", None)
     arms = ARMS + ROUTED_ARMS if routed else ARMS
+    if getattr(cal, "ffn", None) == {}:
+        return ("raven", "attention")
     if params is None or not getattr(cal, "ffn", None):
         return arms
     start = params["center"] - params["left"]
@@ -89,25 +91,6 @@ def calibrated_correction(coeff, corrected, probes, count):
     return coeff + gain * delta, float(gain)
 
 
-def _ffn(block, attention):
-    if hasattr(attention, "matrix"):
-        return type(attention)(block.ffn_down)
-    mlp = getattr(block, "mlp", None)
-    for owner, name in (
-        (mlp, "down_proj"),
-        (getattr(mlp, "shared_expert", None), "down_proj"),
-        (getattr(mlp, "shared_experts", None), "down_proj"),
-        (getattr(block, "feed_forward", None), "w2"),
-        (getattr(block, "shared_mlp", None), "output_linear"),
-    ):
-        writer = getattr(owner, name, None)
-        if isinstance(writer, torch.nn.Linear) and not writer.weight.is_meta:
-            if writer.out_features != attention.out_features:
-                raise ValueError("FFN and attention output widths differ")
-            return writer
-    raise ValueError("ARA requires a resident dense or shared FFN down projection")
-
-
 def column_scores(method, good, bad, target, alignment, ridge):
     """Rank native input columns before the joint fit, using calibration only."""
     if method == "power":
@@ -134,29 +117,30 @@ def column_scores(method, good, bad, target, alignment, ridge):
 class Calibration:
     def __init__(self, model, modules, tensors=None):
         layers = model.get_layers()
-        self.ffn = {
-            i: _ffn(layers[i], w) for i, w in modules.items()
-            if not getattr(layers[i], "raven_no_ffn", False)
-        }
-        self.routed = {
-            i: writer for i in self.ffn
-            if (writer := getattr(getattr(layers[i], "mlp", None), "routed_output", None)) is not None
-        }
-        # A pre-routed checkpoint must keep its original sampler and writer set.
-        if tensors is not None and not any(k.startswith("ara.routed.") for k in tensors):
-            self.routed.clear()
+        from heretic.raven_architectures.properties import connection, feed_forward
+
         self.offset = len(layers)
         self.packed = hasattr(next(iter(modules.values())), "matrix")
-        self.gates = {}
-        self.connections = {}
-        for i in modules:
+        self.ffn, self.routed, self.gates, self.connections = {}, {}, {}, {}
+        self.indices = tuple(modules)
+        for i, attention in modules.items():
             layer = layers[i]
-            gate = getattr(getattr(layer, "mlp", None), "shared_expert_gate", None)
-            if gate is not None:
-                self.gates[i] = gate
-            for name, slot in (("mlp_hyper_connection", 2), ("mlp_hc", 0)):
-                if getattr(layer, name, None) is not None:
-                    self.connections[i] = getattr(layer, name), slot
+            if self.packed:
+                if not getattr(layer, "raven_no_ffn", False):
+                    self.ffn[i] = type(attention)(layer.ffn_down)
+                continue
+            spec = feed_forward(layer, attention)
+            if spec is None:
+                continue
+            self.ffn[i] = spec.output
+            if spec.gate is not None:
+                self.gates[i] = spec.gate
+            if spec.routed is not None and (
+                tensors is None or f"ara.routed.good.{i}" in tensors
+            ):
+                self.routed[i] = spec.routed
+            if mix := connection(layer, "mlp", i):
+                self.connections[i] = mix
         self.tensors = {
             k: v for k, v in (tensors or {}).items() if k.startswith("ara.")
         }
@@ -303,7 +287,7 @@ class Calibration:
                 group,
                 {
                     i: fit.get_slice(f"{group[0]}.x.{i}")[: len(batch)].float()
-                    for i in self.ffn
+                    for i in self.indices
                 },
                 len(batch),
             )
@@ -312,7 +296,7 @@ class Calibration:
                 model.logits(validation[j : j + size])
         self.attention(
             "validation",
-            {i: fit.get_tensor(f"p.x.{i}").float() for i in self.ffn},
+            {i: fit.get_tensor(f"p.x.{i}").float() for i in self.indices},
             len(validation),
         )
         if settings.preservation_prompts is not None:
@@ -326,7 +310,7 @@ class Calibration:
                 "preservation",
                 {
                     i: fit.get_slice(f"guard.{i}")[: len(batch)].float()
-                    for i in self.ffn
+                    for i in self.indices
                 },
                 len(batch),
             )

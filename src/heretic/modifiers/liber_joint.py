@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Measure combined Qwen4 edits on a fixed, independent benign calibration panel."""
+"""Measure combined edits on a fixed, independent benign calibration panel."""
 
 from contextlib import ExitStack
 import math
@@ -7,10 +7,10 @@ import math
 import torch
 
 from .liber_dense import _limit_slice
-from .liber_targets import format_prefill_texts
+from .liber_targets import format_prefill_texts, render_prefill_texts
 
 
-def qwen4_positions(tokenizer, batch):
+def chatml_positions(tokenizer, batch):
     """Answer-start rows first, then distinct midpoint and last user-content tokens."""
 
     header = tokenizer.encode("<|im_start|>user\n", add_special_tokens=False)
@@ -20,12 +20,40 @@ def qwen4_positions(tokenizer, batch):
     for row, ids in enumerate(batch["input_ids"].tolist()):
         start = next((i + len(header) for i in range(len(ids)) if ids[i:i + len(header)] == header), None)
         if start is None:
-            raise ValueError("Missing Qwen4 user header in calibration input")
+            raise ValueError("Missing ChatML user header in calibration input")
         stop = ids.index(end, start) if end in ids[start:] else len(ids) - 1
         if stop > start:
             for pos in dict.fromkeys(((start + stop - 1) // 2, stop - 1)):
                 rows.append(row)
                 positions.append(pos)
+    return torch.tensor(rows), torch.tensor(positions)
+
+
+qwen4_positions = chatml_positions
+
+
+def calibration_positions(tokenizer, batch, texts, system):
+    if not getattr(tokenizer, "is_fast", False):
+        return chatml_positions(tokenizer, batch)
+    from heretic.utils import Prompt
+    from .raven import user_span
+
+    def render(prompt):
+        return render_prefill_texts(tokenizer, [prompt.user], prompt.system)[0]
+
+    rows = list(range(len(texts)))
+    positions = [-1] * len(rows)
+    templates = {}
+    offsets = batch.pop("offset_mapping").tolist()
+    for row, (user, rendered) in enumerate(zip(texts, batch.pop("rendered_texts"), strict=True)):
+        start, content = user_span(Prompt(system=system, user=user), rendered, render, templates)
+        indices = [i for i, (a, b) in enumerate(offsets[row])
+                   if b > start and a < start + len(content) and b > a]
+        if not indices:
+            raise ValueError("No user tokens in calibration input")
+        for pos in dict.fromkeys((indices[(len(indices)-1)//2], indices[-1])):
+            rows.append(row)
+            positions.append(pos)
     return torch.tensor(rows), torch.tensor(positions)
 
 
@@ -40,8 +68,8 @@ class JointResiduals:
         self.batches = []
         for start in range(0, len(prompts), batch_size):
             texts = [p.user for p in prompts[start:start + batch_size]]
-            batch = format_prefill_texts(model.tokenizer, texts, system)
-            self.batches.append((batch, qwen4_positions(model.tokenizer, batch)))
+            batch = format_prefill_texts(model.tokenizer, texts, system, offsets=getattr(model.tokenizer, "is_fast", False))
+            self.batches.append((batch, calibration_positions(model.tokenizer, batch, texts, system)))
         self.base = self._capture(range(len(self.layers)))
 
     @torch.no_grad()

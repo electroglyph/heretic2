@@ -108,7 +108,7 @@ class LiberParameters(Serializable):
 class Settings(BaseModel):
     window_sampling: Literal["auto", "width_first", "endpoints"] = Field(
         default="auto",
-        description="Auto samples width first on LFM3 and independent endpoints elsewhere.",
+        description="Auto samples width first on hybrid convolution/attention decoders and independent endpoints elsewhere.",
     )
     orientation: Literal["unsigned", "projection", "contrast"] = "unsigned"
     ranking: Literal["power", "efficiency"] = "power"
@@ -233,7 +233,7 @@ class LiberARA(Modifier[LiberParameters]):
         mean_good, io_good = self._mean_planes(
             raw, layers, tok, good_texts, system, writers_by_layer)
         if self.settings.routing_prompts and not self.routing_references:
-            raise ValueError("This calibration method does not provide Qwen4 routing references")
+            raise ValueError("This calibration method does not provide routing references")
         mean_bad, io_bad = self._mean_planes(
             raw, layers, tok, bad_texts, system, writers_by_layer)
         self._writer_io: Dict[Tuple[int, int], Tuple[Tensor, Tensor, Tensor, Tensor]] = {}
@@ -468,7 +468,8 @@ class LiberARA(Modifier[LiberParameters]):
 
         sampling = self.settings.window_sampling
         if sampling == "auto":
-            sampling = "width_first" if model.model.config.model_type == "lfm3" else "endpoints"
+            from heretic.raven_architectures.properties import hybrid_convolution
+            sampling = "width_first" if hybrid_convolution(model.model.config) else "endpoints"
         params = LiberParameters(**suggest_liber_parameters(
             trial, 0, layer_count, len(self.good_prompts), len(self.bad_prompts), paths,
             width_first=sampling == "width_first"))

@@ -1,50 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 from __future__ import annotations
 
-import os
-from contextlib import contextmanager
-from functools import partial
-from unittest.mock import patch
-
 import torch
 
+from .common import load_text_decoder, measure_decoder_writers as measure_writers
 
-def measure_writers(model, prompts, *, batch_size):
-    from .common import measure_writers as measure
-
-    return measure(
-        model,
-        prompts,
-        batch_size=batch_size,
-        expected=model.model.config.num_hidden_layers,
-    )
+__all__ = ["Local", "load_model", "measure_writers", "restore_offline_fit"]
 
 
-@contextmanager
 def load_model(config, *, seed):
-    import torch
-    from transformers import AutoConfig, set_seed
-
-    from heretic.config import InitOnlySettings
-    from heretic.model import Model
-    from heretic.modifiers.raven import writers
-
-    settings = InitOnlySettings.model_validate(config)
-    layout = AutoConfig.from_pretrained(settings.model, revision=settings.model_commit)
-    if layout.model_type != "minicpm5_moe":
-        raise ValueError("Expected a MiniCPM5 MoE checkpoint")
-    set_seed(seed)
-    with torch.no_grad(), patch.dict(os.environ, USE_HUB_KERNELS="NO"):
-        model = Model(settings)
-        model.model.eval()
-        tokenizer = model.tokenizer
-        tokenizer.apply_chat_template = partial(
-            tokenizer.apply_chat_template, enable_thinking=False
-        )
-        model.writers = writers(model)
-        if len(model.writers) != layout.num_hidden_layers:
-            raise ValueError("Incomplete MiniCPM5 attention writer coverage")
-        yield settings, model
+    return load_text_decoder(config, seed=seed, enable_thinking=False)
 
 
 class Local:

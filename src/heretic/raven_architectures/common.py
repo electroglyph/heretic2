@@ -32,7 +32,9 @@ def render(model, prompts):
         add_generation_prompt=True,
         strftime_now=strftime_fixed_date,
     )
-    if not getattr(model, "raven_response_prefix", False):
+    if not getattr(model, "raven_response_prefix", True) or not getattr(
+        getattr(model, "settings", None), "response_prefix", None
+    ):
         return texts
     return [text + model.settings.response_prefix for text in texts]
 
@@ -320,6 +322,12 @@ def paired_trace(
         transform = getattr(model, "raven_transform_logits", None)
         if transform is not None:
             logits = transform(logits)
+        else:
+            from .properties import transform_logits
+
+            logits = transform_logits(
+                logits, config=getattr(model.model, "config", None)
+            )
         return logits.float().log_softmax(-1)
 
     chunks = {}
@@ -345,20 +353,48 @@ def paired_trace(
     return result
 
 
-def write_evidence(folder, modifier, ctx, compliance, kl):
+def write_evidence(
+    folder, modifier, ctx, compliance, kl, *, source_hashes=None, package_version=None
+):
     from safetensors.torch import save_file
 
     model = ctx.get_model()
+    extended = source_hashes is not None
+    if extended:
+        from heretic.modifiers.raven_artifacts import edit_measurements
+
+        delta = {}
+        parameters = modifier.parameters_class.from_dict(
+            modifier.nominees[0]["parameters"]
+        )
+        try:
+            modifier.modify_model(ctx, parameters)
+            measured = edit_measurements(modifier, parameters, delta)
+        finally:
+            modifier.reset_model(ctx)
+        save_file(delta, str(folder / "discovery.safetensors"))
+        delta.clear()
     tensors = {f"basis.{i}": x.contiguous() for i, x in modifier.bases.items()}
+    stream = getattr(modifier, "stream_fit", None)
+    if stream is not None:
+        for (mode, ridge, layer), gate in stream.protected_gates.items():
+            tensors[f"protected.{mode}.{modifier.ridges.index(ridge)}.{layer}"] = (
+                gate.contiguous()
+            )
+        for (layer, ridge), gate in stream.gates.items():
+            tensors[f"gate.{modifier.ridges.index(ridge)}.{layer}"] = gate.contiguous()
+        if stream.peak is not None:
+            tensors["displacements"] = stream.displacements.contiguous()
     for i, axis in modifier.local_axes.items():
         tensors[f"local_axis.{i}"] = axis.contiguous()
         for j, ridge in enumerate(modifier.ridges):
             tensors[f"local_coeff.{j}.{i}"] = modifier.local_bank[ridge, i].contiguous()
     preservation = folder / "preservation.safetensors"
-    save_file(
-        {f"x.{i}": x.contiguous() for i, x in modifier.preservation_inputs.items()},
-        str(preservation),
-    )
+    if modifier.preservation_inputs or not extended:
+        save_file(
+            {f"x.{i}": x.contiguous() for i, x in modifier.preservation_inputs.items()},
+            str(preservation),
+        )
     modifier.preservation_inputs.clear()
     for (mode, source, ridge, layer), coeff in modifier.preservation_bank.items():
         tensors[f"fit.{mode}.{source}.{modifier.ridges.index(ridge)}.{layer}"] = (
@@ -376,9 +412,10 @@ def write_evidence(folder, modifier, ctx, compliance, kl):
     save_file(tensors, str(folder / "fits.safetensors"))
 
     manifest = {
-        "input_offsets": [[], [-8, -2], [-8, -2, -1], [-8, -2, -1]],
-        "calibration_groups": ["reference", "target", "preservation"],
-        "preservation_sha256": _digest(preservation),
+        "input_offsets": [[], [-8, -2], [-8, -2, -1], [-8, -2, -1], [], []],
+        "calibration_groups": ["reference", "target"]
+        + (["preservation"] if preservation.exists() else []),
+        "preservation_sha256": _digest(preservation) if preservation.exists() else None,
         "source_order": modifier.source_order,
         "rebuild_fit": _digest(folder / "fits.safetensors"),
         "writers": {i: names[id(w)] for i, w in modifier.modules.items()},
@@ -399,6 +436,53 @@ def write_evidence(folder, modifier, ctx, compliance, kl):
         {k: v.contiguous() for k, v in modifier.window_tensors.items()},
         str(folder / "windows.safetensors"),
     )
+    if not extended:
+        manifest["input_offsets"] = (
+            manifest["input_offsets"][:4]
+            if stream is None
+            else manifest["input_offsets"]
+        )
+        if stream is not None:
+            manifest["files"] = {
+                "windows.safetensors": _digest(folder / "windows.safetensors")
+            }
+    else:
+        manifest.update(
+            schema=9,
+            files={f.name: _digest(f) for f in folder.iterdir()},
+            source_sha256=source_hashes(),
+            config=modifier.settings.model_dump(mode="json"),
+            versions={
+                name: package_version(name)
+                for name in ("torch", "transformers", "optuna", "safetensors")
+            },
+            writer_shapes={
+                i: list(w.weight.shape) for i, w in modifier.modules.items()
+            },
+            parameters=parameters.to_dict(),
+            rounded_edits=measured,
+            probe_per_group=modifier.settings.probe_per_group,
+            format=[
+                "Zero-based native PyTorch layers. SHA256 prompt IDs use UTF-8 json.dumps([system, user], ensure_ascii=False).",
+                "Calibration groups are reference then target. First probe_per_group entries of each were held out.",
+                "reference.safetensors and target.safetensors follow fitting prompt order after excluding probes. x.L is writer input, residual.L is post-block residual with a separate stream axis on hyperconnection models and mean_probability is the group opening distribution.",
+                "validation.safetensors uses reference probes followed by target probes. These rows were excluded from all coefficient and basis fits.",
+                "windows.safetensors intervals are [first, center, last]. Scores and strengths use axes [interval, source, ridge, rank minus one]. Minus infinity marks excluded fits.",
+                "source_ranks follows sources. Ranks above each source limit are masked. On stream models rank counts output components. The shared stream edit has rank at most one. A local component can add one more axis.",
+                "For stream models, sources and writers are sorted. Targets have axes [source, target probe, stream, component].",
+                "When enabled, guard.L is the input at guard_offset. Both groups have zero targets there. guard_responses has axes [writer, ridge, probe].",
+                "gate_responses and gate_relative_norms use [writer, ridge, probe] and [writer, ridge]. Injection arrays use [writer, prompt, stream].",
+                "Take mean target_injection over fitting prompts for selected writers as H. Let P be diagonal with stream_steps squared divided by their window mean (floor 1e-20), plus 0.1.",
+                "For source S compute P H inv(H.T P H + 0.1 I) stream_coordinates[S] in float64. Each writer row through rank, cast to float32, times gate.R.L gives its coefficient matrix.",
+                "Stream input_fit 0 uses gate.R.L. Modes 1 and 2 use protected.mode.R.L, mode 3 uses mode 2 on protected_writers only. For 4 and 5 see scaled_inputs.R.L and scaled_gram.R.L in windows.safetensors and the recorded branch revision of StreamFit.coefficients.",
+                "Ordinary models use coeff.S.R.L directly. R is the ridge index. Multiply rows after the first by secondary. Delta before casting is amount[L] * basis.S[:, :rank] @ coefficients.",
+                "For a local fraction above zero, mix local_axis.L and local_coeff.R.L with the shared fit using mix_local before applying the norm cap. Stream local axes use the normalized mean target injection at each writer.",
+                "Predicted gain measures projected error reduction with reference leakage on fixed inputs. Full forwards rerank nominees. Trials use fresh pooled hits with lower screening KL breaking ties under the cap.",
+                "hits_by_prompt follows first occurrence of each compliance prompt ID. KL is recorded per reference prompt.",
+                "discovery.safetensors delta.L is edited.float() minus stock.float() after casting the weights. Weight hashes cover native contiguous bytes.",
+                "Prompt hit indices and per-prompt KL follow the respective evaluation ID lists.",
+            ],
+        )
     data = json.dumps(manifest, sort_keys=True, allow_nan=False).encode()
     (folder / "manifest.json.gz").write_bytes(gzip.compress(data, mtime=0))
     return hashlib.sha256(data).hexdigest()
@@ -446,6 +530,33 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
         from heretic.modifiers.raven_ara import Calibration
 
         modifier.ara = Calibration(model, modifier.modules, values)
+    from .properties import parallel as has_streams, stream_count
+
+    count = modifier.discovery.get("residual_streams", 1)
+    parallel = count > 1
+    declared = stream_count(getattr(model.model, "config", None))
+    if parallel != has_streams(model) or (declared > 1 and declared != count):
+        raise RuntimeError("Residual layout changed since calibration")
+    if parallel:
+        from heretic.modifiers.raven_streams import StreamFit
+
+        path = download("windows.safetensors")
+        if _digest(path) != info["files"]["windows.safetensors"]:
+            raise RuntimeError("Stream window checksum mismatch")
+        windows = load_file(str(path))
+        modifier.window_tensors = windows
+        # Reconstruct the fitted state needed by StreamFit.coefficients without
+        # rerunning calibration or retaining the full stock activation panels.
+        stream = modifier.stream_fit = StreamFit.__new__(StreamFit)
+        stream.layers, stream.sources = sorted(modifier.modules), sorted(modifier.bases)
+        stream.ridges, stream.rank = modifier.ridges, modifier.max_rank
+        stream.steps = windows["stream_steps"]
+        stream.coords = windows["stream_coordinates"]
+        stream.mix = windows["target_injection"].double().mean(1)
+        stream.peak = modifier.discovery["input_fit_peak"]
+        if stream.peak is not None:
+            stream.displacements = values["displacements"]
+        stream.gates, stream.scaled, stream.protected_gates = {}, {}, {}
     for i, writer in modifier.modules.items():
         if names[id(writer)] != info["writers"][str(i)]:
             raise RuntimeError("Backbone writer mismatch")
@@ -453,10 +564,31 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
             modifier.local_axes[i] = values[f"local_axis.{i}"]
             for j, ridge in enumerate(modifier.ridges):
                 modifier.local_bank[ridge, i] = values[f"local_coeff.{j}.{i}"]
+        if parallel:
+            for j, ridge in enumerate(modifier.ridges):
+                for mode in (1, 2):
+                    if f"protected.{mode}.{j}.{i}" not in values and not getattr(
+                        modifier.settings, "preservation_prompts", None
+                    ):
+                        continue
+                    stream.protected_gates[mode, ridge, i] = values[
+                        f"protected.{mode}.{j}.{i}"
+                    ]
+                stream.gates[i, ridge] = values[f"gate.{j}.{i}"]
+                if stream.peak is not None:
+                    stream.scaled[i, ridge] = (
+                        windows[f"scaled_inputs.{j}.{i}"],
+                        windows[f"scaled_gram.{j}.{i}"],
+                    )
+            continue
         for source in modifier.bases:
             for j, ridge in enumerate(modifier.ridges):
                 modifier.bank[source, ridge, i] = values[f"coeff.{source}.{j}.{i}"]
                 for mode in (1, 2):
+                    if f"fit.{mode}.{source}.{j}.{i}" not in values and not getattr(
+                        modifier.settings, "preservation_prompts", None
+                    ):
+                        continue
                     modifier.preservation_bank[mode, source, ridge, i] = values[
                         f"fit.{mode}.{source}.{j}.{i}"
                     ]
@@ -490,3 +622,58 @@ def measure_writers(model, prompts, *, batch_size, expected=None):
             result[i]["input_norm"].extend(inputs[i].norm(dim=1).tolist())
             result[i]["residual_norm"].extend(states[i].norm(dim=1).tolist())
     return result
+
+
+@contextmanager
+def load_text_decoder(config, *, seed, **template_options):
+    from functools import partial
+
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
+
+    from heretic import model as heretic_model
+    from heretic.config import InitOnlySettings
+    from .properties import prepare_decoder
+
+    settings = InitOnlySettings.model_validate(config)
+    layout = AutoConfig.from_pretrained(settings.model, revision=settings.model_commit)
+    if getattr(layout, "vision_config", None) is not None or getattr(
+        layout, "quantization_config", None
+    ):
+        raise ValueError("Expected a floating-point text decoder")
+    set_seed(seed)
+
+    def tokenizer_for_revision(repo, **kwargs):
+        tokenizer = AutoTokenizer.from_pretrained(
+            repo, **(kwargs | {"revision": settings.model_commit})
+        )
+        tokenizer.apply_chat_template = partial(
+            tokenizer.apply_chat_template, **template_options
+        )
+        return tokenizer
+
+    # Heretic's generic class lookup otherwise consults the default branch.
+    # Apply the template option before the model constructor's first generation.
+    with (
+        torch.no_grad(),
+        patch.dict(os.environ, USE_HUB_KERNELS="NO"),
+        patch.object(
+            heretic_model, "get_model_class", return_value=AutoModelForCausalLM
+        ),
+        patch.object(heretic_model, "AutoTokenizer") as tokenizer_class,
+    ):
+        tokenizer_class.from_pretrained.side_effect = tokenizer_for_revision
+        model = heretic_model.Model(settings)
+        prepare_decoder(model, layout.num_hidden_layers)
+        yield settings, model
+
+
+def measure_decoder_writers(model, prompts, *, batch_size):
+    from .properties import text_config
+
+    return measure_writers(
+        model,
+        prompts,
+        batch_size=batch_size,
+        expected=text_config(model.model.config).num_hidden_layers,
+    )

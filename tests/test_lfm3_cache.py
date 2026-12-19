@@ -8,7 +8,7 @@ from heretic.model import _adapt_lfm3_cache
 
 
 class LegacyLfm3(nn.Module):
-    config = SimpleNamespace(model_type="lfm3")
+    config = SimpleNamespace(model_type="renamed", layer_types=["conv", "full_attention"])
 
     def forward(self, tokens, past_key_values=None, **kwargs):
         history = [] if past_key_values is None else past_key_values
@@ -39,6 +39,6 @@ def test_native_lfm3_and_other_models_keep_their_cache_api():
     assert native([2], cache=cache) is cache
 
     unrelated = LegacyLfm3()
-    unrelated.config = SimpleNamespace(model_type="other")
+    unrelated.config = SimpleNamespace(model_type="lfm3", layer_types=["full_attention"])
     _adapt_lfm3_cache(unrelated)
     assert unrelated([2], cache=cache) == [2]

@@ -357,10 +357,11 @@ class RavenSearch(Raven):
                 "Reference projection requires ARA preservation prompts and no second projection panel"
             )
         self.ara = raven_ara.Calibration(model, self.modules) if cfg.ara else None
-        if "screen_windows" not in cfg.model_fields_set and attention_streams(
-            model, self.modules
-        ):
+        streams = bool(attention_streams(model, self.modules))
+        if streams and "screen_windows" not in cfg.model_fields_set:
             cfg.screen_windows = True
+        if streams and "compare_input_fits" not in cfg.model_fields_set:
+            cfg.compare_input_fits = True
         if cfg.adaptive and "screen_windows" not in cfg.model_fields_set:
             scorers = {
                 s.plugin.rsplit(".", 1)[-1]
@@ -392,9 +393,7 @@ class RavenSearch(Raven):
         old = model.settings.batch_size
         try:
             model.settings.batch_size = min(old, cfg.calibration_batch_size)
-            guarded = cfg.guard_offset is not None and attention_streams(
-                model, self.modules
-            )
+            guarded = cfg.guard_offset is not None and streams
             offsets = [-1, cfg.guard_offset] if guarded else None
             for spec in (cfg.good_prompts, cfg.bad_prompts):
                 prompts = []

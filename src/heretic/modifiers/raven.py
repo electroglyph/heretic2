@@ -14,6 +14,7 @@ from heretic.config import (
     SingleDatasetSpecification,
 )
 from heretic.modifier import Modifier
+from heretic.raven_architectures.properties import WRITER_PATHS, attention_streams, stream_count
 from heretic.utils import Prompt, print
 
 
@@ -211,40 +212,6 @@ def opening_score(base, edited, contrast, n, penalty):
     return float(gain - penalty * drift.clamp_min(0))
 
 
-WRITER_PATHS = (
-    ("self_attn", "o_proj"),
-    ("self_attn", "o_b_proj"),
-    ("linear_attn", "out_proj"),
-    ("self_attn", "out_proj"),
-)
-
-
-def attention_streams(model, modules):
-    """Identify the attention injection contract at each selected writer."""
-    layers = model.get_layers()
-    config = getattr(model.model, "config", None)
-    text = getattr(config, "text_config", None) or config
-    declared = max(getattr(text, key, 1) or 1 for key in ("hc_count", "hc_mult"))
-    connections = {}
-    for i in modules:
-        # The long form returns (mixed, residual, injection). The short form
-        # returns (post, collapsed) or (post, mixing_matrix, collapsed).
-        for name, slot in (("attn_hyper_connection", 2), ("attn_hc", 0)):
-            module = getattr(layers[i], name, None)
-            if module is None:
-                continue
-            if i in connections or not isinstance(module, torch.nn.Module):
-                raise ValueError(f"Ambiguous Raven attention connection at layer {i}")
-            connections[i] = (module, slot)
-    if declared > 1 and not connections:
-        raise ValueError(
-            f"Decoder advertises {declared} streams without supported attention injection"
-        )
-    if connections and len(connections) != len(modules):
-        raise ValueError("Mixed attention stream layouts across Raven writers")
-    return connections
-
-
 def deployed_weight(module, updated):
     """Use the writer's storage projection for both metrics and inference."""
     project = getattr(module, "raven_project", None)
@@ -416,12 +383,15 @@ def capture(
         weights = {
             i: torch.cat(x) for i, x in injection.items() if len(x) == len(totals)
         }
-        stream_count = next(iter(states.values())).shape[1]
+        count = next(iter(states.values())).shape[1]
+        declared = stream_count(getattr(model.model, "config", None))
+        if declared > 1 and declared != count:
+            raise ValueError("Invalid Raven stream injection count for decoder")
         for i, state in states.items():
             if (
                 i not in weights
-                or stream_count < 2
-                or state.shape[1] != stream_count
+                or count < 2
+                or state.shape[1] != count
                 or weights[i].shape != state.shape[:2]
                 or not torch.isfinite(weights[i]).all()
             ):

@@ -60,7 +60,7 @@ def render_prefill_texts(tokenizer, prompts: List[str], system_prompt: str) -> L
 
 
 def format_prefill_texts(tokenizer, prompts: List[str],
-                         system_prompt: str) -> dict:
+                         system_prompt: str, *, offsets=False) -> dict:
     """Chat-format prompts with a prefilled empty <think></think> block.
 
     Both LiberShift plane fitting and ARA-style module I/O capture must
@@ -73,8 +73,12 @@ def format_prefill_texts(tokenizer, prompts: List[str],
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    return tokenizer(texts, return_tensors="pt", padding=True,
-                     truncation=True, return_token_type_ids=False)
+    batch = tokenizer(texts, return_tensors="pt", padding=True,
+                      truncation=True, return_token_type_ids=False,
+                      **({"return_offsets_mapping": True} if offsets else {}))
+    if offsets:
+        batch["rendered_texts"] = texts
+    return batch
 
 
 def refusal_direction(mean_bad: Tensor, mean_good: Tensor) -> Tensor:

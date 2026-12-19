@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local Qwen4 router preservation using frozen, unedited calibration activations."""
+"""Local hyperconnection router preservation using frozen, unedited calibration activations."""
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ def router_kl(delta, gain, weight, logp, probability):
     return (probability * (logp - (logp + shift).log_softmax(-1))).sum(-1).mean()
 
 
-class Qwen4Routing:
+class HyperconnectionRouting:
     """Collect the direct residual path to the next reachable router.
 
     Freeze RMS denominators, stream mixing, and intermediate branches at their
@@ -33,13 +33,23 @@ class Qwen4Routing:
     """
 
     def __init__(self, layers, writers):
+        from heretic.raven_architectures.properties import WRITER_PATHS, feed_forward
+
         self.layers = layers
         self.parts = {}
+        self.writers = {}
         for i, layer in enumerate(layers):
-            attn = getattr(layer, "linear_attn", None)
-            output = attn.out_proj if attn is not None else layer.self_attn.o_proj
-            if list(writers[i]) != [output, layer.mlp.shared_expert.down_proj]:
-                raise ValueError(f"Unexpected Qwen4 writer order at layer {i}")
+            outputs = [w for parent, child in WRITER_PATHS
+                       if (w := getattr(getattr(layer, parent, None), child, None)) is not None]
+            ffn = feed_forward(layer, outputs[0]) if len(outputs) == 1 else None
+            hc = getattr(layer, "mlp_hyper_connection", None)
+            if (ffn is None or ffn.gate is None or
+                getattr(layer, "attn_hyper_connection", None) is None or
+                not hasattr(hc, "input_mix_weight_up") or not hasattr(hc, "hc_norm") or
+                not hasattr(layer.mlp, "gate") or
+                list(writers[i]) != [outputs[0], ffn.output]):
+                raise ValueError(f"Incompatible hyperconnection router or writers at layer {i}")
+            self.writers[i] = (outputs[0], ffn.output)
             for j in (0, 1):
                 self.parts[i, j] = []
 
@@ -69,9 +79,7 @@ class Qwen4Routing:
                     ("shared", layer.mlp.shared_expert_gate, lambda a, out: out),
                 ):
                     stack.callback(module.register_forward_hook(hook((i, name), source)).remove)
-                attn = getattr(layer, "linear_attn", None)
-                for j, writer in enumerate((attn.out_proj if attn is not None else layer.self_attn.o_proj,
-                                            layer.mlp.shared_expert.down_proj)):
+                for j, writer in enumerate(self.writers[i]):
                     stack.callback(writer.register_forward_hook(hook((i, j), lambda a, out: a[0])).remove)
             yield
 
@@ -106,3 +114,6 @@ class Qwen4Routing:
             )
         self.parts.clear()
         return refs
+
+
+Qwen4Routing = HyperconnectionRouting

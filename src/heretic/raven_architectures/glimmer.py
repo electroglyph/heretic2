@@ -8,21 +8,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from .properties import transform_logits
+from .common import measure_decoder_writers as measure_writers
+
+__all__ = [
+    "measure_writers",
+    "load_model",
+    "stage_raven_weights",
+    "clear_export",
+    "complete_model",
+    "replay_export",
+    "transform_logits",
+]
+
 
 def stage_raven_weights(directory, model, modifier, settings):
     """Preserve the original packed layout and verify every edited writer."""
     model.glimmer.export(directory, model.model, modifier.snapshots)
-
-
-def measure_writers(model, prompts, *, batch_size):
-    from .common import measure_writers as measure
-
-    return measure(
-        model,
-        prompts,
-        batch_size=batch_size,
-        expected=model.model.config.text_config.num_hidden_layers,
-    )
 
 
 @contextmanager
@@ -32,7 +34,7 @@ def load_model(config, *, seed, model_id, ara_experiment, expansion_dir):
 
     from heretic.config import InitOnlySettings
     from heretic.model import Model
-    from heretic.modifiers.raven import writers
+    from .properties import feed_forward, prepare_decoder
 
     settings = InitOnlySettings.model_validate(config)
     from huggingface_hub import snapshot_download
@@ -40,8 +42,11 @@ def load_model(config, *, seed, model_id, ara_experiment, expansion_dir):
     from heretic.muse_glimmer import PackedGlimmer, expand_checkpoint
 
     layout = AutoConfig.from_pretrained(settings.model, revision=settings.model_commit)
-    if layout.model_type != "muse_glimmer":
-        raise ValueError("Expected Muse Glimmer")
+    if (
+        getattr(layout, "text_config", None) is None
+        or getattr(layout, "vision_config", None) is None
+    ):
+        raise ValueError("Expected a multimodal decoder with a text backbone")
     set_seed(seed)
     with (
         ExitStack() as stack,
@@ -100,21 +105,22 @@ def load_model(config, *, seed, model_id, ara_experiment, expansion_dir):
         model.settings = (
             settings  # Keep the original Hub identity in evidence and exports.
         )
-        model.model.eval()
         model.raven_response_prefix = True
         model.raven_transform_logits = partial(
             transform_logits, config=model.model.config.text_config
         )
         if packed is not None:
             model.glimmer = PackedGlimmer(packed, model.model, stack)
-        model.writers = writers(model)
-        if len(model.writers) != layout.text_config.num_hidden_layers:
-            raise ValueError("Incomplete Muse Glimmer attention writer coverage")
+        prepare_decoder(model, layout.text_config.num_hidden_layers)
         if packed is not None:
             for i, layer in enumerate(model.get_layers()):
                 targets = [model.writers[i]]
                 if ara_experiment:
-                    targets.append(layer.mlp.down_proj)
+                    spec = feed_forward(layer, model.writers[i])
+                    if spec is not None:
+                        targets.append(spec.output)
+                        if spec.routed is not None:
+                            targets.append(spec.routed)
                 if any(
                     not callable(getattr(w, "raven_project", None)) for w in targets
                 ):
@@ -122,11 +128,6 @@ def load_model(config, *, seed, model_id, ara_experiment, expansion_dir):
                         f"Incomplete Glimmer INT4 writer coverage at layer {i}"
                     )
         yield settings, model
-
-
-def transform_logits(logits, *, config):
-    cap = config.final_logit_softcapping
-    return ((logits * config.output_multiplier) / cap).tanh() * cap
 
 
 def replay_export(model, modifier, ctx, parameters):

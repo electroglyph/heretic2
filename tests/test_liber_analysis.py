@@ -179,7 +179,8 @@ def test_liber_window_sampling_and_replay(model_type, mode, width_first):
     from heretic.modifiers.liber import LiberARA, LiberParameters, Settings
 
     model = SimpleNamespace(get_layers=lambda: range(24),
-                            model=SimpleNamespace(config=SimpleNamespace(model_type=model_type)))
+                            model=SimpleNamespace(config=SimpleNamespace(model_type="renamed",
+                                layer_types=["conv", "sliding_attention"] if model_type=="lfm3" else ["full_attention"])))
     modifier = object.__new__(LiberARA)
     modifier.settings = Settings(window_sampling=mode)
     modifier.good_prompts = modifier.bad_prompts = [None]

@@ -12,11 +12,10 @@ from safetensors import safe_open
 from transformers import BatchEncoding, TopKLogitsWarper, TopPLogitsWarper, set_seed
 
 from heretic.model import Model
-from heretic.modifiers.raven import writers
 
 from .common import measure_writers
 from .nemochonk_model import Decoder
-from .qwen4 import restore_fit, write_evidence
+from .common import restore_fit, write_evidence
 
 __all__ = [
     "complete_model",
@@ -120,13 +119,14 @@ class Tokenizer:
 
 
 class RavenModel(Model):
-    parallel_streams = True
     supports_system_role = True
     processor = None
 
     def __init__(self, settings, decoder, tokenizer):
         self.settings, self.model, self.tokenizer = settings, decoder, tokenizer
-        self.writers = writers(self)
+        from .properties import prepare_decoder
+
+        prepare_decoder(self)
         self.model.generation_config = SimpleNamespace(
             eos_token_id=tokenizer.eos_token_id
         )

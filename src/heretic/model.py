@@ -41,13 +41,15 @@ def _lfm3_cache_input(module, args, kwargs):
     if cache is not None:
         previous = kwargs.get("past_key_values")
         if previous is not None and previous is not cache:
-            raise ValueError("Conflicting LFM3 generation caches")
+            raise ValueError("Conflicting generation caches")
         kwargs["past_key_values"] = cache
     return args, kwargs
 
 
 def _adapt_lfm3_cache(model):
-    if model.config.model_type != "lfm3":
+    from heretic.raven_architectures.properties import hybrid_convolution
+
+    if not hybrid_convolution(model.config):
         return
     params = signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
@@ -100,16 +102,17 @@ def _collapse_flattened_residual_streams(
     their hidden states have shape (prompt, position, streams * hidden_size).
     The final entry is the merged model output (hidden_size) and is unchanged.
     """
-    get_text_config = getattr(config, "get_text_config", None)
-    if callable(get_text_config):
-        config = get_text_config()
-    hidden_size = getattr(config, "hidden_size", None)
-    streams = getattr(config, "hc_count", 1)
+    from heretic.raven_architectures.properties import stream_count, text_config
+
+    hidden_size = getattr(text_config(config), "hidden_size", None)
+    streams = stream_count(config)
     if hidden_size is None or streams <= 1:
         return hidden_states
     width = hidden_size * streams
     return tuple(
-        h.unflatten(-1, (streams, hidden_size)).mean(-2) if h.shape[-1] == width else h
+        h.unflatten(-1, (streams, hidden_size)).mean(-2) if h.shape[-1] == width
+        else h.mean(-2) if h.ndim == 4 and h.shape[-2:] == (streams, hidden_size)
+        else h
         for h in hidden_states
     )
 

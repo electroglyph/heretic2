@@ -53,11 +53,8 @@ def expand_checkpoint(source: Path, output: Path):
     """Write a standard multimodal BF16 checkpoint in a fresh directory."""
     config = json.loads((source / "config.json").read_text())
     quant = config.pop("quantization_config", {})
-    if (
-        config["model_type"] != "muse_glimmer"
-        or quant.get("quant_method") != "fractional_q4"
-    ):
-        raise ValueError("Expected Muse Glimmer fractional Q4")
+    if quant.get("quant_method") != "fractional_q4":
+        raise ValueError("Expected fractional Q4")
     if quant.get("group_size") != 256 or quant.get("bits") != 4:
         raise ValueError("Unsupported Glimmer quantization layout")
     index = "model.safetensors.index.json"
