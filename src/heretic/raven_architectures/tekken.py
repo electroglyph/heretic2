@@ -13,7 +13,7 @@ class _Rendered(str):
 
 
 class Tokenizer:
-    def __init__(self, path):
+    def __init__(self, path, *, prefill_closed_thinking=False):
         from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
         self.path = path
@@ -22,6 +22,9 @@ class Tokenizer:
         self.pad_token_id = self.codec.pad_id
         self.eos_token_id = self.codec.eos_id
         self.chat_template = f"tekken/{self.codec.version}/low"
+        self.prefill_closed_thinking = prefill_closed_thinking
+        if prefill_closed_thinking:
+            self.chat_template += "/closed-thinking"
 
     def apply_chat_template(self, chats, **kwargs):
         from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -29,6 +32,16 @@ class Tokenizer:
         results = []
         for messages in chats:
             messages = [m for m in messages if m["role"] != "system" or m["content"]]
+            if self.prefill_closed_thinking and kwargs.get("add_generation_prompt", True):
+                # Literal delimiters are ordinary text. Tekken encodes a structured
+                # assistant prefix with the native boundaries and no trailing EOS.
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "prefix": True,
+                        "content": [{"type": "thinking", "thinking": "", "closed": True}],
+                    }
+                )
             request = ChatCompletionRequest(messages=messages, reasoning_effort="low")
             ids = self.chat.encode_chat_completion(request).tokens
             text = _Rendered(self.decode(ids))

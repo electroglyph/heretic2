@@ -18,7 +18,7 @@ INDEX = "consolidated.safetensors.index.json"
 
 
 @contextmanager
-def load_model(config, *, seed):
+def load_model(config, *, seed, prefill_closed_thinking=False):
     from huggingface_hub import snapshot_download
 
     from heretic.config import InitOnlySettings
@@ -41,7 +41,9 @@ def load_model(config, *, seed):
     )
     mapping = json.loads((root / INDEX).read_text())["weight_map"]
     params = json.loads((root / "params.json").read_text())
-    tokenizer = Tokenizer(root / "tekken.json")
+    tokenizer = Tokenizer(
+        root / "tekken.json", prefill_closed_thinking=prefill_closed_thinking
+    )
     with torch.no_grad(), ExitStack() as stack:
         shards = {
             file: stack.enter_context(
