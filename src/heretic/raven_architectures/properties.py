@@ -25,7 +25,9 @@ def text_config(config):
 
 def stream_count(config):
     text = text_config(config)
-    return max(getattr(text, key, 1) or 1 for key in ("hc_count", "hc_mult"))
+    return max(
+        getattr(text, key, 1) or 1 for key in ("hc_count", "hc_mult", "raon_mhc_streams")
+    )
 
 
 def hybrid_convolution(config):
@@ -37,8 +39,14 @@ def connection(layer, branch, index):
     # Long connections return (mixed, residual, injection). Short connections
     # put the injection first and may also expose a mixing matrix.
     found = None
-    for suffix, slot in (("hyper_connection", 2), ("hc", 0)):
-        module = getattr(layer, f"{branch}_{suffix}", None)
+    # Routed mHC returns (pre, post, residual). Only post injects the write.
+    routed = "self_attn" if branch == "attn" else branch
+    for name, slot in (
+        (f"{branch}_hyper_connection", 2),
+        (f"{branch}_hc", 0),
+        (f"{routed}_raon_mhc", 1),
+    ):
+        module = getattr(layer, name, None)
         if module is None:
             continue
         if found or not isinstance(module, nn.Module):

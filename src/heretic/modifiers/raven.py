@@ -348,7 +348,7 @@ def capture(
                     hc, slot = connections[i]
 
                     def inject(module, args, output, i=i, slot=slot):
-                        sizes = (3,) if slot == 2 else (2, 3)
+                        sizes = (2, 3) if slot == 0 else (3,)
                         if not isinstance(output, (tuple, list)) or len(output) not in sizes:
                             raise ValueError(
                                 f"Unsupported Raven stream output at layer {i}"

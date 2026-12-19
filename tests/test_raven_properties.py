@@ -61,7 +61,11 @@ def test_logits_properties():
 
 @pytest.mark.parametrize(
     "key,branch,slot",
-    [("hc_mult", "attn_hc", 0), ("hc_count", "attn_hyper_connection", 2)],
+    [
+        ("hc_mult", "attn_hc", 0),
+        ("hc_count", "attn_hyper_connection", 2),
+        ("raon_mhc_streams", "self_attn_raon_mhc", 1),
+    ],
 )
 def test_compact_stream_restore(tmp_path, key, branch, slot):
     writer = nn.Linear(3, 2)
@@ -151,3 +155,44 @@ def test_stream_labels_follow_available_preservation_modes(modes):
     ):
         _, fit, _ = props.describe_fit(summary, config, {"input_fit": modes + offset})
         assert fit == label
+
+
+def test_routed_stream_capture_uses_post_weights_for_both_branches():
+    from heretic.modifiers.raven import capture
+    from heretic.modifiers.raven_ara import Calibration
+
+    layer = nn.Identity()
+    layer.self_attn = NS(o_proj=nn.Linear(2, 2))
+    layer.mlp = NS(down_proj=nn.Linear(2, 2))
+    layer.self_attn_raon_mhc = nn.Identity()
+    layer.mlp_raon_mhc = nn.Identity()
+    post = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4)
+
+    def logits(batch):
+        x = torch.ones(len(batch), 2, 2)
+        pre = torch.zeros_like(post)
+        mix = torch.eye(4).expand(4, 4, 4)
+        layer.self_attn_raon_mhc((pre, post, mix))
+        layer.self_attn.o_proj(x)
+        layer.mlp_raon_mhc((pre, post.flip(1), mix))
+        layer.mlp.down_proj(x)
+        layer(x.unsqueeze(2).expand(-1, -1, 4, -1))
+        return x[:, -1]
+
+    model = NS(
+        model=nn.Sequential(layer),
+        settings=NS(batch_size=2),
+        get_layers=lambda: [layer],
+        get_logits=logits,
+    )
+    model.model.config = NS(raon_mhc_streams=4)
+    props.prepare_decoder(model)
+    assert model.parallel_streams and props.stream_count(model.model.config) == 4
+    cal = Calibration(model, model.writers)
+    prompts = ["a", "b"]
+    with cal.collect(model, prompts, "bad", len(prompts)):
+        _, states, _ = capture(model, model.writers, prompts, streams=True)
+    torch.testing.assert_close(states.injection[0], post[1::2])
+    torch.testing.assert_close(
+        cal.tensors["ara.unit.bad.0"], nn.functional.normalize(post[1::2].flip(1))
+    )
