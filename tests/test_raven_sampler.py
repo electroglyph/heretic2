@@ -159,7 +159,7 @@ def test_offline_compliance_controls_include_over_budget_leaders():
 
 
 def test_gain_policy_uses_misses_progress_cost_and_screen_status():
-    from heretic.modifiers.raven_options import frontier, stronger
+    from heretic.modifiers.raven_options import frontier
 
     def row(hits, gain=1.0, kl=0.12, source=0, digest=None):
         return dict(
@@ -190,7 +190,7 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
     assert gains(row(39, 2.0, source=2)) == [1.0]
     assert gains(row(30), row(40, 1.125, 0.1)) == [1.0625]
     assert gains(row(30), row(40, 1.125, 0.099)) == [1.0625]
-    fine = list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
+    fine = list(frontier([row(39), row(40, 1.03125), row(38, source=1)], 0.1, balanced=True))
     assert {r["parameters"]["source"]: p["boost"] for r, p in fine} == {0: 1.015625, 1: 1 + 6 / 256}
 
 
@@ -230,7 +230,7 @@ def test_offline_measured_sequence_reacts_to_results_and_replays():
 
 
 def test_boost_pause_requires_distinct_failures_and_new_discovery():
-    from heretic.modifiers.raven_options import frontier, boosts_stalled
+    from heretic.modifiers.raven_options import frontier, _boost_floor
 
     rows = []
 
@@ -248,11 +248,11 @@ def test_boost_pause_requires_distinct_failures_and_new_discovery():
         add(i, 0.6)
         add(i, 0.5, 1.125)
         add(i, 0.5, 1.0625)
-    assert not boosts_stalled(rows)
+    assert _boost_floor(rows) < 0
     add(2, 0.6)
     add(2, 0.6, 1.125)
     add(3, 0.59)
-    assert boosts_stalled(rows)
+    assert _boost_floor(rows) == 0.6
     assert next(frontier(rows))[0]["parameters"]["source"] == 3
     add(4, 0.7)
     assert [r["parameters"]["source"] for r, _ in frontier(rows, 0.1)] == [4, 3]

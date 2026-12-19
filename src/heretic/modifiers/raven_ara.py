@@ -716,7 +716,7 @@ def refine_columns(
         return out, stats
 
 
-def paired_arm(rows, limit, attempted=(), modifier=None):
+def paired_arm(rows, limit, *, modifier=None):
     """Finish a matched set before moving to another measured Raven parent."""
     native = [r for r in rows if r["parameters"].get("ara", "raven") == "raven"]
 
@@ -752,7 +752,7 @@ def paired_arm(rows, limit, attempted=(), modifier=None):
 
     for r in sorted(native, key=priority):
         for arm in arms_for(modifier, r["parameters"])[1:]:
-            if arm not in seen[key(r)] and (r["trial"], arm) not in attempted:
+            if arm not in seen[key(r)]:
                 return r, arm
 
 
@@ -908,26 +908,6 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         },
     )
     return True
-
-
-def adaptive_controls(modifier, rows, candidates, limit):
-    # A rounded duplicate has no row. Still advance to the next writer.
-    attempted = set()
-    for candidate in candidates:
-        yield candidate
-        if modifier.settings.ara and rows:
-            pair = paired_arm(rows, limit, attempted, modifier)
-            if pair:
-                parent, arm = pair
-                attempted.add((parent["trial"], arm))
-                yield (
-                    "ara_control",
-                    parent["trial"],
-                    replace(
-                        modifier.parameters_class.from_dict(parent["parameters"]),
-                        ara=arm,
-                    ),
-                )
 
 
 def strength_controls(modifier, seeds, limit):

@@ -2348,7 +2348,7 @@ def test_over_budget_strength_probes_and_full_hits():
     assert boosted.to_dict() == dict(p, boost=1 + 1 / 256)
     assert trial.suggest_categorical("projection", ["probe_fit", "nearest"]) == "probe_fit"
     rows.append(dict(rows[0], trial=2, parameters=boosted.to_dict(), compliance_rate=1.,kl_divergence=.1))
-    assert not list(raven_options.stronger(rows))
+    assert not list(raven_options.frontier(rows, balanced=True))
     assert raven_options.perfect_trials(rows, .1)[0]["under_limit"] is False
     assert not raven_search.finalist_shortlist(rows, max_kld=.1)
 

@@ -543,11 +543,6 @@ def _boost_floor(rows):
     return floor
 
 
-def boosts_stalled(rows):
-    floor = _boost_floor(rows)
-    return floor >= 0 and not any(r["compliance_rate"] > floor for r in rows)
-
-
 def _wide_gain(history):
     """Test one wider step after a small probe if the loss is within sampling noise."""
     base = history.get(1.0)
@@ -637,10 +632,6 @@ def strength_sequence(rows, count, limit=None):
                 break
         else:
             return
-
-
-def stronger(rows, limit=None):
-    yield from frontier(rows, limit, balanced=True)
 
 
 def perfect_trials(rows, limit):
