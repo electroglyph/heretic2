@@ -1930,6 +1930,11 @@ class RavenSearch(Raven):
             raise ValueError("Unsupported Raven ARA arm")
         try:
             amounts = self.window_amounts(p)
+            if p.ara == "ffn":
+                # An attention-only block cannot contribute to the joint FFN fit.
+                amounts = {i: v for i, v in amounts.items() if i in self.ara.ffn}
+                if not amounts:
+                    return
             baseline = self.window_amounts(replace(p, boost=1.0)) if p.boost > 1 else {}
             # Fit the original full window even for isolated measurements.
             # Changing the stream inverse would also change every retained writer.

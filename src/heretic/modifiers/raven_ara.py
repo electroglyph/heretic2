@@ -115,7 +115,10 @@ def column_scores(method, good, bad, target, alignment, ridge):
 class Calibration:
     def __init__(self, model, modules, tensors=None):
         layers = model.get_layers()
-        self.ffn = {i: _ffn(layers[i], w) for i, w in modules.items()}
+        self.ffn = {
+            i: _ffn(layers[i], w) for i, w in modules.items()
+            if not getattr(layers[i], "raven_no_ffn", False)
+        }
         self.offset = len(layers)
         self.packed = hasattr(next(iter(modules.values())), "matrix")
         self.gates = {}
@@ -329,6 +332,8 @@ class Calibration:
         # Match the live Raven request, including local components, selective
         # protection and parallel stream allocation. Never read scoring rows.
         kinds = ("attention", "ffn") if params.ara == "combined" else (params.ara,)
+        if params.ara == "combined" and i not in self.ffn:
+            kinds = ("attention",)
         blocks = []
         initial = coeff
         projectors = {}
