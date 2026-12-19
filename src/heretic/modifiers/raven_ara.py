@@ -793,9 +793,15 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         and len(rows) >= budget
         and (len(rows) - budget) % interval == 0
     ):
-        from .raven_options import comparisons
+        from .raven_options import comparisons, geometry_controls
 
-        pair = next(comparisons(rows, limit), None)
+        # Alternate the crossed controls with the existing wider mode search.
+        pair = None
+        if ((n - budget) // interval) % 2 == 0:
+            pair = next(geometry_controls(rows, limit), None)
+        origin = "geometry" if pair else "preservation"
+        if not pair:
+            pair = next(comparisons(rows, limit, geometry=False), None)
         if pair:
             parent, params = pair
             if "projection" in parent:
@@ -804,11 +810,11 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
                 params,
                 user_attrs={
                     "phase": "matched",
-                    "origin": "preservation",
+                    "origin": origin,
                     "parent_trial": parent["trial"],
-                    "changed_field": "ranking"
-                    if params["ranking"] != parent["parameters"]["ranking"]
-                    else "preservation",
+                    "changed_field": next(
+                        k for k, v in parent["parameters"].items() if params[k] != v
+                    ),
                 },
             )
             return True

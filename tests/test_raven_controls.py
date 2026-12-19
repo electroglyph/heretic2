@@ -315,3 +315,92 @@ def test_deferred_slot_returns_to_search(monkeypatch, startup):
         limit=0.1,
     )
     assert queued == ([{"phase": "coverage"}] if startup else [])
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_geometry_queue_replays_matched_norm_and_rotates(packed):
+    from heretic.modifiers.raven_ara import enqueue
+    from heretic.modifiers.raven_options import edit_norm, geometry_controls
+
+    p = Parameters(2, 1.0, 2, 2, 1, 1, 1.0, 1.0, 1.0, 1.0).to_dict()
+    modifier = SimpleNamespace(
+        settings=SimpleNamespace(ara=True, explore_preservation=True)
+    )
+    queue = []
+    study = SimpleNamespace(
+        enqueue_trial=lambda params, user_attrs: queue.append((params, user_attrs))
+    )
+    rows = []
+
+    def add(params, norm, **attrs):
+        row = dict(
+            trial=len(rows) + 1,
+            parameters=params,
+            compliance_rate=1,
+            kl_divergence=0.04,
+            **attrs,
+        )
+        stats = {"a": {"delta_norm": 3 * norm}, "b": {"delta_norm": 4 * norm}}
+        if packed:
+            row.update(
+                projection="scales", projection_stats=stats, ara_metrics={"a": {}}
+            )
+        else:
+            row["ara_metrics"] = stats
+        rows.append(row)
+        assert edit_norm(row) == pytest.approx(5 * norm)
+
+    add(p, 1)
+    for field, norm in zip(
+        ["rank", "strength", "preservation", "rank", "strength"],
+        [0.8, 0.99, 0.6, 0.5, 0.59],
+        strict=True,
+    ):
+        assert enqueue(study, modifier, rows, 0.1, 4, len(rows))
+        params, attrs = queue.pop()
+        assert params.pop("projection", None) == ("scales" if packed else None)
+        assert attrs["changed_field"] == field
+        parent = rows[attrs["parent_trial"] - 1]
+        assert [k for k in p if params[k] != parent["parameters"][k]] == [field]
+        if field == "strength":
+            assert params[field] == pytest.approx(1.25 if len(rows) == 2 else 1.2)
+        add(params, norm, **attrs)
+    assert list(geometry_controls(rows, 0.1)) == []
+    assert enqueue(study, modifier, rows, 0.1, 4, len(rows))
+    assert queue.pop()[1]["origin"] == "preservation"
+
+
+def test_geometry_offline_consumes_live_measurements():
+    from heretic.modifiers.raven_options import comparisons
+
+    p = Parameters(2, 1.0, 2, 2, 1, 1, 1.0, 1.0, 1.0, 1.0).to_dict()
+    row = dict(parameters=p, compliance_rate=1, kl_divergence=0.01)
+    rows = [row]
+    assert next(comparisons(rows, 0.1))[1]["preservation"] == "row"
+    row["ara_metrics"] = {"x": {"delta_norm": 1.2}}
+    probes = comparisons(rows, 0.1)
+    _, low = next(probes)
+    assert low == dict(p, rank=1)
+    rows.append(dict(row, parameters=low, ara_metrics={"x": {"delta_norm": 1.0}}))
+    parent, corrected = next(probes)
+    assert parent is rows[-1]
+    assert corrected == dict(low, strength=1.2)
+
+
+def test_geometry_offline_reads_writer_norms_from_screen_results():
+    from heretic.modifiers.raven_options import edit_norm, offline_screen_rows
+
+    book = {
+        "ara-x": {
+            "hash": "digest",
+            "screen_kl": 0.04,
+            "draws": {"9": {"hit": [True]}},
+            "details": {
+                "2": {"ara": {"attention": {"delta_norm": 3}, "ffn": {"delta_norm": 4}}}
+            },
+        }
+    }
+    row = next(offline_screen_rows({"ara-x": {}}, book, book, [9], 1))
+    assert edit_norm(row) == 5
+    del row["ara_metrics"]["2.ffn"]["delta_norm"]
+    assert edit_norm(row) is None

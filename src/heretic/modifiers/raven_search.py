@@ -1610,6 +1610,15 @@ class RavenSearch(Raven):
                     self.method = method
                 self.modify_model(ctx, p)
                 digest = self._applied_digest()
+                norm = None
+                if getattr(self, "ara", None) and method is None:
+                    norm = raven_options.edit_norm(
+                        {
+                            "ara_metrics": {
+                                i: w.diagnostics for i, w in self.edits.items()
+                            }
+                        }
+                    )
             finally:
                 self.reset_model(ctx)
             if digest not in digests:
@@ -1617,6 +1626,7 @@ class RavenSearch(Raven):
                     params["projection"] = method
                 return params, {
                     "adaptive_phase": phase,
+                    "edit_norm": norm,
                     "adaptive_digest": digest,
                     "parent_trial": parent,
                 }
@@ -1669,6 +1679,8 @@ class RavenSearch(Raven):
                     {
                         "trial": trial.number + 1,
                         "phase": attrs["adaptive_phase"],
+                        "edit_norm": attrs.get("edit_norm"),
+                        "origin": attrs.get("origin"),
                         "parent_trial": attrs.get("parent_trial"),
                         "adaptive_digest": attrs["adaptive_digest"],
                         "sensitivity": attrs.get("sensitivity", {}),
@@ -1718,6 +1730,27 @@ class RavenSearch(Raven):
                 if proposal:
                     params, attrs = proposal
                     active.enqueue_trial(params, user_attrs=attrs)
+                    return
+            if (
+                self.settings.ara
+                and self.settings.explore_preservation
+                and count
+                and count % 8 == 0
+            ):
+                candidates = (
+                    (
+                        "preservation_control",
+                        parent["trial"],
+                        Parameters.from_dict(params),
+                    )
+                    for parent, params in raven_options.geometry_controls(
+                        rows, saved["max_kld"]
+                    )
+                )
+                proposal = self._unique_probe(ctx, rows, candidates)
+                if proposal:
+                    params, attrs = proposal
+                    active.enqueue_trial(params, user_attrs=dict(attrs, origin="geometry"))
                     return
             proposal = self.next_adaptive_probe(
                 ctx, rows, saved["max_kld"], budget=saved["budget"]
@@ -2026,13 +2059,15 @@ class RavenSearch(Raven):
                 self.edit_cap,
             )
         rounded = deployed_weight(write.module, updated)
+        delta_norm = float((rounded.float() - w.float()).norm())
+        write.diagnostics.update(
+            delta_norm=delta_norm, stored_relative_norm=delta_norm / write.norm
+        )
         if self.preservation != "native" or hasattr(write.module, "raven_project"):
             write.diagnostics.update(
                 requested_relative_norm=float((updated - w.float()).norm())
                 / write.norm,
                 rounding_error_norm=float((rounded.float() - updated).norm()),
-                stored_relative_norm=float((rounded.float() - w.float()).norm())
-                / write.norm,
             )
         updated = rounded
         if not updated.isfinite().all():

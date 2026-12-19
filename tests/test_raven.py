@@ -1672,6 +1672,7 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
     from dataclasses import replace
 
     from heretic.modifiers.raven_ara import ARMS, Calibration
+    from heretic.modifiers.raven_options import edit_norm
 
     ctx = model_type()
     forward = ctx.get_logits
@@ -1701,6 +1702,11 @@ def test_ara_matched_writers_restore_and_replay(model_type, monkeypatch):
             else {"attention" if arm == "raven" else arm}
         )
         assert {w.kind for w in mod.edits.values()} == expected
+        actual = sum(
+            float((w.float() - old.float()).square().sum())
+            for w, old in mod.snapshots.items()
+        ) ** 0.5
+        assert edit_norm({"ara_metrics": mod.ara_metrics()}) == pytest.approx(actual)
         assert mod.snapshots
         assert any(not torch.equal(w, old) for w, old in mod.snapshots.items())
         if arm != "raven":

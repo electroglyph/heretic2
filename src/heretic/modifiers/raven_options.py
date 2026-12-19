@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Shared calibration, search and replay options for dense and packed Raven."""
 
+import math
+
 import torch
 
 RANKINGS = ("power", "load", "efficiency", "gain")
@@ -215,8 +217,98 @@ def suggest(settings, trial):
 _COMPARISON_ORDER = ("native", "row", *(m for m in OPTIONS if m not in ("native", "row")))
 
 
-def comparisons(rows, limit):
+def edit_norm(row):
+    """Frobenius norm of the complete stored edit, including packed projection."""
+    if row.get("edit_norm") is not None:
+        return row["edit_norm"]
+    writes = row.get("projection_stats") or row.get("ara_metrics")
+    if not writes or any("delta_norm" not in w for w in writes.values()):
+        return None
+    return math.hypot(*(w["delta_norm"] for w in writes.values()))
+
+
+def geometry_controls(rows, limit):
+    """Cross ranks and preservation at fixed strength, then match realized norms."""
+
+    def order(row):
+        return (
+            row["kl_divergence"] >= limit,
+            -row["compliance_rate"],
+            row["kl_divergence"],
+        )
+
+    def key(p, method):
+        return method, tuple(sorted(p.items()))
+
+    measured = {}
+    indexed = 0
+
+    def lookup(params, method):
+        # Offline callers append the result while this iterator is suspended.
+        nonlocal indexed
+        for r in rows[indexed:]:
+            measured[key(r["parameters"], r.get("projection"))] = r
+        indexed = len(rows)
+        return measured.get(key(params, method))
+
+    families = set()
+    for anchor in sorted(rows, key=order):
+        p = anchor["parameters"]
+        method = anchor.get("projection")
+        family = p["ara"], method
+        if (
+            family in families
+            or not anchor["compliance_rate"]
+            or not edit_norm(anchor)
+            or p.get("allocation")
+            or p.get("companion")
+            or p["preservation"] not in ("native", "adaptive")
+            or anchor.get("origin") == "geometry"
+        ):
+            continue
+        # A rank-one leader can only be compared to a rank supported by its source.
+        high = max(
+            r["parameters"]["rank"]
+            for r in rows
+            if r["parameters"]["source"] == p["source"]
+        )
+        if high == 1:
+            continue
+        families.add(family)
+        ranks = (p["rank"], 1 if p["rank"] > 1 else high)
+        modes = (
+            p["preservation"],
+            "adaptive" if p["preservation"] == "native" else "native",
+        )
+        for mode in modes:
+            base = dict(p, preservation=mode)
+            parent = lookup(base, method)
+            if parent is None:
+                yield anchor, base
+                parent = lookup(base, method)
+                if parent is None:
+                    continue
+            other = dict(base, rank=ranks[1])
+            peer = lookup(other, method)
+            if peer is None:
+                yield parent, other
+                peer = lookup(other, method)
+                if peer is None:
+                    continue
+            target, actual = edit_norm(parent), edit_norm(peer)
+            if not target or not actual or math.isclose(target, actual, rel_tol=1e-3):
+                continue
+            # One measured correction per pair. Rounding can make this approximate.
+            strength = other["strength"] * target / actual
+            corrected = dict(other, strength=strength)
+            if 0.0625 <= strength <= 8 and key(corrected, method) not in measured:
+                yield peer, corrected
+
+
+def comparisons(rows, limit, *, geometry=True):
     """Rotate through matched controls using only the current study's measurements."""
+    if geometry:
+        yield from geometry_controls(rows, limit)
     seen = set()
 
     def key(p, method):
@@ -657,6 +749,11 @@ def offline_screen_rows(plan, screened, book, seeds, panel_size):
             parameters=plan[name],
             prompt_count=len(seeds) * panel_size,
             weights_sha256=result["hash"],
+            ara_metrics={
+                f"{layer}.{kind}": stats
+                for layer, details in result.get("details", {}).items()
+                for kind, stats in details.get("ara", {}).items()
+            },
             kl_divergence=result["screen_kl"],
             compliance_rate=hits / (len(seeds) * panel_size),
         )
@@ -669,7 +766,6 @@ def boost_factors(costs, gain, weights=None):
     benefit is bounded by the observed cost range. Equal costs, backoffs
     and missing measurements retain uniform scaling.
     """
-    import math
 
     if gain <= 1 or gain >= BOOSTS[-1] or len(costs) < 2:
         return {}
