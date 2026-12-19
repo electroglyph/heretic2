@@ -6,6 +6,8 @@ from statistics import median
 
 import torch
 
+from .raven_native import METHODS
+
 
 def selectors(ridges):
     return (
@@ -15,10 +17,10 @@ def selectors(ridges):
     )
 
 
-def methods(ridges, *, row_hybrid=False):
+def methods(ridges, *, row_hybrid=False, native=False):
     calibrated = ("response_hybrid",) if "bounded_scales" in ridges else ()
     extra = ("row_hybrid",) if row_hybrid else ()
-    return (*selectors(ridges), *ridges, "stochastic", "hybrid", *calibrated, *extra)
+    return (*selectors(ridges), *ridges, "stochastic", "hybrid", *calibrated, *extra, *(METHODS if native else ()))
 
 
 def initial_projection(projections):
@@ -29,7 +31,7 @@ def window_control(rows, projections, limit):
     """Compare complete packed windows at fixed settings on the normal screen."""
     from .raven_evaluation import selection_key
 
-    choices = ("probe_reconstruct", "row_hybrid", "probe_fit")
+    choices = ("probe_reconstruct", "row_hybrid", "probe_fit", *(m for m in METHODS if m in projections))
     if not set(choices).issubset(projections):
         return
     seen = {(r["projection"], tuple(sorted(r["parameters"].items()))) for r in rows}
@@ -120,7 +122,7 @@ def projection_control(rows, ridges, limit, *, skipped=(), projections=None):
     # Compare distinct mechanisms before repeating a ridge family.
     controls = (
         "probe_reconstruct", "row_hybrid", "probe_fit",
-        "hybrid", "response_hybrid", "stochastic", *ridges,
+        *METHODS, "hybrid", "response_hybrid", "stochastic", *ridges,
     )
     for method in controls:
         if method not in available:

@@ -73,6 +73,8 @@ def test_paired_diagnostics_cold_resume(tmp_path, packed):
         torch.tensor([[1, 2, 0], [1, 2, 0]]),
     )
     modifier = Mock()
+    modifier.metrics = {"0": {"selected": "block_guard"}}
+    modifier.amounts = {0: 0.5}
     modifier.input_fit_limit.return_value = 0
     modifier.input_fit_order.return_value = [0]
     ctx = Mock()
@@ -117,7 +119,7 @@ def test_paired_diagnostics_cold_resume(tmp_path, packed):
             [row],
             [row],
             "test",
-            projections=("nearest",) if packed else (),
+            projections=("nearest", "block_contrast") if packed else (),
             ara=False,
             fractions=[],
             objective=lambda _: 1,
@@ -134,6 +136,8 @@ def test_paired_diagnostics_cold_resume(tmp_path, packed):
         )
 
     run()
+    if packed:
+        assert "test/geometry/block_contrast.json.gz" in archive.index
     assert row["benign_kl"]["n"] == 1
     model.generate.reset_mock()
     for name in ("test/complete.json.gz", "test/anchor/stock-0000.safetensors"):

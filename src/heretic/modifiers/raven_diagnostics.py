@@ -417,6 +417,11 @@ def research(
             continue
         print(f"Sampling {arm} on {len(panel)} held-out prompts", flush=True)
         with apply(arm):
+            if projections and "block_contrast" in projections and arm != "stock":
+                path = f"{root}/geometry/{arm}.json.gz"
+                if path not in archive.index and path not in archive.pending:
+                    archive.stage(path, {"projection_stats": modifier.metrics,
+                                         "amounts": modifier.amounts})
             for start in missing:
                 batch = panel[start : start + size]
                 seed = seed_base + 100000 + start
@@ -543,6 +548,8 @@ def research(
                 archive.stage(name, metrics)
                 if arm != "stock_repeat" or name != tasks[-1][-1]:
                     archive.batch()
+    if projections and "block_contrast" in projections:
+        expected.update(f"{root}/geometry/{arm}.json.gz" for arm in full_arms if arm != "stock")
     if expected - archive.index.keys() - archive.pending.keys():
         raise RuntimeError("Incomplete holdout archive")
     tails = summarize_drift(archive, root, plan, finalists, size, max_kld)

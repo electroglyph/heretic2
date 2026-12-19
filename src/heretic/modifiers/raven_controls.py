@@ -173,8 +173,8 @@ def record_comparison(row, parent, field, modifier, scale_projections=None):
             scale_projections is not None
             and not changed
             and not same_projection
-            and row["projection"] in methods(scale_projections, row_hybrid=True)
-            and parent["projection"] in methods(scale_projections, row_hybrid=True)
+            and row["projection"] in methods(scale_projections, row_hybrid=True, native=True)
+            and parent["projection"] in methods(scale_projections, row_hybrid=True, native=True)
         )
     if field in ("joint", "fixed_span", "writer_span", "ridge_rank"):
         matched = modifier.refinement_probes(
@@ -434,11 +434,12 @@ def schedule(
         return explore()
 
     from .raven_packed import projection_control, window_control
+    from .raven_native import METHODS
 
     ridges = {
         m: None
         for m in projections
-        if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid", "response_hybrid", "row_hybrid")
+        if m not in ("probe_fit", "probe_reconstruct", "stochastic", "hybrid", "response_hybrid", "row_hybrid", *METHODS)
     }
 
     def submit(params, user_attrs):

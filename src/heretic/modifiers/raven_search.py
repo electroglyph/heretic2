@@ -925,6 +925,18 @@ class RavenSearch(Raven):
             scores.append(gain)
             strengths.append((alpha * scale).clamp(0.0625, 8.0))
         scores = torch.cat(scores)
+        continuous = None
+        if getattr(self, "block_quality", None):
+            continuous = scores
+            quality = torch.tensor([self.block_quality[i]["quality"] for i in layers])
+            factors = torch.stack([
+                quality[layers.index(lo) : layers.index(hi) + 1].mean()
+                for lo, _, hi in intervals
+            ])
+            evidence.update(block_factor=factors, continuous_peak=scores.flatten(1).amax(1))
+            scores = scores - scores.abs().masked_fill(~scores.isfinite(), 0) * (
+                1 - factors[:, None, None, None]
+            )
         strengths = torch.cat(strengths)
         if not torch.isfinite(scores).any():
             raise ValueError("No representable Raven window fit")
@@ -946,6 +958,14 @@ class RavenSearch(Raven):
             shortlist,
             source_scores if streams else {},
         )
+
+        if continuous is not None and shortlist > 1:
+            # Keep the original leader in each width bucket as a matched
+            # control for the actual packed forward verification.
+            raw, _ = window_shortlist(continuous, intervals, layers, sources, 1, {})
+            for bucket, (leader,) in raw.items():
+                if leader not in buckets[bucket]:
+                    buckets[bucket][-1] = leader
 
         def proposal(bucket, j, index):
             lo, center, hi = intervals[j]

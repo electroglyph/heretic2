@@ -559,7 +559,7 @@ def record_calibration(archive, *, examples_per_group):
         yield
 
 
-def new_search(settings, config, *, scale_projections, max_relative_norm, seed):
+def new_search(settings, config, *, scale_projections, max_relative_norm, seed, native=False):
     from functools import partial
 
     from heretic.modifiers.raven_search import RavenSearch, Settings
@@ -573,6 +573,43 @@ def new_search(settings, config, *, scale_projections, max_relative_norm, seed):
 
     class BonsaiSearch(RavenSearch):
         pending = None
+
+        def _screen_windows(self, inputs, goals, shortlist=1):
+            if native:
+                from heretic.modifiers.raven_native import reachability
+
+                self.block_quality = {
+                    i: reachability(w, scale_projections["scales"])
+                    for i, w in self.modules.items()
+                }
+            super()._screen_windows(inputs, goals, shortlist)
+            if native:
+                self.discovery["block_quality"] = self.block_quality
+                self.discovery["block_window_fields"] = [
+                    "left", "center", "right", "quality", "continuous_peak",
+                ]
+                self.discovery["block_windows"] = [
+                    [*interval, float(factor), float(gain) if gain.isfinite() else None]
+                    for interval, factor, gain in zip(
+                        self.window_tensors["intervals"].tolist(),
+                        self.window_tensors["block_factor"],
+                        self.window_tensors["continuous_peak"],
+                        strict=True,
+                    )
+                ]
+
+        def window_amounts(self, p):
+            amounts = super().window_amounts(p)
+            if self.method == "block_carry":
+                return dict(sorted(amounts.items()))
+            return amounts
+
+        def _write_window(self, ctx, p):
+            self.carry = {}
+            try:
+                return super()._write_window(ctx, p)
+            finally:
+                self.carry.clear()
 
         def modify_model(self, ctx, parameters):
             self.pending = None
@@ -639,6 +676,11 @@ def new_search(settings, config, *, scale_projections, max_relative_norm, seed):
                 add = continuous_hook(write, amount, self.edit_cap)
                 self.handles.append(m.register_forward_hook(add))
                 return
+            preservation = None
+            if native and getattr(self, "ara", None) is not None:
+                preservation = self.ara.tensors.get(
+                    f"ara.{write.kind}.preservation.{write.layer}"
+                )
             packed, stats, *responses = project_write(
                 writer,
                 write.basis,
@@ -647,6 +689,8 @@ def new_search(settings, config, *, scale_projections, max_relative_norm, seed):
                 self.method,
                 i,
                 combined=combined,
+                preservation=preservation,
+                carry=self.carry if self.method == "block_carry" else None,
             )
             self._install(i, m, packed, stats)
             if combined:
@@ -734,6 +778,8 @@ def project(
     combined=False,
     responses=None,
     scale_fraction=1.0,
+    carry=None,
+    preservation=None,
 ):
     """Fit the actual PTQ1_0 block parameters in the rotated input basis."""
     import torch
@@ -767,20 +813,29 @@ def project(
     )
     del target
 
-    rounded, updated, selection = project(
-        writer,
-        base,
-        scales,
-        delta,
-        u,
-        v,
-        method,
-        scale_projections,
-        cap,
-        seed + index,
-        responses=responses,
-        scale_fraction=scale_fraction,
-    )
+    from heretic.modifiers import raven_native
+
+    if method in raven_native.METHODS:
+        rounded, updated, selection = raven_native.project(
+            writer, base, scales, delta, method, scale_projections["scales"],
+            0.999 * cap * base.norm(), carry.get("error") if carry is not None else None,
+            preservation,
+        )
+    else:
+        rounded, updated, selection = project(
+            writer,
+            base,
+            scales,
+            delta,
+            u,
+            v,
+            method,
+            scale_projections,
+            cap,
+            seed + index,
+            responses=responses,
+            scale_fraction=scale_fraction,
+        )
     if selection["selected"] == "stock":
         edited = original
     elif selection["selected"] in scale_projections:
@@ -796,6 +851,15 @@ def project(
         trits[d == 0] = old[d == 0]
         edited = torch.from_numpy(_patch_blocks(blocks, old, trits, d)).to(device)
     actual = dequant(edited, torch.float32).view_as(base) - base
+    if carry is not None:
+        x = m.rotate(writer.examples.to(device))
+        n = len(x) // 2
+        residual = -(actual.flatten(1) @ x.T)
+        residual[:, n:] += (delta.flatten(1) @ x[n:].mean(0))[:, None]
+        if "error" in carry:
+            residual += carry["error"]
+        carry["error"] = residual
+        selection["outgoing_norm"] = residual.norm(dim=0).tolist()
     stats = {
         "stock_sha256": hashlib.sha256(original.cpu().contiguous().numpy()).hexdigest(),
         "edited_sha256": hashlib.sha256(edited.cpu().contiguous().numpy()).hexdigest(),
@@ -830,7 +894,15 @@ def project(
         probe = m.rotate(writer.probes.to(device))
         requested = probe @ delta.flatten(1).T
         realized = probe @ actual.flatten(1).T
+        if method in raven_native.METHODS:
+            calibration = m.rotate(writer.examples.to(device))
+            target = delta.flatten(1) @ calibration[len(calibration) // 2:].mean(0)
+            stats["probe_target_dot"] = (realized @ target).tolist()
+            stats["probe_reference_count"] = len(probe) // 2
         stats.update(
+            probe_requested_norm=requested.norm(dim=1).tolist(),
+            probe_realized_norm=realized.norm(dim=1).tolist(),
+            probe_dot=(realized * requested).sum(1).tolist(),
             probe_gain=(
                 (realized * requested).sum(1)
                 / requested.square().sum(1).clamp_min(1e-20)
