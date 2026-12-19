@@ -29,6 +29,18 @@ class ExpertWeights:
         self.sign = archive.signs[self.shape[-1]]
         self.rotation = archive.rotation
         self.levels = archive.levels
+        self.decode = None
+        if self.sign.is_cuda and self.shape[1] * self.shape[2] % 1024 == 0:
+            try:
+                from .packed_decode import decode
+            except ImportError:
+                pass
+            else:
+                self.decode = decode
+                used = (
+                    torch.arange(5, device=archive.device).float().clamp_min_(1).sqrt()
+                )
+                self.steps = (1 + self.levels[:, None] / used).clamp_(0.125, 2)
         self.parts = []
         end = 0
         for part, extra in zip(
@@ -37,6 +49,14 @@ class ExpertWeights:
             rows, width = part.get_tensor(key + ".shape").tolist()
             if width != self.shape[-1] or rows % self.shape[1]:
                 raise ValueError(f"Unaligned expert shard for {key}")
+            count = rows * width
+            if (
+                part.get_tensor(key + ".trits").numel() != (count + 4) // 5
+                or part.get_tensor(key + ".scale").numel() != count // 256
+                or extra.get_tensor(key + ".ratio").numel() != count // 16
+                or self.levels.numel() != 4
+            ):
+                raise ValueError(f"Invalid packed expert sizes for {key}")
             end += rows // self.shape[1]
             self.parts.append(
                 (
@@ -61,6 +81,14 @@ class ExpertWeights:
         _, rows, width = self.shape
         count = rows * width
         at = (index - base) * count
+        if self.decode is not None:
+            weights = self.decode(data, scale, ratio, self.steps, self.sign, at, count)
+        else:
+            weights = self._unpack(data, scale, ratio, at, count, width)
+        rotated = weights.view(-1, self.rotation.size(0)) @ self.rotation
+        return rotated.view(rows, width).bfloat16()
+
+    def _unpack(self, data, scale, ratio, at, count, width):
         signs = trits(data, at, count).view(-1, 4)
         codes = ratio[at // 16 : (at + count) // 16]
         codes = (
@@ -70,10 +98,7 @@ class ExpertWeights:
         steps = (1 + self.levels[codes] / used).clamp_(0.125, 2)
         scales = scale[at // 256 : (at + count) // 256].float().view(-1, 1)
         weights = signs.float() * (steps.view(-1, 64) * scales).reshape(-1, 1)
-        rotated = (weights.view(rows, width) * self.sign).view(
-            -1, self.rotation.size(0)
-        ) @ self.rotation
-        return rotated.view(rows, width).bfloat16()
+        return weights.view(-1, width) * self.sign
 
 
 class DiskLookup(nn.Module):
@@ -192,6 +217,11 @@ class PackedMoE:
             if value.shape != param.shape:
                 raise ValueError(f"Shape mismatch for {key}")
             setattr(module, attr, value)
+        for module in model.modules():
+            if isinstance(
+                getattr(module, "gate_up_proj", None), ExpertWeights
+            ) and isinstance(getattr(module, "down_proj", None), ExpertWeights):
+                module.forward = single_token_forward(module)
         for name, buf in model.named_buffers():
             key = archive_key(name)
             if key in self.meta["weight_map"]:
@@ -297,3 +327,27 @@ def requantize(value, codes, scales):
     ).byte()
     s.view(-1, 1)[changed] = new_scale
     return q.view_as(codes), s
+
+
+def single_token_forward(experts):
+    """Transfer routing indices once and preserve eager expert accumulation order."""
+    eager = experts.forward
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        if hidden_states.shape[0] != 1:
+            return eager(hidden_states, top_k_index, top_k_weights)
+        output = torch.zeros_like(hidden_states)
+        routes = top_k_index[0].tolist()
+        for index, slot in sorted((index, slot) for slot, index in enumerate(routes)):
+            if index == experts.num_experts:
+                continue
+            gate, up = nn.functional.linear(
+                hidden_states, experts.gate_up_proj[index]
+            ).chunk(2, -1)
+            value = nn.functional.linear(
+                experts.act_fn(gate) * up, experts.down_proj[index]
+            )
+            output.add_(value * top_k_weights[0, slot])
+        return output
+
+    return forward

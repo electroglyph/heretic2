@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+import pytest
 import torch
 
 from heretic.raven_architectures.packed_moe import requantize, trits
@@ -23,3 +24,23 @@ def test_requantize_only_modified_groups():
     assert torch.equal(q[:8], codes[:8])
     assert s[0] == scales[0]
     assert torch.equal(((q[8:].float() - 127) * s[1]).bfloat16(), weight[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_expert_decode():
+    pytest.importorskip("triton")
+    from heretic.raven_architectures.packed_decode import decode
+    from heretic.raven_architectures.packed_moe import ExpertWeights
+
+    weights = ExpertWeights.__new__(ExpertWeights)
+    weights.sign = torch.arange(512, device="cuda").float() % 2 * 2 - 1
+    weights.levels = torch.tensor([-0.5, -0.1, 0.3, 0.8], device="cuda")
+    used = torch.arange(5, device="cuda").float().clamp_min_(1).sqrt()
+    steps = (1 + weights.levels[:, None] / used).clamp_(0.125, 2)
+    data = (torch.arange(1024, device="cuda") % 243).byte()
+    scales = torch.linspace(0.01, 0.1, 20, device="cuda").half()
+    ratio = torch.arange(320, device="cuda").byte()
+    for start in range(0, 5120, 1024):
+        expected = weights._unpack(data, scales, ratio, start, 1024, 512)
+        actual = decode(data, scales, ratio, steps, weights.sign, start, 1024)
+        assert torch.equal(actual, expected.flatten())
