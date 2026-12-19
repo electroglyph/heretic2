@@ -710,3 +710,21 @@ def layer_factors(modifier, start, end, gain):
     return boost_factors(
         {str(i): costs[i] for i in range(start, end) if i in costs}, gain
     )
+
+
+def offline_plan(nominees, *, ara, preservation):
+    from . import raven_ara
+
+    arms = raven_ara.ARMS if ara else ("raven",)
+    # Compare each activation-screened window independently of historical winners.
+    paired = {
+        f"ara-{j}-fit{mode}-{arm}": dict(
+            row["parameters"], recipe="base", ara=arm, input_fit=mode
+        )
+        for mode in (0, 1, 2)
+        for j, row in enumerate(nominees)
+        for arm in arms
+    }
+    if ara and preservation:
+        paired.update(offline_options(paired.copy()))
+    return paired

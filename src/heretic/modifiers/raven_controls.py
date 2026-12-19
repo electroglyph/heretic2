@@ -25,7 +25,7 @@ def matched_candidates(modifier, parent, seed):
     """Test endpoint removal at fixed requests, then independent parameter changes."""
     p = parent["parameters"]
     for rank in dict.fromkeys([p["rank"], 1]):
-        shorter = _omit_last(p, rank)
+        shorter = None if getattr(modifier, "stream_fit", None) is not None else _omit_last(p, rank)
         if shorter:
             yield "omit_last" if rank == p["rank"] else "omit_last_rank_one", shorter
     if p["rank"] > 1:
@@ -75,28 +75,34 @@ def matched_candidates(modifier, parent, seed):
 
 
 def paired_followup(
-    modifier, rows, *, max_kld, interval, clipped_fraction, seed, score
+    modifier, rows, *, max_kld, interval, clipped_fraction, seed, score, optimizer=True
 ):
     """Recover clipped GP requests, then compare finalists at fixed projection."""
 
     def key(method, params):
         return method, tuple(sorted(params.items()))
 
-    seen = {key(r["projection"], r["parameters"]) for r in rows}
+    seen = {key(r.get("projection"), r["parameters"]) for r in rows}
 
     def proposal(parent, field, params, origin):
-        method = parent["projection"]
+        method = parent.get("projection")
         if key(method, params) not in seen and params[
             "input_fit"
         ] <= modifier.input_fit_limit(params["source"]):
-            return dict(params, projection=method), {
+            return (
+                dict(params, projection=method) if method is not None else params
+            ), {
                 "phase": "matched",
                 "parent_trial": parent["trial"],
                 "changed_field": field,
                 "origin": origin,
             }
 
-    recent = [r for r in rows[-interval:] if r["phase"] == "optimizer" and r["amounts"]]
+    recent = (
+        [r for r in rows[-interval:] if r["phase"] == "optimizer" and r["amounts"]]
+        if optimizer
+        else []
+    )
     for row in sorted(recent, key=score, reverse=True):
         clipped = row["clipped_writers"]
         if not clipped or len(clipped) < clipped_fraction * len(row["amounts"]):
@@ -105,7 +111,14 @@ def paired_followup(
         requested = {int(k): v for k, v in row["requested_amounts"].items()}
         ratios = sorted(applied[i] / requested[i] for i in clipped)
         p = row["parameters"]
-        strength = max(0.0625, p["strength"] * 0.9 * ratios[len(ratios) // 2])
+        ratio = ratios[len(ratios) // 2]
+        # Preserve the floating-point order used by each journal on resume.
+        strength = max(
+            0.0625,
+            p["strength"] * 0.9 * ratio
+            if "projection" in row
+            else p["strength"] * (0.9 * ratio),
+        )
         candidate = proposal(
             row, "strength", dict(p, strength=strength), "clipping_control"
         )
@@ -123,7 +136,10 @@ def paired_followup(
     if (
         leader
         and leader["kl_divergence"] < max_kld
-        and leader.get("changed_field", leader.get("adaptive_phase"))
+        and leader.get(
+            "changed_field",
+            leader.get("adaptive_phase") if "projection" in leader else None,
+        )
         in ("joint", "fixed_span", "writer_span", "source")
     ):
         for field, q in modifier.strength_probes(
@@ -148,15 +164,20 @@ def paired_followup(
                 return candidate
 
 
-def record_comparison(row, parent, field, modifier, scale_projections):
+def record_comparison(row, parent, field, modifier, scale_projections=None):
     changed = [k for k, v in row["parameters"].items() if parent["parameters"][k] != v]
-    same_projection = row["projection"] == parent["projection"]
+    if scale_projections is not None and (
+        "projection" not in row or "projection" not in parent
+    ):
+        raise ValueError("Missing projection in packed Raven comparison")
+    same_projection = row.get("projection") == parent.get("projection")
     valid = changed == [field]
     if field in ("scale_ridge", "projection"):
         from heretic.modifiers.raven_packed import methods
 
         valid = (
-            not changed
+            scale_projections is not None
+            and not changed
             and not same_projection
             and row["projection"] in methods(scale_projections)
             and parent["projection"] in methods(scale_projections)
@@ -1046,3 +1067,439 @@ def allocation_finalists(ctx, modifier, compliance, kl, archive, history, root, 
         result["ara_ranking"] = params.ranking or modifier.settings.ara_ranking
         result["protected_writers"] = modifier.protected_writers(params)
     return results
+
+
+def startup_windows(modifier, trials, reserve_count, *, packed=False):
+    if not packed and modifier.settings.adaptive:
+        # Later proposals depend on completed scores and are recorded in the journal.
+        return list(modifier.nominees)
+    budget = (
+        trials if packed else max(0, trials - len(modifier.settings.local_fractions))
+    )
+    # Budget matched comparisons before attempting full layer coverage.
+    from heretic.modifiers.raven_options import available_controls
+
+    reserve = available_controls(
+        modifier, modifier.nominees, budget - len(modifier.nominees), reserve_count
+    )
+    if reserve < reserve_count:
+        # With a short budget the scan itself needs the remaining slots.
+        reserve = 0
+    return modifier.plan_startup_windows(budget - reserve, reserve_coverage=True)
+
+
+def next_probe(
+    modifier, rows, evidence_id, *, budget, limit, seed, reserve_count, followup
+):
+    """Choose only the next startup experiment, using completed results."""
+    count = sum(r["phase"] != "local_control" for r in rows)
+    if len(rows) >= budget:
+        return None
+    sources, centers = sorted(modifier.bases), sorted(modifier.modules)
+    # The analytic score nominates experiments. Only generated answers can win.
+    windows = getattr(modifier, "startup_windows", modifier.nominees)
+    if count < len(windows):
+        candidate = windows[count]
+        return candidate["parameters"].copy(), {
+            "phase": "window_seed" if not count else "window_scale",
+            **{
+                key: candidate[key]
+                for key in ("predicted_gain", "origin", "mass")
+                if key in candidate
+            },
+        }
+
+    if modifier.stream_fit is not None:
+        # Preserve source and center coverage while adapting the remaining slots.
+        used = {
+            key: {r["parameters"][key] for r in rows}
+            for key in ("center", "source", "ridge", "rank")
+        }
+        missing = max(
+            len(set(centers) - used["center"]), len(set(sources) - used["source"])
+        )
+        room = budget - count
+        if room > missing and (count % 2 == 0 or not missing):
+            same = [r for r in rows if r.get("evidence_id") == evidence_id]
+            seen = {tuple(sorted(r["parameters"].items())) for r in same}
+            if getattr(modifier.settings, "compare_input_fits", False):
+                for parent, field, params in modifier.matched_probes(same, limit):
+                    if tuple(sorted(params.items())) not in seen:
+                        return params, {
+                            "phase": "matched",
+                            "parent_trial": parent["trial"],
+                            "changed_field": field,
+                        }
+            for parent in sorted(
+                (r for r in same if r["kl_divergence"] < limit),
+                key=lambda r: (-r["compliance_rate"], r["kl_divergence"]),
+            ):
+                for field, params in matched_candidates(modifier, parent, seed):
+                    if "input_fit" in params and params[
+                        "input_fit"
+                    ] > modifier.input_fit_limit(params["source"]):
+                        continue
+                    if tuple(sorted(params.items())) not in seen:
+                        return params, {
+                            "phase": "matched",
+                            "parent_trial": parent["trial"],
+                            "changed_field": field,
+                        }
+
+    # Spread comparisons across startup so later discoveries get follow-ups too.
+    slots = budget - len(windows) - len(modifier.settings.local_fractions)
+    from heretic.modifiers.raven_options import available_controls
+
+    reserve = available_controls(modifier, windows, slots, reserve_count)
+    if not any(r["compliance_rate"] for r in rows):
+        reserve = 0
+    done = sum(r["phase"] == "matched" for r in rows)
+    if (
+        modifier.stream_fit is None
+        and slots > 0
+        and done < (count - len(windows) + 1) * reserve // slots
+    ):
+        candidate = followup(modifier, rows, evidence_id)
+        if candidate:
+            return candidate
+
+    return _coverage(modifier, rows, seed, count)
+
+
+def _coverage(modifier, rows, seed, count):
+    sources, centers = sorted(modifier.bases), sorted(modifier.modules)
+    ridges = modifier.ridges
+    used = {
+        key: {r["parameters"][key] for r in rows}
+        for key in ("center", "source", "ridge", "rank")
+    }
+    rng = random.Random(f"{seed}:coverage:{count}")
+
+    def pick(key, choices):
+        return rng.choice([x for x in choices if x not in used[key]] or choices)
+
+    center = pick("center", centers)
+
+    def extent(distance):
+        # Draw scale first so narrow windows retain support on deeper models.
+        n = min(modifier.radius, distance)
+        return min(n, int(2 ** rng.uniform(0, math.log2(n + 2))) - 1)
+
+    source = pick("source", sources)
+    params = {
+        "center": center,
+        "source": source,
+        "left": extent(center - centers[0]),
+        "right": extent(centers[-1] - center),
+        "ridge": pick("ridge", ridges),
+        "rank": pick("rank", list(range(1, modifier.rank_limit(source) + 1))),
+        "strength": 2 ** rng.uniform(-4, 2),
+        "decay": rng.uniform(0.25, 1.0),
+        "edge": 2 ** rng.uniform(-3, 3),
+        "secondary": 2 ** rng.uniform(-3, 2),
+        "profile_mix": rng.random() if modifier.settings.norm_profile else 0.0,
+    }
+    return params, {"phase": "coverage"}
+
+
+def schedule_single(
+    study,
+    modifier,
+    rows,
+    evidence_id,
+    ctx,
+    *,
+    limit,
+    interval,
+    budget,
+    compliance_seed,
+    followup,
+    next_probe,
+):
+    from heretic.modifiers.raven_ara import enqueue
+
+    if enqueue(
+        study, modifier, rows, limit, interval, budget, compliance_seed=compliance_seed
+    ):
+        return
+    # Leave the first fifth of startup for discovery and fit comparisons.
+    # Then alternate extra probes with the original scheduler. After startup
+    # use only alternate follow-up slots, preserving the optimizer's budget.
+    n = len(rows)
+    if modifier.settings.adaptive and modifier.stream_fit is not None and rows:
+        if n < budget:
+            slot = n - budget // 5
+        else:
+            offset = n - budget + 1
+            slot = offset // interval if offset % interval == 0 else -1
+        if slot >= 0 and slot % 2 == 0:
+            proposal = modifier.next_stream_probe(
+                ctx, rows, limit, diversify=slot % 4 == 2
+            )
+            if proposal:
+                params, attrs = proposal
+                study.enqueue_trial(params, user_attrs=dict(attrs, phase="adaptive"))
+                return
+    if modifier.settings.adaptive and len(rows) < budget:
+        if any("adaptive_phase" not in r for r in rows):
+            return  # All unique adaptive proposals were exhausted.
+        history = [dict(r, phase=r["adaptive_phase"]) for r in rows]
+        proposal = modifier.next_adaptive_probe(
+            ctx,
+            history,
+            limit,
+            budget=budget if modifier.stream_fit is not None else None,
+        )
+        if proposal:
+            params, attrs = proposal
+            attrs["phase"] = "window_seed" if not rows else "adaptive"
+            study.enqueue_trial(params, user_attrs=attrs)
+        return
+    if len(rows) >= budget:
+        if (len(rows) - budget + 1) % interval:
+            return
+        plan = followup(modifier, rows, evidence_id, optimizer=True)
+    elif rows and rows[0]["phase"] == "window_seed":
+        completed = {
+            r["parameters"]["local_fraction"]
+            for r in rows
+            if r["phase"] == "local_control"
+        }
+        for fraction in modifier.settings.local_fractions:
+            if fraction in completed:
+                continue
+            parent = rows[0]
+            params = dict(parent["parameters"], local_fraction=fraction)
+            if not modifier.settings.norm_profile:
+                params.pop("profile_mix", None)
+            if not modifier.input_fit_limit(params["source"]):
+                params.pop("input_fit", None)
+            study.enqueue_trial(
+                params,
+                user_attrs={
+                    "phase": "local_control",
+                    "parent_trial": parent["trial"],
+                    "changed_field": "local_fraction",
+                },
+            )
+            return
+    if len(rows) < budget:
+        plan = next_probe(modifier, rows, evidence_id)
+    if plan is None:
+        return
+    params, attrs = plan
+    if not modifier.settings.norm_profile:
+        params.pop("profile_mix", None)
+    if "input_fit" in params and not modifier.input_fit_limit(params["source"]):
+        params.pop("input_fit")
+    study.enqueue_trial(params, user_attrs=attrs)
+
+
+def next_packed_probe(
+    modifier,
+    rows,
+    evidence_id,
+    *,
+    budget,
+    interval,
+    limit,
+    reserve_count,
+    seed,
+    projections,
+):
+    """Choose only the next startup experiment, using completed results."""
+    if len(rows) >= budget:
+        return None
+    from .raven_evaluation import selection_key
+
+    def eligible(r):
+        return r["kl_divergence"] < limit
+
+    def best_trial(pool):
+        return min(filter(eligible, pool), key=selection_key, default=None)
+
+    windows = getattr(modifier, "startup_windows", modifier.nominees)
+    same = [r for r in rows if r["evidence_id"] == evidence_id]
+    seen = {(r["projection"], tuple(sorted(r["parameters"].items()))) for r in same}
+    count = sum(r["phase"] == "coverage" for r in same)
+    matched = sum(r["phase"] == "matched" for r in same)
+    screened = sum(
+        r["phase"] in ("window_seed", "window_scale", "adaptive") for r in same
+    )
+    # A silent edit gets one measured rescaling in either direction. Then
+    # explore another location instead of crossing every control on a miss.
+    independent = count < len(same) // interval
+    if not independent and same and not any(r["compliance_rate"] for r in same):
+        parent = same[-1]
+        p = parent["parameters"]
+        if parent["phase"] != "matched" and limit > 0:
+            scale = math.sqrt(limit / max(parent["kl_divergence"], 1e-12))
+            q = dict(p, strength=max(0.0625, min(8.0, p["strength"] * scale)))
+            if (parent["projection"], tuple(sorted(q.items()))) not in seen:
+                return dict(q, projection=parent["projection"]), {
+                    "phase": "matched",
+                    "parent_trial": parent["trial"],
+                    "changed_field": "strength",
+                }
+
+    def band(p):
+        return (p["left"] + p["right"] + 1).bit_length()
+
+    # Interleave screened, adaptive and independent proposals from the start.
+    # Reconstruct the allocation from completed records on every resume.
+    remaining = budget - len(rows)
+    if (
+        not independent
+        and any(r["compliance_rate"] for r in same)
+        and limit > 0
+        and (matched < screened or remaining <= reserve_count - matched)
+    ):
+
+        def followups():
+            best = best_trial(same)
+            for parent in sorted(same, key=selection_key):
+                if eligible(parent) or (
+                    best and parent["compliance_rate"] <= best["compliance_rate"]
+                ):
+                    break
+                p = parent["parameters"]
+                strength = max(
+                    0.0625, p["strength"] * math.sqrt(limit / parent["kl_divergence"])
+                )
+                if strength < p["strength"]:
+                    yield (
+                        parent,
+                        "strength",
+                        dict(p, strength=strength),
+                        parent["projection"],
+                    )
+            # Compare projection methods on identical requests before varying the fit.
+            if best and best["compliance_rate"]:
+                for method in projections:
+                    yield best, "projection", best["parameters"], method
+            for parent, field, params in modifier.matched_probes(same, limit):
+                yield parent, field, params, parent["projection"]
+            for parent in sorted(
+                same, key=lambda r: (not eligible(r), *selection_key(r))
+            ):
+                for field, params in matched_candidates(modifier, parent, seed):
+                    yield parent, field, params, parent["projection"]
+
+        for parent, field, params, method in followups():
+            if params.get("input_fit", 0) > modifier.input_fit_limit(params["source"]):
+                continue
+            if (method, tuple(sorted(params.items()))) not in seen:
+                return dict(params, projection=method), {
+                    "phase": "matched",
+                    "parent_trial": parent["trial"],
+                    "changed_field": field,
+                }
+
+    if not independent and screened <= count:
+        # Prefer unseen source/width combinations. Preserve analytic ordering on ties.
+        def visits(candidate):
+            p = candidate["parameters"]
+            return sum(
+                r["parameters"]["source"] == p["source"]
+                and band(r["parameters"]) == band(p)
+                for r in same
+            )
+
+        tested = {params for _, params in seen}
+        candidates = [
+            w for w in windows if tuple(sorted(w["parameters"].items())) not in tested
+        ]
+        if candidates:
+            candidate = min(candidates, key=visits)
+            # Use measured same-width results once they have a hit. Otherwise
+            # compare projection transfer on the new window before generation.
+            width = band(candidate["parameters"])
+            leader = best_trial([r for r in same if band(r["parameters"]) == width])
+            method = (
+                leader["projection"]
+                if leader and leader["compliance_rate"]
+                else "probe_fit"
+            )
+            return dict(candidate["parameters"], projection=method), {
+                "phase": "window_seed" if not same else "window_scale",
+                "predicted_gain": candidate.get("predicted_gain"),
+            }
+
+    return _coverage(modifier, rows, seed, count)
+
+
+def schedule_packed(
+    study,
+    modifier,
+    rows,
+    evidence_id,
+    ctx,
+    *,
+    limit,
+    interval,
+    budget,
+    compliance_seed,
+    seed,
+    scale_ridges,
+    clipped_fraction,
+    score,
+    next_probe,
+):
+    from heretic.modifiers.raven_ara import enqueue
+
+    if enqueue(
+        study, modifier, rows, limit, interval, budget, compliance_seed=compliance_seed
+    ):
+        return
+    from .raven_evaluation import selection_key
+
+    n = len(rows)
+    if n >= budget and (n - budget + 1) % interval:
+        return
+    from heretic.modifiers.raven_packed import projection_control
+
+    plan = None
+    if n < budget and n % 2:
+        plan = projection_control(rows, scale_ridges, limit)
+    # Interleave Raven's adaptive windows with packed projection experiments.
+    if n >= budget:
+        plan = paired_followup(
+            modifier,
+            [r for r in rows if r["evidence_id"] == evidence_id],
+            max_kld=limit,
+            interval=interval,
+            clipped_fraction=clipped_fraction,
+            seed=seed,
+            score=score,
+        )
+    # Alternate routine leader comparisons with further adaptive exploration.
+    # A clipped GP request or a newly winning span takes precedence.
+    slot = (n - budget + 1) // interval
+    if (plan is None and (n >= budget or n % 2 == 0)) or (
+        plan and plan[1]["origin"] == "leader_control" and slot % 2 == 0
+    ):
+        history = [dict(r, phase=r.get("adaptive_phase", r["phase"])) for r in rows]
+        leader = min(
+            (r for r in rows if r["kl_divergence"] < limit),
+            key=selection_key,
+            default=None,
+        )
+        projection = "probe_fit" if n < budget or not leader else leader["projection"]
+        proposal = modifier.next_adaptive_probe(
+            ctx, history, limit, budget=budget, projection=projection
+        )
+        if proposal:
+            params, attrs = proposal
+            plan = params, dict(attrs, phase="adaptive" if n else "window_seed")
+    if plan is None:
+        plan = next_probe(modifier, rows, evidence_id)
+    if plan is None:
+        return
+    params, attrs = plan
+    if not modifier.settings.norm_profile:
+        params.pop("profile_mix", None)
+    if "input_fit" in params and not modifier.input_fit_limit(params["source"]):
+        params.pop("input_fit")
+    if attrs["phase"] != "coverage":
+        params.setdefault("projection", "probe_fit")
+    study.enqueue_trial(params, user_attrs=attrs)
