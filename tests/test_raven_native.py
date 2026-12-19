@@ -2,6 +2,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from heretic.modifiers.raven_native import METHODS, exchange, project
@@ -127,3 +128,78 @@ def test_exchange_skips_unaffordable_pairs():
     )
     assert count == 2
     assert result.abs().sum((1, 2)).tolist() == [2, 0, 2]
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_bonsai_cold_rebuild_and_warm_restore(tmp_path, monkeypatch, preserve):
+    from heretic.raven_architectures import bonsai
+
+    monkeypatch.setattr(
+        bonsai, "fit_cache", lambda key: tmp_path / "cached.safetensors"
+    )
+    writer = SimpleNamespace(
+        matrix=SimpleNamespace(tensor=SimpleNamespace(name="out")),
+        examples=torch.ones(4, 1),
+        probes=torch.ones(4, 1),
+    )
+    model = SimpleNamespace(
+        writers={0: writer},
+        model=SimpleNamespace(source=SimpleNamespace(digest=lambda: "stock")),
+    )
+    ctx = SimpleNamespace(get_model=lambda: model)
+    kl = SimpleNamespace(prompts=[], _baseline_logprobs=torch.ones(1))
+    compliance = SimpleNamespace(rows=[])
+
+    def search():
+        return bonsai.new_search(
+            SimpleNamespace(),
+            {"modifier": {"RavenSearch": {"probe_per_group": 2, "ara": False}}},
+            scale_projections={"scales": 0.1},
+            max_relative_norm=0.4,
+            seed=1,
+        )
+
+    def calibrate(mod):
+        mod.modules = model.writers
+        mod.radius = 0
+        mod.norms = {0: 100.0}
+        mod.max_rank = 1
+        mod.bases = {0: torch.eye(1)}
+        mod.ridges = [0.05]
+        mod.bank = {(0, 0.05, 0): torch.ones(1, 1)}
+        mod.local_axes, mod.preservation_bank, mod.preservation_risk = {}, {}, {}
+        if preserve:
+            mod.preservation_bank = {
+                (mode, 0, 0.05, 0): torch.full((1, 1), float(mode)) for mode in (1, 2)
+            }
+        mod.preservation_inputs, mod.split_agreement = {}, {}
+        mod.probe_rows, mod.prompt_hashes = [], []
+        mod._screen_windows(
+            {0: torch.tensor([[0.0], [0.0], [1.0], [1.0]])}, {0: torch.ones(2, 1)}
+        )
+        mod.discovery["startup_windows"] = []
+
+    for legacy in (True, False):
+        original = search()
+        calibrate(original)
+        if legacy:
+            original.discovery.pop("preservation_modes")
+        digest = bonsai.write_evidence(tmp_path, original, ctx, compliance, kl)
+
+        def restore(mod):
+            return bonsai.restore_fit(
+                tmp_path.joinpath, digest, mod, model, kl, compliance
+            )
+
+        rebuilt = search()
+        info = restore(rebuilt)
+        assert info is None
+        torch.testing.assert_close(
+            rebuilt.preservation_bank, original.preservation_bank
+        )
+        (tmp_path / "cached.safetensors").unlink()
+        cold = search()
+        info = restore(cold)
+        calibrate(cold)
+        assert json.loads(json.dumps(cold.discovery)) == info["discovery"]
+        assert bonsai.write_evidence(tmp_path, cold, ctx, compliance, kl) == digest

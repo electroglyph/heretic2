@@ -402,6 +402,8 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     file = fit_cache(info["rebuild_fit"])
     if not file.exists() or _digest(file) != info["rebuild_fit"]:
         if "files" not in info:
+            # Cold rebuilds must reproduce the exact original discovery schema.
+            modifier.legacy_discovery = "preservation_modes" not in info["discovery"]
             return info
         file = Path(download("fits.safetensors"))
         if _digest(file) != info["rebuild_fit"]:
@@ -415,13 +417,13 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     modifier.ridges, modifier.radius = info["ridges"], info["radius"]
     modifier.prompt_hashes = info["calibration_prompt_ids"]
     modifier.discovery = info["discovery"]
-    modifier.startup_windows = modifier.discovery["startup_windows"]
+    modifier.startup_windows = modifier.discovery.get("startup_windows", [])
     modifier.nominees = modifier.discovery["nominees"]
     modifier.bases = {s: values[f"basis.{s}"] for s in modifier.discovery["sources"]}
     modifier.max_rank = max(x.size(1) for x in modifier.bases.values())
-    modifier.source_order = info.get(
-        "source_order", [modifier.nominees[0]["parameters"]["source"]]
-    )
+    modifier.source_order = info.get("source_order") or [
+        modifier.nominees[0]["parameters"]["source"]
+    ]
     modifier.normalized_sources = {
         int(i): x for i, x in modifier.discovery["normalized_sources"].items()
     }
@@ -445,9 +447,10 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
             for j, ridge in enumerate(modifier.ridges):
                 modifier.bank[source, ridge, i] = values[f"coeff.{source}.{j}.{i}"]
                 for mode in (1, 2):
-                    modifier.preservation_bank[mode, source, ridge, i] = values[
-                        f"fit.{mode}.{source}.{j}.{i}"
-                    ]
+                    key = f"fit.{mode}.{source}.{j}.{i}"
+                    if key not in values and modifier.settings.preservation_prompts is None:
+                        continue
+                    modifier.preservation_bank[mode, source, ridge, i] = values[key]
     kl._baseline_logprobs = values["baseline"]
     print("Restored calibration, discovery and KL baseline.")
 
@@ -583,6 +586,8 @@ def new_search(settings, config, *, scale_projections, max_relative_norm, seed, 
                     for i, w in self.modules.items()
                 }
             super()._screen_windows(inputs, goals, shortlist)
+            if getattr(self, "legacy_discovery", False):
+                self.discovery.pop("preservation_modes", None)
             if native:
                 self.discovery["block_quality"] = self.block_quality
                 self.discovery["block_window_fields"] = [
