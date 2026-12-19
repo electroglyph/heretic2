@@ -367,3 +367,29 @@ def test_archive_rejects_mixed_decoder_prefixes_before_shard_access(
     )
     with pytest.raises(ValueError, match="one complete"):
         injection_tensors(stock, tmp_path, [0])
+
+
+def test_legacy_decoder_keeps_generation_cache(monkeypatch):
+    from heretic.raven_architectures import custom_code
+
+    class Legacy(torch.nn.Module):
+        def forward(self, past_key_values=None, **kwargs):
+            return (past_key_values or ()) + (1,)
+
+    class Native(torch.nn.Module):
+        def forward(self, cache=None, **kwargs):
+            return cache
+
+    monkeypatch.setattr(
+        custom_code, "CausalLMOutputWithPast", NS(__dataclass_fields__={"cache": None})
+    )
+    model = Legacy()
+    custom_code._adapt_generation_cache(model)
+    cache = model()
+    assert model(cache=cache) == (1, 1)
+    assert model(past_key_values=cache) == (1, 1)
+    with pytest.raises(ValueError, match="both"):
+        model(cache=cache, past_key_values=cache)
+    native = Native()
+    custom_code._adapt_generation_cache(native)
+    assert native(cache=cache) is cache

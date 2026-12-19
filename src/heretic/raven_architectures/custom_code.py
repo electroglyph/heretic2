@@ -2,6 +2,7 @@
 """Load a local auto-mapped causal decoder with legacy convolution cache support."""
 
 import importlib
+import inspect
 import json
 import re
 import sys
@@ -12,6 +13,24 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 from transformers.modeling_outputs import CausalLMOutputWithPast
+
+
+def _forward_legacy_cache(module, args, kwargs):
+    if "cache" in kwargs:
+        cache = kwargs.pop("cache")
+        if cache is not None:
+            if kwargs.get("past_key_values") is not None:
+                raise ValueError("Received both cache and past_key_values")
+            kwargs["past_key_values"] = cache
+    return args, kwargs
+
+
+def _adapt_generation_cache(model):
+    # Legacy decoders with **kwargs silently discard the renamed generation cache.
+    if "cache" in CausalLMOutputWithPast.__dataclass_fields__ and hasattr(model, "forward"):
+        params = inspect.signature(model.forward).parameters
+        if "past_key_values" in params and "cache" not in params:
+            model.register_forward_pre_hook(_forward_legacy_cache, with_kwargs=True)
 
 
 def load(model_path):
@@ -43,4 +62,5 @@ def load(model_path):
         device_map="cuda",
         attn_implementation="sdpa",
     ).eval()
+    _adapt_generation_cache(model)
     return model, AutoTokenizer.from_pretrained(model_path, local_files_only=True)
