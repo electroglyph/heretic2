@@ -35,7 +35,7 @@ def window_control(rows, projections, limit):
     seen = {(r["projection"], tuple(sorted(r["parameters"].items()))) for r in rows}
     silent = silent_projections(rows)
     for row in sorted(rows, key=selection_key):
-        if not row["compliance_rate"] or row["kl_divergence"] >= limit:
+        if not row["compliance_rate"]:
             continue
         p = row["parameters"]
         if p.get("companion") or p.get("allocation") or row["projection"] not in choices:
@@ -104,8 +104,8 @@ def projection_control(rows, ridges, limit, *, skipped=(), projections=None):
     parent = min(
         parents,
         key=lambda r: (
-            r["kl_divergence"] >= limit,
             -r["compliance_rate"],
+            not r["compliance_rate"] and r["kl_divergence"] >= limit,
             silent_error(r),
             r["kl_divergence"],
         ),

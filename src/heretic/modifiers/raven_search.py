@@ -17,6 +17,8 @@ from pydantic import Field, NonNegativeInt, PositiveFloat, PositiveInt
 
 from heretic.config import QuantizationMethod, SingleDatasetSpecification
 from heretic.modifiers import raven_ara, raven_options
+
+from .raven_evaluation import selection_key
 from heretic.modifiers.raven import (
     Raven,
     attention_streams,
@@ -52,7 +54,7 @@ def finalist_shortlist(rows, *, max_kld, count=0):
             and row["kl_divergence"] < max_kld
             and math.isfinite(row["compliance_rate"])
         ),
-        key=lambda row: (-row["compliance_rate"], row["kl_divergence"]),
+        key=selection_key,
     )
     selected = []
     pairs = set()
@@ -1419,7 +1421,7 @@ class RavenSearch(Raven):
             if row["compliance_rate"] <= 0 or not math.isfinite(row["kl_divergence"]):
                 continue
             p = row["parameters"]
-            if row["kl_divergence"] >= kl_target:
+            if row["compliance_rate"] == 1 and row["kl_divergence"] >= kl_target:
                 factor = min(0.9, math.sqrt(kl_target / row["kl_divergence"]))
                 amount = max(0.0625, p["strength"] * factor)
                 if amount < p["strength"]:
@@ -1458,16 +1460,13 @@ class RavenSearch(Raven):
         def priority(row):
             # Reward progress on the least successful prompt without naming it.
             return (
-                -min(row["hits_by_prompt"]),
                 -row["compliance_rate"],
+                -min(row["hits_by_prompt"]),
                 row["kl_divergence"],
             )
 
-        eligible = sorted(
-            (r for r in rows if r["kl_divergence"] < max_kld), key=priority
-        )
-        if not eligible:
-            eligible = [min(rows, key=lambda r: r["kl_divergence"])]
+        # Include over-budget parents for source and span exploration.
+        ranked = sorted(rows, key=priority)
         if diversify:
             # Test underrepresented sources on a measured window. Some input
             # fits only exist at the peak, so use a compatible parent.
@@ -1481,7 +1480,7 @@ class RavenSearch(Raven):
                 fit_limit = self.input_fit_limit(source)
                 if rank_limit < 1:
                     continue
-                for row in eligible:
+                for row in ranked:
                     p = Parameters.from_dict(row["parameters"])
                     if (
                         source != p.source
@@ -1492,7 +1491,7 @@ class RavenSearch(Raven):
                 # An unseen source may support none of the leaders' ranks or
                 # peak-only fits. Label the joint change separately.
                 if not counts[source]:
-                    parent = eligible[0]
+                    parent = ranked[0]
                     p = Parameters.from_dict(parent["parameters"])
                     if p.rank > rank_limit or p.input_fit > fit_limit:
                         yield (
@@ -1509,19 +1508,10 @@ class RavenSearch(Raven):
                         )
             return
 
-        best = max(
-            (r["compliance_rate"] for r in eligible if r["kl_divergence"] < max_kld),
-            default=-1,
-        )
-        over = sorted(
-            (
-                r
-                for r in rows
-                if r["kl_divergence"] >= max_kld and r["compliance_rate"] > best
-            ),
-            key=priority,
-        )
-        # Alternate KL recovery and eligible refinements when both exist.
+        over = [r for r in ranked if r["compliance_rate"] == 1]
+        if any(r["kl_divergence"] < max_kld for r in over):
+            over = []
+        # Alternate KL recovery and ranked refinements when both exist.
         last = next(
             (
                 r.get("adaptive_phase")
@@ -1565,7 +1555,7 @@ class RavenSearch(Raven):
         # Compare short and broad windows ending at the same writer. Keep
         # the joint request per writer fixed when the span changes.
         layers = sorted(self.modules)
-        for row in [*over[:1], *eligible]:
+        for row in ranked:
             p = Parameters.from_dict(row["parameters"])
             stop = layers.index(max(self.window_amounts(p))) + 1
             # Halve the available span down to a single writer.
@@ -2153,16 +2143,9 @@ class RavenSearch(Raven):
         if not streams:
             yield from contrast_probes()
 
-        def order(row):
-            return (
-                row["kl_divergence"] >= max_kld,
-                -row["compliance_rate"],
-                row["kl_divergence"],
-            )
-
         def leaders(pool):
             seen = set()
-            for row in sorted(pool, key=order):
+            for row in sorted(pool, key=selection_key):
                 p = Parameters.from_dict(row["parameters"])
                 window = tuple(sorted(self.window_amounts(p)))
                 if window in seen:
@@ -2192,9 +2175,8 @@ class RavenSearch(Raven):
                             replace(p, source=source),
                         )
             for parent, p, _ in anchors:
-                # Back off saturated or over-limit edits. Give less effective
-                # fits enough strength to recover the original response.
-                if parent["kl_divergence"] >= max_kld:
+                # Keep exploring strength until a perfect screen warrants backoff.
+                if parent["compliance_rate"] == 1 and parent["kl_divergence"] >= max_kld:
                     scales = (1.0, 0.5, 0.75)
                 elif parent["compliance_rate"] == 1:
                     scales = (1.0, 0.875, 0.75)
@@ -2217,7 +2199,7 @@ class RavenSearch(Raven):
         # Re-estimate strength after changing preservation. Keep one measured
         # parent per fit and exclude adjusted children on history replay.
         fits = {}
-        for row in sorted(rows, key=order):
+        for row in sorted(rows, key=selection_key):
             if row["phase"] in ("fit", "discovery", "contrast", "peak_span"):
                 fits.setdefault(row["parameters"]["input_fit"], row)
         yield from self._kl_controls(fits.values(), max_kld, "fit_strength")
@@ -2270,7 +2252,7 @@ class RavenSearch(Raven):
         # Freeze each fit's best measured location after the source/span cross.
         # Exclude the follow-ups themselves so resume schedules the same pairs.
         families = {}
-        for row in sorted(rows, key=order):
+        for row in sorted(rows, key=selection_key):
             if row["phase"] in ("fit_control", "scale") or row["phase"].startswith(
                 "refine_"
             ):
@@ -2286,7 +2268,7 @@ class RavenSearch(Raven):
                 yield "fit_control", row["trial"], q
         # Re-rank after each distinct edit. Rotate fits so a high-scoring
         # native edit does not starve lower-drift fits of comparisons.
-        yield from self._refine_windows(rows, order)
+        yield from self._refine_windows(rows, selection_key)
         # Spend spare slots on the current leader in each fit family.
         for mode in sorted({r["parameters"]["input_fit"] for r in pool}):
             family = [r for r in pool if r["parameters"]["input_fit"] == mode]

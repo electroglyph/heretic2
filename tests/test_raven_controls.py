@@ -422,7 +422,7 @@ def test_pair_budget_and_refinement_replay():
 
     rows = [single(1, 0.03, [8, 0]), single(2, 0.05, [0, 7]), single(3, 0.12, [0, 10])]
     p, attrs = complementary(rows, 0.1)
-    assert attrs["pair_trials"] == [1, 2]
+    assert attrs["pair_trials"] == [1, 3]
     pair = dict(p, companion=attrs["companion"])
     parent = dict(trial=4, parameters=pair, compliance_rate=0.9, kl_divergence=0.08)
     rows.append(parent)
@@ -438,7 +438,8 @@ def test_pair_budget_and_refinement_replay():
     rows.append(dict(parent, trial=5, parameters=plans[0][1], compliance_rate=0.8))
     assert next(pair_refinements(rows, 0.1)) == plans[1]
     parent["kl_divergence"] = 0.16
-    assert next(pair_refinements(rows, 0.1))[0] is rows[-1]
+    assert next(pair_refinements(rows, 0.1))[0] is parent
+    parent["compliance_rate"] = 1.0
     rows.pop()
     a, b, _ = Parameters.from_dict(next(pair_refinements(rows, 0.1))[1]).split_windows()
     assert a.strength == b.strength == pytest.approx(0.4 * (0.1 / 0.16) ** 0.5)

@@ -13,6 +13,16 @@ def _derived(trial):
     return trial.user_attrs.get("companion") or trial.user_attrs.get("allocation")
 
 
+def _search_values(trial):
+    # Replay legacy KL penalties and tied perfect screens without rewriting the journal.
+    from .raven_evaluation import search_score
+
+    result = trial.user_attrs.get("result", {})
+    if trial.values and len(trial.values) == 1 and "kl_divergence" in result and "compliance_rate" in result:
+        return [search_score(result)]
+    return trial.values
+
+
 def _saved_categories(trial, key):
     result = trial.user_attrs.get("result", {})
     return result if key == "projection" else result.get("parameters", {})
@@ -70,7 +80,7 @@ class RavenSampler(GPSampler):
                 raise ValueError(f"Cannot recover Raven {key} for trial {trial.number}")
             params[key] = saved[key]
             distributions[key] = space[key]
-        return create_trial(params=params, distributions=distributions, values=trial.values)
+        return create_trial(params=params, distributions=distributions, values=_search_values(trial))
 
     def sample_relative(self, study, trial, search_space):
         if (
@@ -89,6 +99,7 @@ class RavenSampler(GPSampler):
             completed = study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
             if any(
                 _derived(t) or not search_space.keys() <= t.params.keys()
+                or _search_values(t) != t.values
                 for t in completed
             ):
                 shadow = create_study(directions=study.directions)
@@ -110,12 +121,13 @@ class RavenSampler(GPSampler):
 
 
 def compliance_draw(study, rows, seed):
-    """Fit a separate, transient TPE solely to completed screen hit rates.
+    """Fit a transient TPE to hits, breaking perfect-screen ties by KL.
 
     Replay actual draws, including conditional fields, from this study only.
     The main GP keeps its own objective and persistent journal.
     """
     import optuna
+    from .raven_evaluation import search_score
 
     history = {r["trial"] - 1: r for r in rows}
     observations = [
@@ -152,7 +164,7 @@ def compliance_draw(study, rows, seed):
         seen.add(tuple(params.items()))
         shadow.add_trial(
             optuna.trial.create_trial(
-                params=params, distributions=space, value=row["compliance_rate"]
+                params=params, distributions=space, value=search_score(row)
             )
         )
     if not seen:

@@ -7,6 +7,8 @@ from dataclasses import dataclass, replace
 
 import torch
 
+from .raven_evaluation import selection_key
+
 ARMS = ("raven", "attention", "ffn", "combined")
 ROUTED_ARMS = ("routed", "joint_ffn", "joint_combined")
 
@@ -741,10 +743,9 @@ def paired_arm(rows, limit, attempted=(), modifier=None):
             if gains:
                 error = transfer_error(gains)
         return (
-            r["kl_divergence"] >= limit,
-            not r["compliance_rate"],
-            len(seen[key(r)]) == 1,
             -r["compliance_rate"],
+            not r["compliance_rate"] and r["kl_divergence"] >= limit,
+            len(seen[key(r)]) == 1,
             error,
             r["kl_divergence"],
         )
@@ -770,11 +771,11 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         and (n >= budget or n >= interval)
         and offset % interval == slot
     ):
-        from .raven_options import frontier, stronger
+        from .raven_options import frontier
 
         # Keep the original balanced controls interleaved after startup.
         balanced = n >= budget and (offset // interval) % 2 == 1
-        pair = next((stronger if balanced else frontier)(rows, limit), None)
+        pair = next(frontier(rows, limit, balanced=balanced), None)
         if pair:
             parent, params = pair
             if "projection" in parent:
@@ -815,16 +816,8 @@ def enqueue(study, modifier, rows, limit, interval, budget, *, compliance_seed=N
         and n % (2 * interval) == interval + 1
     ):
         # Compare an identical request with and without adaptive protection.
-        # Alternate between the constrained leader and the raw hit-rate leader.
-        candidates = sorted(
-            rows,
-            key=lambda r: (
-                (n // (2 * interval)) % 2 == 0 and r["kl_divergence"] >= limit,
-                -r["compliance_rate"],
-                r["kl_divergence"],
-                r["trial"],
-            ),
-        )
+        # Keep the best measured screen as the parent even above the export cutoff.
+        candidates = sorted(rows, key=selection_key)
         seen = {
             (r.get("projection"), tuple(sorted(r["parameters"].items()))) for r in rows
         }
@@ -941,13 +934,11 @@ def strength_controls(modifier, seeds, limit):
         for r in seeds
         if r["phase"] in ("discovery", "contrast")
         and r["parameters"].get("ara", "raven") == "raven"
-        and 0 < r["kl_divergence"] < limit
+        and 0 < r["kl_divergence"]
         and 0 < r["compliance_rate"] < 1
         and r["parameters"]["strength"] < 8
     ]
-    for parent in sorted(
-        parents, key=lambda r: (-r["compliance_rate"], r["kl_divergence"])
-    ):
+    for parent in sorted(parents, key=selection_key):
         p = modifier.parameters_class.from_dict(parent["parameters"])
         kl = parent["kl_divergence"]
         paired = {
@@ -983,14 +974,6 @@ def independent_search(modifier, rows, limit, budget):
     slots = len(arms) + 1
     per_writer = None if budget is None else max(1, budget // slots)
 
-    def order(row):
-        return (
-            row["kl_divergence"] >= limit,
-            -row["compliance_rate"],
-            row["kl_divergence"],
-            row["trial"],
-        )
-
     def proposals():
         histories = {arm: [] for arm in arms}
         shared = []
@@ -1024,7 +1007,7 @@ def independent_search(modifier, rows, limit, budget):
         # writer's own measured frontier, with shared controls last on ties.
         def priority(arm):
             own = histories.get(arm, ())
-            return counts[arm], arm is None, min(map(order, own), default=())
+            return counts[arm], arm is None, min(map(selection_key, own), default=())
 
         for arm in sorted(counts, key=priority):
             if arm is not None:
@@ -1055,7 +1038,7 @@ def independent_search(modifier, rows, limit, budget):
 
             # Compare live leaders in both directions. Do not feed a transfer
             # back into a standalone search and displace its next proposal.
-            ranked = sorted(rows, key=order)
+            ranked = sorted(rows, key=selection_key)
             leaders = {}
             for row in ranked:
                 leaders.setdefault(row["parameters"].get("ara", "raven"), row)

@@ -1394,10 +1394,11 @@ def test_adaptive_refits_each_family_after_cross_and_replays():
                 yield parent, q
 
     first = list(controls())
-    assert {parent for parent, _ in first} == {2, 3}
-    assert {q.strength for parent, q in first if parent == 3} >= {
-        0.35 * 0.875,
-        0.35 * 1.125,
+    # A perfect screen on the exclusive cutoff is a useful refinement parent.
+    assert {parent for parent, _ in first} == {2, 4}
+    assert {q.strength for parent, q in first if parent == 4} >= {
+        0.7 * 0.875,
+        0.7 * 1.125,
     }
     assert any(q.input_fit == 2 and q.ridge == 1 and q.rank == 1 for _, q in first)
     assert {q.rank for _, q in first if q.ridge == p.ridge} >= {1, 2, 3}
@@ -1596,7 +1597,7 @@ def test_stream_exploration_recovers_kl_and_covers_sources():
 
     rows = [
         row(1, dict(seed, strength=1.0), 0.06, [10, 10, 0, 10]),
-        row(2, seed, 0.22, [10, 10, 9, 10]),
+        row(2, seed, 0.22, [10, 10, 10, 10]),
         row(3, dict(seed, strength=1.75), 0.12, [9, 9, 3, 10]),
     ]
     params, attrs = mod.next_stream_probe(ctx, rows, 0.1, diversify=False)
@@ -1608,11 +1609,11 @@ def test_stream_exploration_recovers_kl_and_covers_sources():
     ) == (params, attrs)
     rows.append(dict(row(4, params, 0.08, [7, 8, 4, 9]), **attrs))
     phase, parent, _ = next(mod._stream_probes(rows, 0.1, False))
-    assert phase == "stream_span" and parent == 4
+    assert phase == "stream_span" and parent == 2
     sources = set(mod.bases) - {seed["source"]}
     for trial in range(len(sources)):
         phase, parent, p = next(mod._stream_probes(rows, 0.1, True))
-        assert phase == "stream_source" and parent == 4
+        assert phase == "stream_source" and parent == 2
         sources.remove(p.source)
         rows.append(row(trial + 5, p.to_dict(), 0.08, [1, 1, 1, 1]))
     assert not sources
@@ -1643,8 +1644,8 @@ def test_stream_probes_follow_layout_and_prompt_scores(layers):
             "trial": 1,
             "parameters": seed,
             "kl_divergence": 0.04,
-            "hits_by_prompt": [5, 0, 5],
-            "compliance_rate": 10 / 15,
+            "hits_by_prompt": [5, 0, 4],
+            "compliance_rate": 9 / 15,
         },
         {
             "trial": 2,
@@ -2812,7 +2813,7 @@ def test_joint_reference_correction_balances_target_drift_and_benign_energy():
         assert gain == expected
 
 
-def test_ara_budget_ties_follow_eligible_standalone_leader():
+def test_ara_budget_ties_follow_highest_compliance_standalone_leader():
     from heretic.modifiers.raven_ara import ARMS, independent_search
 
     mod = window_search()
@@ -2826,7 +2827,7 @@ def test_ara_budget_ties_follow_eligible_standalone_leader():
     ]
     rows.append(dict(rows[0], trial=len(rows) + 1, phase="ara_transfer",
                      compliance_rate=1.0, parameters=dict(rows[0]["parameters"], strength=0.2)))
-    assert next(independent_search(mod, rows, 0.1, 40))[2].ara == ARMS[-2]
+    assert next(independent_search(mod, rows, 0.1, 40))[2].ara == ARMS[-1]
 
 
 def test_preservation_order_covers_writers_before_more_modes():

@@ -187,9 +187,9 @@ def test_gain_policy_uses_misses_progress_cost_and_screen_status():
         gains(row(30), row(32, 1.125, 0.9))[0] < gains(row(30), row(32, 1.125, 0.13))[0]
     )
     assert gains(row(30), row(39, 1.125)) == [1.125 + 4 / 256]
-    assert gains(row(39, 2.0, source=2)) == []
+    assert gains(row(39, 2.0, source=2)) == [1.0]
     assert gains(row(30), row(40, 1.125, 0.1)) == [1.0625]
-    assert gains(row(30), row(40, 1.125, 0.099)) == []
+    assert gains(row(30), row(40, 1.125, 0.099)) == [1.0625]
     fine = list(stronger([row(39), row(40, 1.03125), row(38, source=1)], 0.1))
     assert [p["boost"] for _, p in fine] == [1.015625]
 
@@ -225,7 +225,8 @@ def test_offline_measured_sequence_reacts_to_results_and_replays():
             kl_divergence=0.09,
         )
     )
-    assert not list(probes)
+    # Refine below the cutoff too, preserving the perfect-screen bracket.
+    assert next(probes)[1]["boost"] == 1.015625
 
 
 def test_boost_pause_requires_distinct_failures_and_new_discovery():
@@ -257,7 +258,7 @@ def test_boost_pause_requires_distinct_failures_and_new_discovery():
     add(4, 0.6, 1.125)
     assert not list(frontier(rows, 0.1))
     add(5, 1.0)
-    assert not list(frontier(rows, 0.1))
+    assert next(frontier(rows, 0.1))[1]["boost"] < 1
 
 
 def test_pair_scores_excluded_from_gp(monkeypatch):
@@ -349,3 +350,49 @@ def test_fine_gain_bisects_narrow_brackets_and_stops_at_resolution():
     assert gains(row(0, .99), row(2, .98)) == [1 + 1 / 256]
     assert gains(row(0, .99), row(1, 1)) == []
     assert gains(row(0, .99), row(1, .98)) == []
+
+
+@pytest.mark.parametrize("projection", [None, "probe_reconstruct"])
+def test_search_strength_then_kl_recovery(projection):
+    from heretic.modifiers.raven_options import frontier
+    from heretic.modifiers.raven_search import finalist_shortlist
+
+    def row(gain, hits, kl):
+        return dict(trial=len(rows) + 1, parameters=dict(boost=gain),
+                    prompt_count=40, compliance_rate=hits / 40,
+                    kl_divergence=kl, projection=projection)
+
+    rows = []
+    rows.append(row(1., 20, .08))
+    rows.append(row(1.125, 19, .12))
+    parent, spec = next(frontier(rows, .1))
+    assert parent is rows[0] and spec["boost"] == 1.5
+    rows.append(row(1.5, 40, .18))
+    assert next(frontier(rows, .1))[1]["boost"] == 1.3125
+    assert finalist_shortlist(rows, max_kld=.1) == [rows[0]]
+    rows.append(row(1.3125, 40, .09))
+    assert next(frontier(rows, .1))[1]["boost"] < 1.3125
+    assert finalist_shortlist(rows, max_kld=.1) == [rows[-1]]
+
+
+def test_resume_gp_revalues_legacy_scores_without_changing_journal(monkeypatch):
+    from heretic.modifiers.raven_evaluation import search_score
+
+    observed = []
+    study = optuna.create_study(direction="maximize")
+    for hits, kl, stored in [(39, .02, .99), (40, .2, -.2), (40, .04, 1.02)]:
+        t = study.ask()
+        t.suggest_float("strength", 0.1, 1.)
+        result = dict(compliance_rate=hits / 40, kl_divergence=kl)
+        t.set_user_attr("result", result)
+        study.tell(t, stored)
+    def record(self, study, trial, space):
+        observed.extend(t.value for t in study.trials if t.state.is_finished())
+        return {}
+    monkeypatch.setattr(GPSampler, "sample_relative", record)
+    sampler = RavenSearch.sampler_class(seed=1, n_startup_trials=1)
+    study.ask()
+    sampler.sample_relative(study, study.trials[-1], study.trials[0].distributions)
+    assert observed[0] < observed[1] < observed[2]
+    assert observed == [search_score(t.user_attrs["result"]) for t in study.trials[:3]]
+    assert [t.value for t in study.trials[:3]] == [.99, -.2, 1.02]

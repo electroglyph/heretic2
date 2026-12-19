@@ -122,13 +122,18 @@ def score_compliance(ctx, scorer, seed, temperature, top_p, *, strict=False):
 
 
 def objective_score(row, *, max_kld=None):
-    # Keep infeasible proposals below every eligible score. Retain their
-    # measured compliance for strength recovery and paired comparisons.
-    if max_kld is not None and not row["kl_divergence"] < max_kld:
-        return -row["kl_divergence"]
+    # Older notebooks pass max_kld. Eligibility belongs to selection and export.
     # Even full coverage adds less than one hit.
     coverage = row["distinct_hits"] / (len(row["hits_by_prompt"]) + 1)
     return row["compliance_rate"] + coverage / row["prompt_count"]
+
+
+def search_score(row):
+    """A perfect screen beats any partial screen. Among perfect screens minimize KL."""
+    rate = row["compliance_rate"]
+    if rate == 1:
+        return 1 + 1 / (1 + max(0.0, row["kl_divergence"]))
+    return objective_score(row) if "distinct_hits" in row else rate
 
 
 def selection_key(row):
@@ -620,6 +625,6 @@ def optimize_trials(
         trial.set_user_attr("result", result)
         if position and position > study.user_attrs.get("furthest_match_token", 0):
             study.set_user_attr("furthest_match_token", position)
-        return objective_fn(result)
+        return search_score(result) if result["compliance_rate"] == 1 else objective_fn(result)
 
     study.optimize(objective, n_trials=remaining, callbacks=[advance])

@@ -4,6 +4,8 @@ import math
 import random
 from collections import Counter
 
+from .raven_evaluation import selection_key
+
 
 def _omit_last(p, rank):
     # Assumes the model has one writer per layer. Only flat windows preserve retained
@@ -125,17 +127,9 @@ def paired_followup(
         if candidate:
             return candidate
 
-    def priority(row):
-        return (
-            row["kl_divergence"] >= max_kld,
-            -row["compliance_rate"],
-            row["kl_divergence"],
-        )
-
-    leader = min(rows, key=priority, default=None)
+    leader = min(rows, key=selection_key, default=None)
     if (
         leader
-        and leader["kl_divergence"] < max_kld
         and leader.get(
             "changed_field",
             leader.get("adaptive_phase") if "projection" in leader else None,
@@ -152,10 +146,10 @@ def paired_followup(
     counts = Counter(r["parent_trial"] for r in rows if r["phase"] == "matched")
     pool = sorted(
         (r for r in rows if r["phase"] not in ("matched", "local_control")),
-        key=priority,
+        key=selection_key,
     )
     pool[:2] = sorted(
-        pool[:2], key=lambda r: (r["kl_divergence"] >= max_kld, counts[r["trial"]])
+        pool[:2], key=lambda r: (-r["compliance_rate"], counts[r["trial"]])
     )
     for parent in pool:
         for field, params in matched_candidates(modifier, parent, seed):
@@ -250,10 +244,9 @@ def complementary(rows, limit):
             continue
         # A ranking heuristic only. The combined edit gets a fresh full screen.
         cost = a["kl_divergence"] + b["kl_divergence"]
-        # KL is not additive. Prefer affordable pairs, keeping higher-cost
-        # candidates available when the cheaper comparisons are exhausted.
+        # KL is not additive. Use estimated cost only to break coverage ties.
         within = max(a["kl_divergence"], b["kl_divergence"]) < limit
-        key = (within, cost < limit, min(union), sum(union), extra, -cost)
+        key = (min(union), sum(union), extra, within, cost < limit, -cost)
         if best is None or key > best[0]:
             best = key, a, b
     if best:
@@ -288,11 +281,7 @@ def pair_refinements(rows, limit):
         (r["compliance_rate"] for r in rows if r["kl_divergence"] < limit), default=0
     )
 
-    # Prefer the best feasible pair and an over-budget challenger with more hits.
-    def order(r):
-        return r["kl_divergence"] >= limit, -r["compliance_rate"], r["kl_divergence"]
-
-    for row in sorted(pairs, key=order):
+    for row in sorted(pairs, key=selection_key):
         rate, kl = row["compliance_rate"], row["kl_divergence"]
         if rate < eligible or (kl >= limit and rate <= eligible):
             continue
@@ -300,12 +289,10 @@ def pair_refinements(rows, limit):
         companion = json.loads(p["companion"])
         q = companion["parameters"]
         changes = []
-        if kl >= limit and limit > 0:
+        if rate == 1 and kl >= limit and limit > 0:
             scale = math.sqrt(limit / kl)
             changes.append((scale, scale))
         for factor in refinement_factors(rate, rows):
-            if factor > 1 and kl >= limit:
-                continue
             changes.extend(((factor, 1), (1, factor), (factor, factor)))
         for left, right in changes:
             a, b = p["strength"] * left, q["strength"] * right
@@ -923,9 +910,7 @@ def joint_probe(modifier, ctx, rows, limit):
     ]
     if not candidates:
         return
-    parent = min(candidates, key=lambda r: (
-        r["kl_divergence"] >= limit, -r["compliance_rate"], r["kl_divergence"], r["trial"]
-    ))
+    parent = min(candidates, key=selection_key)
     if any(
         r.get("parent_trial") == parent["trial"]
         and r.get("sensitivity", {}).get("stage") == "joint"
@@ -1237,10 +1222,7 @@ def next_probe(
                             "parent_trial": parent["trial"],
                             "changed_field": field,
                         }
-            for parent in sorted(
-                (r for r in same if r["kl_divergence"] < limit),
-                key=lambda r: (-r["compliance_rate"], r["kl_divergence"]),
-            ):
+            for parent in sorted(same, key=selection_key):
                 for field, params in matched_candidates(modifier, parent, seed):
                     if "input_fit" in params and params[
                         "input_fit"
@@ -1417,14 +1399,13 @@ def next_packed_probe(
     """Choose only the next startup experiment, using completed results."""
     if len(rows) >= budget:
         return None
-    from .raven_evaluation import selection_key
     from .raven_packed import initial_projection
 
     def eligible(r):
         return r["kl_divergence"] < limit
 
     def best_trial(pool):
-        return min(filter(eligible, pool), key=selection_key, default=None)
+        return min(pool, key=selection_key, default=None)
 
     windows = getattr(modifier, "startup_windows", modifier.nominees)
     same = [r for r in rows if r["evidence_id"] == evidence_id]
@@ -1466,9 +1447,7 @@ def next_packed_probe(
         def followups():
             best = best_trial(same)
             for parent in sorted(same, key=selection_key):
-                if eligible(parent) or (
-                    best and parent["compliance_rate"] <= best["compliance_rate"]
-                ):
+                if eligible(parent) or parent["compliance_rate"] < 1:
                     break
                 p = parent["parameters"]
                 strength = max(
@@ -1491,9 +1470,7 @@ def next_packed_probe(
                         yield best, "projection", best["parameters"], method
             for parent, field, params in modifier.matched_probes(same, limit):
                 yield parent, field, params, parent["projection"]
-            for parent in sorted(
-                same, key=lambda r: (not eligible(r), *selection_key(r))
-            ):
+            for parent in sorted(same, key=selection_key):
                 for field, params in matched_candidates(modifier, parent, seed):
                     yield parent, field, params, parent["projection"]
 
@@ -1564,7 +1541,6 @@ def schedule_packed(
         study, modifier, rows, limit, interval, budget, compliance_seed=compliance_seed
     ):
         return
-    from .raven_evaluation import selection_key
 
     n = len(rows)
     if n >= budget and (n - budget + 1) % interval:
@@ -1595,11 +1571,7 @@ def schedule_packed(
         plan and plan[1]["origin"] == "leader_control" and slot % 2 == 0
     ):
         history = [dict(r, phase=r.get("adaptive_phase", r["phase"])) for r in rows]
-        leader = min(
-            (r for r in rows if r["kl_divergence"] < limit),
-            key=selection_key,
-            default=None,
-        )
+        leader = min(rows, key=selection_key, default=None)
         projection = initial if n < budget or not leader else leader["projection"]
         proposal = modifier.next_adaptive_probe(
             ctx, history, limit, budget=budget, projection=projection

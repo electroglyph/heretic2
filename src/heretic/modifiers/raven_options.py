@@ -5,6 +5,8 @@ import math
 
 import torch
 
+from .raven_evaluation import selection_key
+
 RANKINGS = ("power", "load", "efficiency", "gain")
 RESTORE = ("row", "slice", "rank3", "rankfit")
 OPTIONS = (
@@ -230,13 +232,6 @@ def edit_norm(row):
 def geometry_controls(rows, limit):
     """Cross ranks and preservation at fixed strength, then match realized norms."""
 
-    def order(row):
-        return (
-            row["kl_divergence"] >= limit,
-            -row["compliance_rate"],
-            row["kl_divergence"],
-        )
-
     def key(p, method):
         return method, tuple(sorted(p.items()))
 
@@ -252,7 +247,7 @@ def geometry_controls(rows, limit):
         return measured.get(key(params, method))
 
     families = set()
-    for anchor in sorted(rows, key=order):
+    for anchor in sorted(rows, key=selection_key):
         p = anchor["parameters"]
         method = anchor.get("projection")
         family = p["ara"], method
@@ -317,14 +312,7 @@ def comparisons(rows, limit, *, geometry=True):
     for r in rows:
         seen.add(key(r["parameters"], r.get("projection")))
     leaders = {}
-    for r in sorted(
-        rows,
-        key=lambda x: (
-            x["kl_divergence"] >= limit,
-            -x["compliance_rate"],
-            x["kl_divergence"],
-        ),
-    ):
+    for r in sorted(rows, key=selection_key):
         leaders.setdefault((r["parameters"]["ara"], r.get("projection")), r)
     # Prioritize options with the fewest actual observations, including GP trials.
     from collections import Counter
@@ -464,6 +452,9 @@ def _next_gain(history, perfect):
     # A multiplier inherited by a different writer or window needs its own
     # unscaled control before the search can infer a response to strength.
     if 1.0 not in history:
+        parent = min(history.values(), key=selection_key)
+        if parent["compliance_rate"] > 0:
+            return parent, 1.0
         return
     levels = sorted(g for g in history if g >= 1)
     best = max(levels, key=lambda g: (history[g]["compliance_rate"], -g))
@@ -553,6 +544,27 @@ def boosts_stalled(rows):
     return floor >= 0 and not any(r["compliance_rate"] > floor for r in rows)
 
 
+def _wide_gain(history):
+    """Test one wider step after a small probe if the loss is within sampling noise."""
+    base = history.get(1.0)
+    if not base or not base.get("prompt_count"):
+        return
+    rate = base["compliance_rate"]
+    if rate <= 0 or (1 - rate) / 2 <= BOOSTS[1] - 1:
+        return
+    high = max(history)
+    if not 1 < high <= BOOSTS[1]:
+        return
+    error = math.sqrt(rate * (1 - rate) / base["prompt_count"])
+    if max(r["compliance_rate"] for g, r in history.items() if g > 1) < rate - error:
+        return
+    # Shrink the step with the remaining miss rate. Keep close finishes
+    # on the ordinary fine grid and avoid repeating an already tested gain.
+    target = 1 + min(0.5, 1 - rate)
+    gain = min(_COARSE_GAINS, key=lambda g: abs(g - target))
+    return base, gain
+
+
 def frontier(rows, limit=None, *, balanced=False):
     """Schedule a supported gain change, or return the slot to normal search."""
     from collections import Counter
@@ -564,8 +576,6 @@ def frontier(rows, limit=None, *, balanced=False):
         p = row["parameters"]
         gain = p.get("boost", 1.0)
         if row["compliance_rate"] == 1:
-            if limit is not None and row["kl_divergence"] < limit:
-                return
             perfect = True
         if gain != 1:
             visits[p.get("ara", "raven"), row.get("projection")] += 1
@@ -587,16 +597,17 @@ def frontier(rows, limit=None, *, balanced=False):
     floor = rate - (rate * (1 - rate) / count) ** 0.5 if count else 0
     options = []
     for history in groups.values():
-        proposal = _next_gain(history, perfect)
+        wide = _wide_gain(history) if not perfect else None
+        proposal = wide or _next_gain(history, perfect)
         if proposal:
             parent, gain = proposal
             if (
                 parent["compliance_rate"] < floor
-                or parent["compliance_rate"] <= stalled_at
+                or (not wide and parent["compliance_rate"] <= stalled_at)
             ):
                 continue
             family = parent["parameters"].get("ara", "raven"), parent.get("projection")
-            options.append((parent, gain, visits[family] if balanced else 0))
+            options.append((parent, gain, visits[family] if balanced and not perfect else 0))
 
     for parent, gain, _ in sorted(
         options,
@@ -716,7 +727,7 @@ def compliance_refinements(rows):
     """KL-independent local comparisons for screens without an Optuna study."""
     seen = [row["parameters"] for row in rows]
     leaders = {}
-    for row in sorted(rows, key=lambda r: (-r["compliance_rate"], r["kl_divergence"])):
+    for row in sorted(rows, key=selection_key):
         if row["compliance_rate"] > 0:
             leaders.setdefault(row["parameters"].get("ara", "raven"), row)
     for parent in leaders.values():
