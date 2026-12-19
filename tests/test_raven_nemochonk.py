@@ -181,3 +181,31 @@ def test_packed_gpu_and_delta_state():
             rtol=2e-5,
         )
     torch.testing.assert_close(state, expected)
+
+
+def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
+    from heretic.raven_architectures import nemochonk_model
+
+    net = tiny()
+    ids = torch.arange(22).view(2, 11)
+    mask = ids >= 3
+
+    def run():
+        cache = [{} for _ in net.model.layers]
+        prefill = net(ids[:, :-1], mask[:, :-1], cache)
+        return prefill, net(ids[:, -1:], mask, cache)
+
+    expected = run()
+    monkeypatch.setattr(nemochonk_model, "PREFILL_TOKENS", 6)
+    seen = []
+
+    def hook(module, inputs, output):
+        seen.append(inputs[0].shape[:2])
+
+    layer = net.model.layers[1]
+    with (
+        layer.attention.wo.register_forward_hook(hook),
+        layer.mlp.down_proj.register_forward_hook(hook),
+    ):
+        torch.testing.assert_close(run(), expected)
+    assert seen == [(2, 10)] * 2 + [(2, 1)] * 2

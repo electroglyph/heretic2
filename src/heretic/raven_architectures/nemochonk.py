@@ -201,6 +201,7 @@ def load_model(config, *, seed):
         snapshot_download(
             settings.model,
             revision=settings.model_commit,
+            max_workers=1,
             allow_patterns=[
                 "consolidated*.safetensors",
                 INDEX,
@@ -215,7 +216,9 @@ def load_model(config, *, seed):
     tokenizer = Tokenizer(root / "tekken.json")
     with torch.no_grad(), ExitStack() as stack:
         shards = {
-            file: stack.enter_context(safe_open(root / file, framework="pt"))
+            file: stack.enter_context(
+                safe_open(root / file, framework="pt", backend="pread")
+            )
             for file in set(mapping.values())
         }
 
@@ -223,7 +226,8 @@ def load_model(config, *, seed):
             return shards[mapping[key]].get_tensor(key).to("cuda")
 
         decoder = Decoder(params, read).eval().requires_grad_(False)
-        decoder.source = root
+    decoder.source = root
+    with torch.no_grad():
         yield settings, RavenModel(settings, decoder, tokenizer)
 
 
@@ -246,7 +250,7 @@ def stage_raven_weights(directory, model, modifier, settings, *, token):
             data = module.weight.detach().cpu().contiguous()
             if not torch.isfinite(data).all():
                 raise ValueError(f"Nonfinite native writer {key}")
-            edits[key] = data
+            edits[key] = module.weight.detach()
             scale = key.removesuffix("weight") + "qscale_weight"
             if scale in mapping:
                 old = modifier.snapshots[module.weight].cpu()
@@ -271,20 +275,20 @@ def stage_raven_weights(directory, model, modifier, settings, *, token):
             continue
         with (
             target.open("r+b") as stream,
-            safe_open(root / file, framework="pt") as src,
+            safe_open(root / file, framework="pt", backend="pread") as src,
         ):
             length = int.from_bytes(stream.read(8), "little")
             header = json.loads(stream.read(length))
             for key in changed:
                 tensor = src.get_tensor(key)
-                data = edits[key]
+                data = edits[key].cpu().contiguous()
                 if tensor.shape != data.shape or tensor.dtype != data.dtype:
                     raise ValueError(f"Native layout changed for {key}")
                 stream.seek(8 + length + header[key]["data_offsets"][0])
                 stream.write(data.view(torch.uint8).numpy())
-        with safe_open(target, framework="pt") as result:
+        with safe_open(target, framework="pt", backend="pread") as result:
             for key in changed:
-                if not torch.equal(result.get_tensor(key), edits[key]):
+                if not torch.equal(result.get_tensor(key), edits[key].cpu()):
                     raise RuntimeError(f"Native export mismatch for {key}")
 
 

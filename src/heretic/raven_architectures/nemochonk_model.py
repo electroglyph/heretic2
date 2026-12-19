@@ -7,6 +7,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+# Bound temporary projections without splitting the writer hooks or sampled batch.
+PREFILL_TOKENS = 4096
+
 
 def layout(config):
     pattern = config["hybrid_layer_pattern"]
@@ -96,9 +99,20 @@ class Mixer(nn.Module):
         return self.wo
 
     def forward(self, x, mask, cache):
-        if self.kind == "M":
-            return self.wo(self.recurrent(x, mask, cache))
-        return self.wo(self.sparse(x, mask, cache))
+        mix = self.recurrent if self.kind == "M" else self.sparse
+        batch, length = x.shape[:2]
+        step = max(1, PREFILL_TOKENS // batch)
+        if self.kind != "M":
+            # Cap the batch x queries x keys mask and indexer workspace too.
+            step = min(step, max(1, 2**22 // (batch * mask.size(1))))
+        if length <= step:
+            return self.wo(mix(x, mask, cache))
+        end = mask.size(1) - length
+        outputs = []
+        for part in x.split(step, dim=1):
+            end += part.size(1)
+            outputs.append(mix(part, mask[:, :end], cache))
+        return self.wo(torch.cat(outputs, dim=1))
 
     def recurrent(self, x, mask, cache):
         g = self.config["gdp"]
@@ -258,11 +272,24 @@ class FeedForward(nn.Module):
         )
 
     def forward(self, x, before):
-        shared = self.down_proj(self.activate(self.up(x)))
+        step = max(1, PREFILL_TOKENS // x.size(0))
+        if x.size(1) <= step:
+            shared = self.down_proj(self.activate(self.up(x)))
+        else:
+            parts = [self.activate(self.up(part)) for part in x.split(step, dim=1)]
+            shared = self.down_proj(torch.cat(parts, dim=1))
+            del parts
         if not self.routed:
             return shared
         hidden = norm(self.reader.to(before) @ before, self.pre_norm, self.eps)
         hidden = hidden.flatten(0, 1)
+        flat = shared.view(-1, shared.size(-1))
+        for start in range(0, len(hidden), PREFILL_TOKENS):
+            end = start + PREFILL_TOKENS
+            flat[start:end].add_(self.route(hidden[start:end]))
+        return shared
+
+    def route(self, hidden):
         scores = F.linear(hidden.float(), self.gate).sigmoid()
         top = self.cfg["num_experts_per_tok"]
         ids = (scores + self.bias).topk(top).indices
@@ -282,7 +309,7 @@ class FeedForward(nn.Module):
                 y[loc] = F.linear(self.activate(F.linear(z[loc // top], w1)), w2)
         result = (y.view(*ids.shape, -1).float() * mix[..., None]).sum(1)
         out = F.linear(norm(result.to(z), self.post_norm, self.eps), self.up_routed)
-        return shared + out.view_as(shared)
+        return out
 
 
 class Block(nn.Module):
