@@ -518,6 +518,9 @@ def schedule(
         study.enqueue_trial(params, user_attrs=user_attrs)
         return True
 
+    # Count non-recurrent work for comparison slots. Otherwise the even
+    # startup turns for allocation and complementary spans always go to memory.
+    n = len(same)
     if n and n % (4 * interval) == interval + 2:
         plan = next(allocation_probes(modifier, ctx, same, limit), None)
         if plan:

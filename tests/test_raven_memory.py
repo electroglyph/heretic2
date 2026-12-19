@@ -514,3 +514,136 @@ def test_concentrated_startup_visits_unseen_shortlist_before_more_memory():
     rows[-1]["parameters"] = other.to_dict()
     assert m.enqueue_memory(study, None, rows, .1, startup=True)
     assert queued[-1][1]["adaptive_phase"] == "memory"
+
+
+@torch.no_grad()
+def test_memory_projects_final_fused_matrix_and_restores():
+    base = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    module = nn.Linear(4, 6, bias=False)
+    module.weight.zero_()
+    module.raven_project = lambda target: target.round()
+    fit = MemoryFit({1: NS(in_proj_qkv=module)})
+    fit.parent = base
+    fit.updates = {(1, "in_proj_qkv"): torch.ones(2, 4)}
+    mod = object.__new__(RavenSearch)
+    mod.snapshots, mod.memory_weights = {}, {}
+    fit.apply(mod, None, replace(base, memory_write=0.7))
+    assert not module.weight[:4].any()
+    assert module.weight[4:].eq(1).all()
+    mod.reset_model(None)
+    assert not module.weight.any()
+
+
+def test_memory_prioritizes_compliance_then_uses_measured_drift():
+    p = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+
+    def row(i, params, rate, kl):
+        return dict(
+            trial=i, parameters=params.to_dict(), compliance_rate=rate, kl_divergence=kl
+        )
+
+    rows = [row(1, p, 0.75, 0.02), row(2, replace(p, center=2), 0.95, 0.15)]
+    assert next(probes(rows, 0.1))[1] == 2
+    rows = rows[:1]
+    _, _, first = next(probes(rows, 0.1))
+    rows.append(row(2, first, 1.0, 0.34))
+    _, _, lower = next(probes(rows, 0.1))
+    assert lower.memory_read == pytest.approx(0.25)
+    assert lower.memory_write == pytest.approx(0.25)
+    assert next(probes(list(rows), 0.1))[2] == lower
+
+
+@pytest.mark.parametrize(
+    "ordinary, phase",
+    [(6, "sensitivity"), (8, "preservation_control"), (10, "strength_control")],
+)
+def test_recurrent_slots_leave_other_controls_reachable(monkeypatch, ordinary, phase):
+    import optuna
+    from heretic.modifiers import raven_controls, raven_options
+
+    p = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    m = object.__new__(RavenSearch)
+    m.settings = NS(
+        adaptive=True,
+        screen_windows=True,
+        adaptive_max_kld=0.1,
+        explore_strength=True,
+        ara=True,
+        explore_preservation=True,
+        preservation_prompts=True,
+    )
+    m.memory_fit = MemoryFit({})
+    names = ["Compliance phrase matches", "KL divergence"]
+    study = optuna.create_study()
+    study.set_user_attr("raven_adaptive_startup", {"budget": 32, "max_kld": 0.1})
+    for i in range(2 * ordinary - 3):
+        memory = i >= 4 and i % 2 == 0
+        candidate = replace(p, memory_read=0.5) if memory else p
+        study.add_trial(
+            optuna.trial.create_trial(
+                value=0.5,
+                user_attrs={
+                    "parameters": candidate.to_dict(),
+                    "adaptive_phase": "memory" if memory else "discovery",
+                    "scores": [
+                        dict(name=name, score=dict(value=0.5)) for name in names
+                    ],
+                },
+            )
+        )
+
+    def propose(ctx, rows, candidates):
+        assert len(rows) == ordinary
+        kind, _, params = next(iter(candidates))
+        return params.to_dict(), {"adaptive_phase": kind}
+
+    m._unique_probe = propose
+    monkeypatch.setattr(
+        raven_controls,
+        "allocation_probes",
+        lambda *_: iter([(p.to_dict(), dict(allocation='{"1": 0.9}', parent_trial=1))]),
+    )
+    monkeypatch.setattr(
+        raven_options, "geometry_controls", lambda rows, limit: [(rows[0], p.to_dict())]
+    )
+    m.adaptive_startup(study, 32, None, names)
+    assert study.trials[-1].user_attrs["adaptive_phase"] == phase
+
+
+def test_notebook_allocation_survives_recurrent_turns(monkeypatch):
+    from heretic.modifiers import raven_controls
+
+    p = Parameters(1, 1.0, 1, 1, 0, 0, 1.0, 1.0, 1.0, 1.0)
+    rows = [
+        dict(evidence_id="a", phase="coverage", parameters=p.to_dict())
+        for _ in range(6)
+    ]
+    rows.extend(
+        dict(
+            evidence_id="a",
+            phase="adaptive",
+            parameters=replace(p, memory_read=g).to_dict(),
+        )
+        for g in (0.1, 0.2, 0.3)
+    )
+    calls = []
+
+    def allocation(mod, ctx, history, limit):
+        calls.append(len(history))
+        return iter(())
+
+    monkeypatch.setattr(raven_controls, "allocation_probes", allocation)
+    mod = NS(memory_fit=True, settings=NS(adaptive=True))
+    raven_controls.schedule(
+        None,
+        mod,
+        rows,
+        "a",
+        None,
+        lambda *_: None,
+        budget=32,
+        interval=4,
+        seed=1,
+        limit=0.1,
+    )
+    assert calls == [6]

@@ -437,7 +437,8 @@ class MemoryFit:
             if not gain:
                 continue
             gain *= scales.get((i, name), 1.0)
-            w = getattr(self.layers[i], name).weight
+            module = getattr(self.layers[i], name)
+            w = module.weight
             if w not in modifier.snapshots:
                 modifier.snapshots[w] = w.detach().to("cpu", copy=True)
             # The value block occupies the tail of a fused QKV projection.
@@ -445,7 +446,14 @@ class MemoryFit:
             updated = (rows.float() + gain * delta.to(w.device)).to(w.dtype)
             if not updated.isfinite().all():
                 raise ValueError(f"Nonfinite recurrent update at {i} {name}")
-            rows.copy_(updated)
+            project = getattr(module, "raven_project", None)
+            if project is None:
+                rows.copy_(updated)
+            else:
+                # The codec needs the full matrix, including unchanged Q/K rows.
+                target = w.detach().clone()
+                target[-delta.size(0) :].copy_(updated)
+                w.copy_(project(target))
             modifier.memory_weights[i, name] = w
 
 
@@ -529,7 +537,7 @@ def probes(rows, limit):
 
     def parent_rank(key):
         r = groups[key][0]
-        return (r["kl_divergence"] >= limit, *rank(r))
+        return rank(r)
 
     # Amortize refitting over a block and periodically explore a new parent.
     block, offset = divmod(len(measured), 8)
@@ -549,6 +557,18 @@ def probes(rows, limit):
     seen = {(p.memory_read, p.memory_write, p.memory_balance) for _, p in history}
 
     def candidates():
+        if history:
+            winner, p = min(history, key=lambda item: rank(item[0]))
+            # Use the measured excess over this parent's own drift. Try one
+            # smaller matched edit before polling unrelated read/write splits.
+            drift = winner["kl_divergence"]
+            floor = parent["kl_divergence"]
+            if drift > limit > floor and (
+                winner["compliance_rate"] == 1
+                or (len(history) == 1 and rank(winner) >= rank(parent))
+            ):
+                factor = math.sqrt((limit - floor) / (drift - floor))
+                yield p.memory_read * factor, p.memory_write * factor, p.memory_balance
         yield 0.5, 0.5, 0.0
         yield 0.5, 0.0, 0.0
         yield 0.0, 0.5, 0.0
@@ -573,7 +593,6 @@ def probes(rows, limit):
         )
         if len(history) >= 12 and len(history) % 4 == 0:
             yield joint_draw(history)
-        winner, p = min(history, key=lambda item: rank(item[0]))
         read, write, balance = p.memory_read, p.memory_write, p.memory_balance
         # Seek full compliance even over budget, then reduce KL while retaining it.
         full = winner["compliance_rate"] == 1

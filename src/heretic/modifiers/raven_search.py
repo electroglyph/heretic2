@@ -1774,6 +1774,9 @@ class RavenSearch(Raven):
                 if not r["parameters"].get("memory_read")
                 and not r["parameters"].get("memory_write")
             ]
+            # Recurrent trials occupy even slots. Schedule the other controls
+            # by their own completed work so memory probes cannot starve them.
+            count = len(rows)
             if count % 16 == 6 and self.settings.preservation_prompts is not None:
                 from .raven_controls import allocation_probes
 
@@ -1805,7 +1808,7 @@ class RavenSearch(Raven):
                     params, attrs = proposal
                     active.enqueue_trial(params, user_attrs=attrs)
                     return
-            if self.settings.explore_strength and len(rows) >= 6 and len(rows) % 4 == 2:
+            if self.settings.explore_strength and count >= 6 and count % 4 == 2:
                 candidates = (
                     ("strength_control", parent["trial"], Parameters.from_dict(params))
                     for parent, params in raven_options.frontier(rows, saved["max_kld"])
