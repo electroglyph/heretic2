@@ -29,9 +29,6 @@ def chatml_positions(tokenizer, batch):
     return torch.tensor(rows), torch.tensor(positions)
 
 
-qwen4_positions = chatml_positions
-
-
 def calibration_positions(tokenizer, batch, texts, system):
     if not getattr(tokenizer, "is_fast", False):
         return chatml_positions(tokenizer, batch)

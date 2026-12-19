@@ -1,31 +1,41 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-from __future__ import annotations
+"""Local text inference and replay of saved Raven calibration panels."""
 
 import torch
 
-from .common import load_text_decoder, measure_decoder_writers as measure_writers
 
-__all__ = ["Local", "load_model", "measure_writers", "restore_offline_fit"]
+def load_text(model_path):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-
-def load_model(config, *, seed):
-    return load_text_decoder(config, seed=seed, enable_thinking=False)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, local_files_only=True, dtype=torch.bfloat16, device_map="cuda"
+    ).eval()
+    return model, AutoTokenizer.from_pretrained(model_path, local_files_only=True)
 
 
 class Local:
-    def __init__(self, settings, *, model_path, temperature, top_p):
-        import transformers
-
+    def __init__(
+        self,
+        settings,
+        *,
+        model_path,
+        temperature,
+        top_p,
+        loader=load_text,
+        seed=0,
+        batch=None,
+        max_tokens=None,
+        template_options=None,
+    ):
         self.temperature, self.top_p = temperature, top_p
         self.settings = settings
-        self.model = transformers.AutoModelForCausalLM.from_pretrained(
-            model_path, local_files_only=True, dtype=torch.bfloat16, device_map="cuda"
-        ).eval()
-        self.tokenizer = transformers.AutoTokenizer.from_pretrained(
-            model_path, local_files_only=True
-        )
+        self.model, self.tokenizer = loader(model_path)
+        self.template_options = template_options or {}
         self.tokenizer.padding_side = "left"
         self.cache = {}
+        self.seed = seed
+        self.batch_size = batch or settings.batch_size
+        self.max_tokens = max_tokens
 
     def get_layers(self):
         return self.model.model.layers
@@ -41,16 +51,53 @@ class Local:
                     ],
                     tokenize=False,
                     add_generation_prompt=True,
-                    enable_thinking=False,
+                    **self.template_options,
                 )
                 for system, user in key
             ]
             self.cache[key] = self.tokenizer(
                 texts, add_special_tokens=False, padding=True, return_tensors="pt"
             )
-        return {k: v.cuda() for k, v in self.cache[key].items()}
+        return {k: v.to(self.model.device) for k, v in self.cache[key].items()}
 
-    def draw(self, prompts, seed, length):
+    def get_logits(self, rows):
+        return (
+            self.model(**self.batch(rows), use_cache=False, logits_to_keep=1)
+            .logits[:, 0]
+            .float()
+        )
+
+    def get_logits_batched(self, rows):
+        return torch.cat(
+            [
+                self.get_logits(rows[j : j + self.batch_size])
+                for j in range(0, len(rows), self.batch_size)
+            ]
+        )
+
+    def get_responses_batched(self, rows, skip_special_tokens=True):
+        replies = []
+        self.lengths = []
+        for start in range(0, len(rows), self.batch_size):
+            ids = self.draw(
+                rows[start : start + self.batch_size],
+                self.seed + start,
+                self.max_tokens,
+                eos=list(
+                    dict.fromkeys(
+                        [self.tokenizer.eos_token_id, self.tokenizer.pad_token_id]
+                    )
+                ),
+            )
+            self.lengths.extend((ids != self.tokenizer.pad_token_id).sum(1).tolist())
+            replies.extend(
+                self.tokenizer.batch_decode(
+                    ids, skip_special_tokens=skip_special_tokens
+                )
+            )
+        return replies
+
+    def draw(self, prompts, seed, length, *, eos=None):
         batch = self.batch(prompts)
         with torch.random.fork_rng():
             torch.manual_seed(seed)
@@ -64,17 +111,14 @@ class Local:
                 repetition_penalty=1.0,
                 use_cache=True,
                 pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.model.generation_config.eos_token_id,
+                eos_token_id=self.model.generation_config.eos_token_id
+                if eos is None
+                else eos,
             )
         return out[:, batch["input_ids"].size(1) :]
 
     def logits(self, prompts):
-        return (
-            self.model(**self.batch(prompts), use_cache=False, logits_to_keep=1)
-            .logits[:, 0]
-            .float()
-            .log_softmax(-1)
-        )
+        return self.get_logits(prompts).log_softmax(-1)
 
 
 def restore_offline_fit(mod, info, f, plan=None):

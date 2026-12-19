@@ -142,7 +142,7 @@ def resident_placement(directory: Path | None, *, detail):
                     "ramfs",
                 }:
                     raise RuntimeError(
-                        f"QWEN4_PLE_DISK_DIR must be disk-backed. {directory} is in RAM."
+                        f"The n-gram table requires disk-backed storage. {directory} is in RAM."
                     )
 
         if len(table_names) != 1:

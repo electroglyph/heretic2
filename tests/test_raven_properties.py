@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from heretic.modifiers.liber_routing import HyperconnectionRouting, Qwen4Routing
+from heretic.modifiers.liber_routing import HyperconnectionRouting
 from heretic.modifiers.raven import writers
 from heretic.modifiers.raven_ara import arms_for
 from heretic.raven_architectures import common, properties as props
@@ -42,7 +42,6 @@ def test_mixed_properties():
     layer.mlp_hyper_connection = nn.Identity()
     layer.mlp_hyper_connection.input_mix_weight_up = nn.Identity()
     layer.mlp_hyper_connection.hc_norm = nn.RMSNorm(2)
-    assert Qwen4Routing is HyperconnectionRouting
     assert HyperconnectionRouting([layer], [[b, d]]).writers[0] == (b, d)
     layer.mlp.routed_output = d
     with pytest.raises(ValueError, match="independent"):

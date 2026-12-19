@@ -40,6 +40,20 @@ def _norm_vector(mod: nn.Module) -> Optional[Tensor]:
     return None
 
 
+def pointwise_norm(module: nn.Module, width: int) -> bool:
+    """Only replay normalizers whose statistics are local to one token."""
+    if isinstance(module, (nn.LayerNorm, nn.RMSNorm)):
+        return tuple(module.normalized_shape) == (width,)
+    # Custom RMS normalizers typically expose a channel scale and epsilon.
+    weight = getattr(module, "weight", None)
+    return (
+        type(module).__name__.lower().endswith("rmsnorm")
+        and isinstance(weight, Tensor) and weight.shape == (width,)
+        and any(hasattr(module, field) for field in ("eps", "variance_epsilon"))
+        and not list(module.children())
+    )
+
+
 def _is_conv_like(mod: nn.Module) -> bool:
     if isinstance(mod, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
         return True

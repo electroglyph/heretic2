@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Text path for Mistral's native NemoChonk Nano consolidated shards."""
+"""Text path for hybrid attention and recurrent decoders with wide residuals."""
 
 from types import SimpleNamespace
 
@@ -14,7 +14,7 @@ PREFILL_TOKENS = 4096
 def layout(config):
     pattern = config["hybrid_layer_pattern"]
     if len(pattern) != config["n_layers"] or config["n_kv_heads"] != 1:
-        raise ValueError("Unsupported NemoChonk layer layout")
+        raise ValueError("Unsupported hybrid decoder layer layout")
     if not config["converted"]["PackMxfp4RoutedExperts"]:
         raise ValueError("Expected native packed MXFP4 routed experts")
     blocks = []
@@ -143,7 +143,7 @@ class Mixer(nn.Module):
         if state is None:
             state = q.new_zeros(batch, h, vdim, kdim)
         if q.is_cuda and vdim % 16 == 0 and kdim.bit_count() == 1:
-            from .nemochonk_moe import recurrent
+            from .recurrent import recurrent
 
             result = recurrent(q, k, v, beta, decay, state)
         else:
@@ -302,7 +302,7 @@ class FeedForward(nn.Module):
         mix = F.normalize(scores.gather(1, ids), p=1, dim=1) * self.cfg["routed_scale"]
         z = F.linear(hidden, self.down)
         if z.is_cuda:
-            from .nemochonk_moe import project, routing
+            from .mxfp4 import project, routing
 
             route = routing(ids, len(self.bias))
             h = project(z, *self.experts[0], route, self.lut, top)

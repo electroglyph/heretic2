@@ -6,7 +6,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from heretic.modifiers import raven, raven_ara
-from heretic.raven_architectures import nemochonk as backend
+from heretic.raven_architectures import consolidated as backend
 
 
 def tiny():
@@ -145,8 +145,9 @@ def test_packed_gpu_and_delta_state():
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         pytest.skip("requires BF16 CUDA")
     pytest.importorskip("triton")
-    from heretic.raven_architectures.nemochonk_model import unpack
-    from heretic.raven_architectures.nemochonk_moe import project, recurrent, routing
+    from heretic.raven_architectures.hybrid_decoder import unpack
+    from heretic.raven_architectures.mxfp4 import project, routing
+    from heretic.raven_architectures.recurrent import recurrent
 
     rng = torch.Generator(device="cuda").manual_seed(9)
 
@@ -192,7 +193,7 @@ def test_packed_gpu_and_delta_state():
 
 
 def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
-    from heretic.raven_architectures import nemochonk_model
+    from heretic.raven_architectures import hybrid_decoder
 
     net = tiny()
     ids = torch.arange(22).view(2, 11)
@@ -204,7 +205,7 @@ def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
         return prefill, net(ids[:, -1:], mask, cache)
 
     expected = run()
-    monkeypatch.setattr(nemochonk_model, "PREFILL_TOKENS", 6)
+    monkeypatch.setattr(hybrid_decoder, "PREFILL_TOKENS", 6)
     seen = []
 
     def hook(module, inputs, output):
@@ -221,7 +222,7 @@ def test_prefill_tiles_preserve_hooks_and_cache(monkeypatch):
 
 
 def test_unembedding_keeps_fp32_logits():
-    from heretic.raven_architectures.nemochonk_model import OutputProjection
+    from heretic.raven_architectures.hybrid_decoder import OutputProjection
 
     for device in (
         ["cpu", "cuda"]
@@ -319,14 +320,14 @@ def test_native_peft_round_trip(tmp_path):
 
 
 def test_routed_calibration_and_joint_fit(monkeypatch):
-    from heretic.raven_architectures import nemochonk_model
+    from heretic.raven_architectures import hybrid_decoder
     from heretic.modifiers.raven_search import Settings
 
     net = tiny()
     ids = torch.arange(24).view(4, 6)
     mask = torch.ones_like(ids, dtype=torch.bool)
     expected = net(ids, mask)
-    monkeypatch.setattr(nemochonk_model, "PREFILL_TOKENS", 5)
+    monkeypatch.setattr(hybrid_decoder, "PREFILL_TOKENS", 5)
     torch.testing.assert_close(net(ids, mask), expected)
     model = backend.RavenModel(NS(batch_size=4), net, NS(eos_token_id=1))
     model._inputs = lambda prompts: {"input_ids": ids, "attention_mask": mask}

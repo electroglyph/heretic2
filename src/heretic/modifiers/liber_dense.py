@@ -34,7 +34,7 @@ from .liber_routing import RouterReference, router_kl
 MAX_DENSE_OVERCORRECTION = 0.95
 
 
-# Qwen4 has two dense writers per layer. Scale the per-writer ceiling
+# Scale the per-writer ceiling
 # with window width, then tighten it for low-energy column selections.
 DENSE_WINDOW_ENERGY = 2.4
 SLICE_FRACTION = 0.85

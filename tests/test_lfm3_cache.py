@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from torch import nn
 
-from heretic.model import _adapt_lfm3_cache
+from heretic.model import _adapt_hybrid_cache
 
 
 class LegacyLfm3(nn.Module):
@@ -18,7 +18,7 @@ class LegacyLfm3(nn.Module):
 
 def test_lfm3_keeps_prefill_across_decode_steps():
     model = LegacyLfm3()
-    _adapt_lfm3_cache(model)
+    _adapt_hybrid_cache(model)
     cache = model([1, 2], cache=[])
     cache = model([3], cache=cache)
     assert model([4], cache=cache) == [1, 2, 3, 4]
@@ -34,11 +34,11 @@ def test_native_lfm3_and_other_models_keep_their_cache_api():
             return cache
 
     native = NativeLfm3()
-    _adapt_lfm3_cache(native)
+    _adapt_hybrid_cache(native)
     cache = [1]
     assert native([2], cache=cache) is cache
 
     unrelated = LegacyLfm3()
     unrelated.config = SimpleNamespace(model_type="lfm3", layer_types=["full_attention"])
-    _adapt_lfm3_cache(unrelated)
+    _adapt_hybrid_cache(unrelated)
     assert unrelated([2], cache=cache) == [2]

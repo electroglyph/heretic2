@@ -8,9 +8,12 @@ def injection_tensors(stock, cache, layers):
     """Only read the RMSNorm and injection weights, never whole model shards."""
     import struct
     import urllib.request
+    from hashlib import sha256
 
     import torch
 
+    # Shard filenames and byte offsets can coincide across different backbones.
+    cache = cache / sha256(stock.encode()).hexdigest()
     cache.mkdir(parents=True, exist_ok=True)
 
     def fetch(name, start, count):
@@ -30,7 +33,7 @@ def injection_tensors(stock, cache, layers):
                 file.write_bytes(data)
         return file.read_bytes()
 
-    index = cache / (stock.rstrip("/").rsplit("/", 1)[-1] + ".json")
+    index = cache / "model.safetensors.index.json"
     if not index.is_file():
         with urllib.request.urlopen(
             stock + "model.safetensors.index.json", timeout=60
@@ -40,7 +43,13 @@ def injection_tensors(stock, cache, layers):
     headers = {}
 
     def read(layer, key):
-        name = f"model.language_model.layers.{layer}.attn_hyper_connection.{key}.weight"
+        suffix = f".layers.{layer}.attn_hyper_connection.{key}.weight"
+        names = [name for name in files if name.endswith(suffix)]
+        if len(names) != 1:
+            raise ValueError(
+                f"Expected one archived hyperconnection tensor for {suffix}"
+            )
+        name = names[0]
         shard = files[name]
         if shard not in headers:
             (size,) = struct.unpack("<Q", fetch(shard, 0, 8))
@@ -57,7 +66,7 @@ def injection_tensors(stock, cache, layers):
 
 
 def reconstructed_injection(raw, scale, weight):
-    """Reproduce the BF16 rounding used by archived Qwen4 stream captures."""
+    """Reproduce the BF16 rounding used by archived hyperconnection captures."""
     import torch
 
     normalized = raw * torch.rsqrt(raw.square().mean(-1, keepdim=True) + 1e-6)

@@ -6,34 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .ngram import (
-    ngram_disk_table as ngram_disk_table,
-    resident_placement,
-    verify_layout as verify_layout,
-)
-from .stream_archive import (
-    injection_tensors as injection_tensors,
-    reconstructed_injection as reconstructed_injection,
-    archived_panel as archived_panel,
-    gguf_writers as gguf_writers,
-)
-from .common import restore_fit as restore_fit, write_evidence as write_evidence
-from .properties import (
-    checkpoint_writers as checkpoint_writers,
-    describe_fit as describe_fit,
-    fit_options as fit_options,
-    search_settings as search_settings,
-)
-
-
-def measure_writers(model, prompts, *, batch_size):
-    from .common import measure_writers as measure
-
-    return measure(model, prompts, batch_size=batch_size, expected=None)
+from .ngram import resident_placement
 
 
 @contextmanager
-def raven_heretic(
+def adapter_runtime(
     adapter_receipt: str | None = None,
     disk_dir: Path | None = None,
     resident_export=None,
@@ -41,6 +18,7 @@ def raven_heretic(
     token,
     detail,
     upload_adapter,
+    template_options=None,
 ):
     """Scope tokenizer, calibration and adapter integration to one pass."""
     from transformers import AutoProcessor, AutoTokenizer
@@ -60,7 +38,7 @@ def raven_heretic(
 
         def apply_chat_template(conversation, **options):
             options.pop("strftime_now", None)
-            options.setdefault("reasoning_effort", "off")
+            options = {**(template_options or {}), **options}
             return render(conversation, **options)
 
         tokenizer.apply_chat_template = apply_chat_template

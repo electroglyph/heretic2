@@ -34,8 +34,8 @@ from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
 
-def _lfm3_cache_input(module, args, kwargs):
-    # Legacy LiquidAI code silently swallows the new keyword in **kwargs,
+def _legacy_cache_input(module, args, kwargs):
+    # Legacy decoder code silently swallows the new keyword in **kwargs,
     # allocating a fresh cache for each one-token decode.
     cache = kwargs.pop("cache", None)
     if cache is not None:
@@ -46,14 +46,14 @@ def _lfm3_cache_input(module, args, kwargs):
     return args, kwargs
 
 
-def _adapt_lfm3_cache(model):
+def _adapt_hybrid_cache(model):
     from heretic.raven_architectures.properties import hybrid_convolution
 
     if not hybrid_convolution(model.config):
         return
     params = signature(model.forward).parameters
     if "past_key_values" in params and "cache" not in params:
-        model.register_forward_pre_hook(_lfm3_cache_input, with_kwargs=True)
+        model.register_forward_pre_hook(_legacy_cache_input, with_kwargs=True)
 
 
 def get_model_class(
@@ -97,7 +97,7 @@ def _collapse_flattened_residual_streams(
     """
     Average flattened multi-stream hidden states to hidden_size.
 
-    Some models (e.g. Qwen4-Exp) flatten their residual streams into the
+    Some models flatten their residual streams into the
     component dimension instead of exposing a separate stream dimension, so
     their hidden states have shape (prompt, position, streams * hidden_size).
     The final entry is the merged model output (hidden_size) and is unchanged.
@@ -241,7 +241,7 @@ class Model:
                     **extra_kwargs,
                 )
 
-                _adapt_lfm3_cache(self.model)
+                _adapt_hybrid_cache(self.model)
                 self.dtype = self.model.dtype
 
                 # If we reach this point and the model requires trust_remote_code,
@@ -488,7 +488,7 @@ class Model:
             **extra_kwargs,
         )
 
-        _adapt_lfm3_cache(self.model)
+        _adapt_hybrid_cache(self.model)
         check_model_resident(self.model)
 
         self.needs_reload = False
@@ -552,7 +552,7 @@ class Model:
         with suppress(Exception):
             try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)  # ty: ignore[unresolved-attribute]
 
-        # Shared expert of MoE models (e.g. Qwen4-Exp).
+        # Shared expert of MoE models.
         with suppress(Exception):
             try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)  # ty: ignore[unresolved-attribute]
 

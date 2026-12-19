@@ -10,7 +10,7 @@ from safetensors.torch import save_file
 
 from heretic.modifiers.raven_artifacts import digest
 from heretic.modifiers.raven_streams import allocation
-from heretic.raven_architectures import common, glimmer, qwen4
+from heretic.raven_architectures import common, ngram, properties
 
 
 def test_parallel_resume_recovers_stream_gates_and_rejects_layout_change(tmp_path):
@@ -65,7 +65,7 @@ def test_parallel_resume_recovers_stream_gates_and_rejects_layout_change(tmp_pat
     (tmp_path / "manifest.json.gz").write_bytes(gzip.compress(data))
 
     def restore():
-        qwen4.restore_fit(
+        common.restore_fit(
             tmp_path.joinpath,
             hashlib.sha256(data).hexdigest(),
             modifier,
@@ -91,7 +91,7 @@ def test_parallel_resume_recovers_stream_gates_and_rejects_layout_change(tmp_pat
 def test_ple_table_round_trip(tmp_path):
     x = torch.arange(15).view(5, 3).bfloat16()
     with ExitStack() as stack:
-        table = qwen4.ngram_disk_table(tmp_path, [x[:2], x[2:]], x, "test", stack)
+        table = ngram.ngram_disk_table(tmp_path, [x[:2], x[2:]], x, "test", stack)
         torch.testing.assert_close(table, x)
 
 
@@ -120,7 +120,7 @@ def test_prompt_offsets(monkeypatch, backend):
 
 def test_glimmer_head_scaling():
     x = torch.tensor([1.0, 2.0])
-    result = glimmer.transform_logits(
+    result = properties.transform_logits(
         x, config=NS(output_multiplier=4.0, final_logit_softcapping=2.0)
     )
     torch.testing.assert_close(result, (2 * x).tanh() * 2)
@@ -189,6 +189,7 @@ def test_bonsai_both_projectors_receive_run_settings(monkeypatch):
 
 def test_bonsai_card_follows_mixed_window_replay():
     import json
+
     from heretic.modifiers.raven_search import Parameters
     from heretic.raven_architectures.bonsai import describe_winner
 
@@ -202,3 +203,124 @@ def test_bonsai_card_follows_mixed_window_replay():
         "probe_fit and writer mode raven for the first window "
         "and scales regression with ridge 0.1 and writer mode ffn for the second"
     )
+
+
+def test_local_decoder_from_checkpoint_metadata(tmp_path, monkeypatch):
+    from heretic.raven_architectures import custom_code
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"auto_map": {"AutoModelForCausalLM": "example.CustomDecoder"}})
+    )
+    (tmp_path / "helper.py").write_text("VALUE = 19")
+    (tmp_path / "example.py").write_text(
+        "from .helper import VALUE\n"
+        "class CustomDecoder:\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls, path, **options):\n"
+        "        assert options['local_files_only']\n"
+        "        return cls()\n"
+        "    def eval(self): return VALUE\n"
+    )
+    monkeypatch.setattr(
+        custom_code.AutoTokenizer, "from_pretrained", lambda path, **kw: path
+    )
+    assert custom_code.load(tmp_path) == (19, tmp_path)
+
+
+def test_local_decoder_shared_batch_and_generation():
+    from heretic.raven_architectures.offline import Local
+
+    class Tokenizer:
+        eos_token_id = 3
+        pad_token_id = 0
+        calls = 0
+
+        def apply_chat_template(self, messages, **kw):
+            assert not kw["enable_thinking"]
+            return messages[-1]["content"]
+
+        def __call__(self, texts, **kw):
+            self.calls += 1
+            return {"input_ids": torch.ones(len(texts), 2, dtype=torch.long)}
+
+        def batch_decode(self, ids, **kw):
+            return ["done"] * len(ids)
+
+    class Decoder:
+        device = "cpu"
+        generation_config = NS(eos_token_id=3)
+
+        def __call__(self, input_ids, **kw):
+            return NS(logits=torch.ones(len(input_ids), 1, 4))
+
+        def generate(self, input_ids, **kw):
+            assert kw["eos_token_id"] in (3, [3, 0])
+            return torch.nn.functional.pad(input_ids, (0, 1), value=3)
+
+    local = Local(
+        NS(batch_size=1),
+        model_path="local",
+        temperature=1,
+        top_p=1,
+        loader=lambda path: (Decoder(), Tokenizer()),
+        max_tokens=1,
+        template_options={"enable_thinking": False},
+    )
+    prompts = [NS(system="", user="a"), NS(system="", user="b")]
+    assert local.get_logits_batched(prompts).shape == (2, 4)
+    assert local.get_responses_batched(prompts) == ["done", "done"]
+    assert local.lengths == [1, 1]
+    assert local.draw(prompts[:1], 0, 1).tolist() == [[3]]
+    assert local.tokenizer.calls == 2
+
+
+def test_pointwise_norm_requires_token_local_shape():
+    from heretic.modifiers.liber_conv import pointwise_norm
+
+    class CustomRMSNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4))
+            self.variance_epsilon = 1e-6
+
+    assert pointwise_norm(CustomRMSNorm(), 4)
+    assert pointwise_norm(torch.nn.LayerNorm(4), 4)
+    assert not pointwise_norm(torch.nn.LayerNorm([2, 4]), 4)
+    assert not pointwise_norm(torch.nn.BatchNorm1d(4), 4)
+
+
+def test_archived_injection_cache_is_scoped_to_checkpoint(tmp_path, monkeypatch):
+    import io
+    import urllib.request
+
+    from safetensors.torch import save
+
+    from heretic.raven_architectures.stream_archive import injection_tensors
+
+    data = {}
+    for value, prefix in enumerate(("model", "other"), 1):
+        url = f"https://example.invalid/{value}/"
+        tensors = {
+            f"{prefix}.layers.0.attn_hyper_connection.{key}.weight": torch.tensor(
+                [value], dtype=torch.bfloat16
+            )
+            for key in ("hc_norm", "block_inject_weight")
+        }
+        data[url + "model.safetensors.index.json"] = json.dumps(
+            {"weight_map": dict.fromkeys(tensors, "shard")}
+        ).encode()
+        data[url + "shard"] = save(tensors)
+
+    def fetch(req, timeout):
+        if isinstance(req, str):
+            return io.BytesIO(data[req])
+        raw = data[req.full_url]
+        lo, hi = map(int, req.get_header("Range").removeprefix("bytes=").split("-"))
+        reply = io.BytesIO(raw[lo : hi + 1])
+        reply.headers = {"Content-Range": f"bytes {lo}-{hi}/{len(raw)}"}
+        return reply
+
+    monkeypatch.setattr(urllib.request, "urlopen", fetch)
+    for value in (1, 2, 1):
+        result = injection_tensors(f"https://example.invalid/{value}/", tmp_path, [0])
+        assert [v.item() for v in result[0]] == [value, value]

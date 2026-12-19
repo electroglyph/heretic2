@@ -42,6 +42,7 @@ from .liber_conv import (
     apply_prepared_ridge,
     prepare_s_ridge,
     probe_norm_outputs,
+    pointwise_norm,
     build_leak_span,
     probe_leak,
     scan_post_ops,
@@ -345,9 +346,10 @@ class LiberARA(Modifier[LiberParameters]):
                 post = post_mods.get((li, wi))
                 r_l = self.r_planes[li + 1]
                 cached = self._writer_io.get((li, wi))
-                if (type(post).__name__ == "Lfm3RMSNorm" and cached is not None
+                if (spec["kind"] == "norm" and cached is not None
+                        and pointwise_norm(post, wmod.out_features)
                         and wmod.weight.dtype == torch.bfloat16):
-                    # LFM3 RMSNorm acts independently on each token. Use every
+                    # The norm acts independently on each token. Use every
                     # captured good prompt instead of just the first pair.
                     ratio = probe_norm_outputs(post, cached[2], r_l)
                 else:

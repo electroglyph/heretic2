@@ -114,6 +114,3 @@ class HyperconnectionRouting:
             )
         self.parts.clear()
         return refs
-
-
-Qwen4Routing = HyperconnectionRouting

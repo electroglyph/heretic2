@@ -1,4 +1,5 @@
-"""Materialize Meta's packed Muse Glimmer checkpoint for dense Raven edits."""
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Materialize a fractional Q4 checkpoint for dense Raven edits."""
 
 import json
 import shutil
@@ -56,12 +57,12 @@ def expand_checkpoint(source: Path, output: Path):
     if quant.get("quant_method") != "fractional_q4":
         raise ValueError("Expected fractional Q4")
     if quant.get("group_size") != 256 or quant.get("bits") != 4:
-        raise ValueError("Unsupported Glimmer quantization layout")
+        raise ValueError("Unsupported fractional Q4 quantization layout")
     index = "model.safetensors.index.json"
     keys = json.loads((source / index).read_text())["weight_map"]
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
-        raise ValueError("Use an empty directory for Glimmer expansion")
+        raise ValueError("Use an empty directory for fractional Q4 expansion")
     for filename in (
         "tokenizer.json",
         "tokenizer_config.json",
@@ -196,7 +197,7 @@ def _fit_groups(target, packed, scale, offset):
     )
 
 
-class PackedGlimmer:
+class PackedQ4:
     """Project every Raven write onto the source grid format before scoring."""
 
     def __init__(self, source, model, stack):
@@ -255,7 +256,7 @@ class PackedGlimmer:
         }
         if not changed or len(changed) != len(snapshots) or set(self.edited) != needed:
             raise RuntimeError(
-                "Packed replay does not cover exactly the edited Glimmer writers"
+                "Packed replay does not cover exactly the edited fractional Q4 writers"
             )
         for name in (
             "config.json",

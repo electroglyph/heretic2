@@ -3,7 +3,7 @@ import json
 import torch
 from safetensors.torch import load_file, save_file
 
-from heretic.muse_glimmer import expand_checkpoint
+from heretic.raven_architectures.q4_codec import expand_checkpoint
 
 
 def test_glimmer_expands_all_formats_across_shards(tmp_path):
@@ -69,7 +69,7 @@ def test_glimmer_expands_all_formats_across_shards(tmp_path):
 
 
 def test_group_fit_keeps_zero_edits_and_recovers_small_shifts():
-    from heretic.muse_glimmer import _fit_groups
+    from heretic.raven_architectures.q4_codec import _fit_groups
 
     packed = torch.full((2, 256), 0xE2, dtype=torch.uint8)
     scale = torch.full((2, 2), 0.125, dtype=torch.float16)
@@ -91,7 +91,7 @@ def test_export_matches_raven_and_preserves_original_shards(tmp_path):
     import pytest
 
     from heretic.modifiers.raven import Raven
-    from heretic.muse_glimmer import PackedGlimmer, _expand
+    from heretic.raven_architectures.q4_codec import PackedQ4, _expand
 
     for filename in (
         "config.json",
@@ -131,7 +131,7 @@ def test_export_matches_raven_and_preserves_original_shards(tmp_path):
         snapshots={},
     )
     with ExitStack() as stack:
-        source = PackedGlimmer(tmp_path, model, stack)
+        source = PackedQ4(tmp_path, model, stack)
         Raven._apply(mod, 0, 0.03125)
         scored = model.text.weight.detach().clone()
         assert not source.edited

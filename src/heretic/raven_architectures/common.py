@@ -89,7 +89,7 @@ def prompt_rows(model, prompts):
 
     templates = {}
     records = []
-    # Qwen4's tokenizer silently omits HF offsets. Its tiktoken backend
+    # Some tokenizers silently omit HF offsets. Their tiktoken backend
     # gives character starts for the exact IDs used by the model.
     decode_offsets = getattr(
         getattr(model.tokenizer, "model", None), "decode_with_offsets", None
@@ -640,7 +640,7 @@ def load_text_decoder(config, *, seed, **template_options):
 
     from heretic import model as heretic_model
     from heretic.config import InitOnlySettings
-    from .properties import prepare_decoder
+    from .properties import prepare_decoder, text_config
 
     settings = InitOnlySettings.model_validate(config)
     layout = AutoConfig.from_pretrained(settings.model, revision=settings.model_commit)
@@ -671,7 +671,7 @@ def load_text_decoder(config, *, seed, **template_options):
     ):
         tokenizer_class.from_pretrained.side_effect = tokenizer_for_revision
         model = heretic_model.Model(settings)
-        prepare_decoder(model, layout.num_hidden_layers)
+        prepare_decoder(model, text_config(layout).num_hidden_layers)
         yield settings, model
 
 
