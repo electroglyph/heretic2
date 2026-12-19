@@ -384,6 +384,22 @@ def write_evidence(folder, modifier, ctx, compliance, kl):
     return hashlib.sha256(data).hexdigest()
 
 
+def validate_rebuild(modifier, saved):
+    """Check calibration inputs and layout, allowing recomputed scores to drift."""
+    if modifier.prompt_hashes != saved["calibration_prompt_ids"]:
+        raise RuntimeError("Calibration prompt order changed")
+    writers = {str(i): w.matrix.tensor.name for i, w in modifier.modules.items()}
+    if writers != saved["writers"]:
+        raise RuntimeError("Backbone writer mismatch")
+    if list(modifier.ridges) != saved["ridges"] or modifier.radius != saved["radius"]:
+        raise RuntimeError("Calibration search space changed")
+    for field in ("method", "sources", "preservation_modes"):
+        if field in saved["discovery"] and (
+            modifier.discovery.get(field) != saved["discovery"][field]
+        ):
+            raise RuntimeError(f"Calibration {field} changed")
+
+
 def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     from safetensors.torch import load_file
 
@@ -402,7 +418,7 @@ def restore_fit(download, evidence_id, modifier, model, kl, compliance):
     file = fit_cache(info["rebuild_fit"])
     if not file.exists() or _digest(file) != info["rebuild_fit"]:
         if "files" not in info:
-            # Cold rebuilds must reproduce the exact original discovery schema.
+            # Retain the original discovery schema when rebuilding a local fit.
             modifier.legacy_discovery = "preservation_modes" not in info["discovery"]
             return info
         file = Path(download("fits.safetensors"))

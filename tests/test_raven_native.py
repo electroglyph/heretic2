@@ -202,4 +202,11 @@ def test_bonsai_cold_rebuild_and_warm_restore(tmp_path, monkeypatch, preserve):
         info = restore(cold)
         calibrate(cold)
         assert json.loads(json.dumps(cold.discovery)) == info["discovery"]
+        bonsai.validate_rebuild(cold, dict(info, discovery=dict(info["discovery"], strength=9)))
+        with pytest.raises(RuntimeError, match="prompt order"):
+            bonsai.validate_rebuild(cold, dict(info, calibration_prompt_ids=[["changed"]]))
+        with pytest.raises(RuntimeError, match="writer mismatch"):
+            bonsai.validate_rebuild(cold, dict(info, writers={}))
+        with pytest.raises(RuntimeError, match="search space"):
+            bonsai.validate_rebuild(cold, dict(info, radius=1))
         assert bonsai.write_evidence(tmp_path, cold, ctx, compliance, kl) == digest
