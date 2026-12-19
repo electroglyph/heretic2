@@ -396,3 +396,44 @@ def test_resume_gp_revalues_legacy_scores_without_changing_journal(monkeypatch):
     assert observed[0] < observed[1] < observed[2]
     assert observed == [search_score(t.user_attrs["result"]) for t in study.trials[:3]]
     assert [t.value for t in study.trials[:3]] == [.99, -.2, 1.02]
+
+
+@pytest.mark.parametrize("change", [
+    {"ara": "attention"}, {"projection": "nearest"}, {"input_fit": 2},
+    {"preservation": "adaptive"}, {"ranking": "gain"}, {"rank": 1},
+    {"profile_mix": 0.5}, {"local_fraction": 0.5},
+])
+def test_new_method_can_gain_then_recover_after_another_wins(change):
+    from heretic.modifiers.raven_options import frontier, compliance_refinements
+
+    winner = dict(trial=1, parameters=dict(strength=1., boost=1., rank=4),
+                  compliance_rate=1., kl_divergence=.02, prompt_count=40)
+    other = dict(winner, trial=2, parameters=dict(winner["parameters"], **change),
+                 compliance_rate=.9, kl_divergence=.16)
+    rows = [winner, other]
+    assert any(r is other and p["strength"] > 1 for r, p in compliance_refinements(rows))
+    proposals = list(frontier(rows, .1))
+    assert proposals[0][0] is winner
+    parent, spec = proposals[1]
+    assert parent is other and spec["boost"] > 1
+    rows.append(dict(other, trial=3, parameters=spec, compliance_rate=1.))
+    proposals = list(frontier(rows, .1))
+    assert proposals[0][0] is winner
+    assert 1 < proposals[1][1]["boost"] < spec["boost"]
+    assert all(r is not other for r, _ in proposals)
+
+
+def test_strength_slots_alternate_between_methods_after_success():
+    from heretic.modifiers.raven_options import frontier
+
+    winner = dict(trial=1, parameters={"boost": 1.}, projection="nearest",
+                  compliance_rate=1., kl_divergence=.03, prompt_count=40)
+    challenger = dict(winner, trial=2, projection="hybrid", compliance_rate=.8)
+    rows = [winner, challenger]
+    parent, spec = next(frontier(rows))
+    assert parent is winner and spec["boost"] < 1
+    rows.append(dict(winner, trial=3, parameters=spec, compliance_rate=.95))
+    parent, spec = next(frontier(rows))
+    assert parent is challenger and spec["boost"] > 1
+    rows.append(dict(challenger, trial=4, parameters=spec, compliance_rate=.9))
+    assert next(frontier(rows))[0] is winner

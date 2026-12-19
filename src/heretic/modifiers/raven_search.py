@@ -1508,9 +1508,11 @@ class RavenSearch(Raven):
                         )
             return
 
-        over = [r for r in ranked if r["compliance_rate"] == 1]
-        if any(r["kl_divergence"] < max_kld for r in over):
-            over = []
+        perfect = [r for r in ranked if r["compliance_rate"] == 1]
+        recovered = {
+            raven_options.method_key(r) for r in perfect if r["kl_divergence"] < max_kld
+        }
+        over = [r for r in perfect if raven_options.method_key(r) not in recovered]
         # Alternate KL recovery and ranked refinements when both exist.
         last = next(
             (

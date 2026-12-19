@@ -223,8 +223,6 @@ def complementary(rows, limit):
                 seen.add(frozenset(identity(by_trial[i]) for i in ids))
         elif r.get("hits_by_prompt") and 0 < r["compliance_rate"] < 1:
             candidates.setdefault(identity(r), r)
-    if any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows):
-        return
     best = None
     for a, b in combinations(candidates.values(), 2):
         if frozenset((identity(a), identity(b))) in seen:
@@ -272,19 +270,15 @@ def pair_refinements(rows, limit):
         return projection, tuple(sorted(p.items()))
 
     seen = {key(r["parameters"], r.get("projection")) for r in rows}
-    pairs = [
-        r for r in rows if r["parameters"].get("companion") and r["compliance_rate"]
-    ]
-    if not pairs:
-        return
-    eligible = max(
-        (r["compliance_rate"] for r in rows if r["kl_divergence"] < limit), default=0
-    )
+    families = {}
+    for row in rows:
+        if row["parameters"].get("companion") and row["compliance_rate"]:
+            families.setdefault(tuple(row.get("pair_trials", ())), []).append(row)
 
-    for row in sorted(pairs, key=selection_key):
+    # Give new pairs a turn before repeatedly refining the same winning pair.
+    leaders = [(len(f), min(f, key=selection_key)) for f in families.values()]
+    for _, row in sorted(leaders, key=lambda item: (item[0], selection_key(item[1]))):
         rate, kl = row["compliance_rate"], row["kl_divergence"]
-        if rate < eligible or (kl >= limit and rate <= eligible):
-            continue
         p = row["parameters"]
         companion = json.loads(p["companion"])
         q = companion["parameters"]
@@ -627,7 +621,11 @@ def sensitivity_probe(modifier, ctx, rows, limit):
     cfg = modifier.settings
     if not getattr(cfg, "preservation_prompts", None) or ctx is None:
         return
-    if any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows):
+    if any(
+        r.get("sensitivity", {}).get("stage") in ("sparse", "backoff")
+        and r["compliance_rate"] == 1 and r["kl_divergence"] < limit
+        for r in rows
+    ):
         return
     tried = {
         r.get("parent_trial")
@@ -897,7 +895,11 @@ def joint_probe(modifier, ctx, rows, limit):
         or not cfg.preservation_prompts
         or ctx is None
         or len(modifier.prompt_hashes) < 3
-        or any(r["compliance_rate"] == 1 and r["kl_divergence"] < limit for r in rows)
+        or any(
+            r.get("sensitivity", {}).get("stage") == "joint"
+            and r["compliance_rate"] == 1 and r["kl_divergence"] < limit
+            for r in rows
+        )
     ):
         return
     candidates = [

@@ -2905,7 +2905,9 @@ def test_joint_allocation_measurements_and_resume(model_type, packed):
     child = dict(parent, **attrs, trial=3)
     child["parameters"] = params
     assert joint_probe(mod, ctx, json.loads(json.dumps([parent, child])), 0.1) is None
-    assert joint_probe(mod, ctx, [dict(parent, compliance_rate=1)], 0.1) is None
+    # A successful single edit must not shut down the joint comparison.
+    assert joint_probe(mod, ctx, [dict(parent, compliance_rate=1)], 0.1) is not None
+    assert joint_probe(mod, ctx, [dict(parent, trial=4), dict(child, compliance_rate=1)], 0.1) is None
     cfg.joint_allocation = False
     assert joint_probe(mod, ctx, [parent], 0.1) is None
 

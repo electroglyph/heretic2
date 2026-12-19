@@ -426,6 +426,7 @@ def test_pair_budget_and_refinement_replay():
     pair = dict(p, companion=attrs["companion"])
     parent = dict(trial=4, parameters=pair, compliance_rate=0.9, kl_divergence=0.08)
     rows.append(parent)
+    rows.append(dict(rows[0], trial=6, compliance_rate=1., hits_by_prompt=[10, 10]))
     plans = list(pair_refinements(rows, 0.1))
     assert all(r is parent for r, _ in plans)
     strengths = []

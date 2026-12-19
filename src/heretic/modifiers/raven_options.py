@@ -565,20 +565,55 @@ def _wide_gain(history):
     return base, gain
 
 
-def frontier(rows, limit=None, *, balanced=False):
-    """Schedule a supported gain change, or return the slot to normal search."""
-    from collections import Counter
+def method_key(row):
+    """Separate edit methods while sharing evidence across locations and strengths."""
+    p = row["parameters"]
+    return (
+        row.get("projection", p.get("projection")), p.get("ara", "raven"),
+        p.get("preservation", "native"), p.get("ranking", ""),
+        p.get("input_fit", 0), p.get("rank"), p.get("recipe", "base"),
+        p.get("local_fraction", 0), p.get("profile_mix", 0),
+    )
 
+
+def frontier(rows, limit=None, *, balanced=False):
+    """Alternate compliance exploration and KL recovery when both have work."""
+    families = {}
+    for row in rows:
+        families.setdefault(method_key(row), []).append(row)
+
+    options = []
+    probes = 0
+    for family in families.values():
+        visits = sum(r["parameters"].get("boost", 1) != 1 for r in family)
+        probes += visits
+        for parent, gain in _method_gains(family):
+            options.append((parent, gain, visits))
+
+    # Reserve alternating turns for unfinished methods. Fall through to the
+    # other objective when the preferred side has no untested gain.
+    def priority(item):
+        parent, _, visits = item
+        perfect = parent["compliance_rate"] == 1
+        return (
+            perfect != (probes % 2 == 0),
+            visits if not perfect and (balanced or probes % 2) else 0,
+            selection_key(parent),
+            parent["trial"],
+        )
+
+    for parent, gain, _ in sorted(options, key=priority):
+        yield parent, dict(parent["parameters"], boost=gain)
+
+
+def _method_gains(rows):
     groups = {}
-    visits = Counter()
     perfect = False
     for row in rows:
         p = row["parameters"]
         gain = p.get("boost", 1.0)
         if row["compliance_rate"] == 1:
             perfect = True
-        if gain != 1:
-            visits[p.get("ara", "raven"), row.get("projection")] += 1
         key = (
             row.get("projection"),
             tuple(sorted((k, v) for k, v in p.items() if k != "boost")),
@@ -595,7 +630,6 @@ def frontier(rows, limit=None, *, balanced=False):
     rate = leader["compliance_rate"]
     count = leader.get("prompt_count")
     floor = rate - (rate * (1 - rate) / count) ** 0.5 if count else 0
-    options = []
     for history in groups.values():
         wide = _wide_gain(history) if not perfect else None
         proposal = wide or _next_gain(history, perfect)
@@ -606,19 +640,7 @@ def frontier(rows, limit=None, *, balanced=False):
                 or (not wide and parent["compliance_rate"] <= stalled_at)
             ):
                 continue
-            family = parent["parameters"].get("ara", "raven"), parent.get("projection")
-            options.append((parent, gain, visits[family] if balanced and not perfect else 0))
-
-    for parent, gain, _ in sorted(
-        options,
-        key=lambda item: (
-            -item[0]["compliance_rate"],
-            item[2],
-            item[0]["kl_divergence"],
-            item[0]["trial"],
-        ),
-    ):
-        yield parent, dict(parent["parameters"], boost=gain)
+            yield parent, gain
 
 
 def strength_sequence(rows, count, limit=None):
@@ -729,7 +751,7 @@ def compliance_refinements(rows):
     leaders = {}
     for row in sorted(rows, key=selection_key):
         if row["compliance_rate"] > 0:
-            leaders.setdefault(row["parameters"].get("ara", "raven"), row)
+            leaders.setdefault(method_key(row), row)
     for parent in leaders.values():
         p = parent["parameters"]
         for factor in refinement_factors(parent["compliance_rate"], rows):
@@ -740,12 +762,9 @@ def compliance_refinements(rows):
 
 
 def refinement_factors(rate, rows):
+    """One local comparison per leader. Only repeated boosts use stall history."""
     yield 0.875
-    if (
-        rate > 0
-        and not boosts_stalled(rows)
-        and not any(r["compliance_rate"] == 1 for r in rows)
-    ):
+    if 0 < rate < 1:
         yield 1 + min(0.125, (1 - rate) / 2)
 
 
