@@ -10,7 +10,8 @@ from optuna.trial import TrialState
 
 
 def _derived(trial):
-    return any(trial.user_attrs.get(field) for field in (
+    saved = trial.user_attrs.get("result", {}).get("parameters", {})
+    return any(trial.user_attrs.get(field) or saved.get(field) for field in (
         "companion", "allocation", "memory_read", "memory_write"
     ))
 

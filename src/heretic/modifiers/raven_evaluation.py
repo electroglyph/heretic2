@@ -140,8 +140,9 @@ def objective_score(row, *, max_kld=None):
 def search_score(row, *, limit=None):
     """Keep the raw objective unless a transient fit requests a KL constraint."""
     if limit and row["kl_divergence"] >= limit:
-        # Prefer feasible screens, retaining a gradient toward the boundary.
-        return limit / row["kl_divergence"] - 2.0
+        # Discount excess drift continuously. A near miss still teaches
+        # the fit about compliance. Export eligibility stays strictly gated.
+        return row["compliance_rate"] * limit / row["kl_divergence"]
     rate = row["compliance_rate"]
     if rate == 1:
         return 1 + 1 / (1 + max(0.0, row["kl_divergence"]))

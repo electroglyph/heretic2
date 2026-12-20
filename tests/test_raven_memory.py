@@ -807,3 +807,24 @@ def test_recurrent_reduction_continues_when_weaker_edit_raised_kl():
     _, parent, q = next(probes(rows, .1))
     assert parent == 1
     assert q.strength == q.memory_read == pytest.approx(1 / 6)
+
+
+def test_dominated_discovery_releases_turn_to_perfect_recurrent_edit():
+    p = Parameters(1, 1., 1, 1, 0, 0, 1., 1., 1., 1.)
+    weak = replace(p, center=3)
+    rows = [dict(trial=1, parameters=p.to_dict(), compliance_rate=.65, kl_divergence=.09),
+            dict(trial=2, parameters=weak.to_dict(), compliance_rate=.1, kl_divergence=.01)]
+    for i in range(12):
+        rows.append(dict(trial=i+3, parent_trial=1, compliance_rate=1., kl_divergence=.2,
+                         parameters=replace(p, memory_read=i+1.).to_dict()))
+    _, parent, q = next(probes(rows, .1))
+    assert parent == 2
+    rows.append(dict(trial=15, parent_trial=2, compliance_rate=.5, kl_divergence=.11,
+                     parameters=q.to_dict()))
+    assert next(probes(rows, .1))[1] == 1
+    resumed = rows + [dict(rows[-1], trial=16, kl_divergence=.02,
+                           parameters=replace(q, memory_write=0.).to_dict())]
+    _, parent, mid = next(probes(resumed, .1))
+    assert parent == 1 and mid.memory_read == .5
+    rows[-1]["kl_divergence"] = .04
+    assert next(probes(rows, .1))[1] == 2

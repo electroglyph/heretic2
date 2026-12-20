@@ -582,8 +582,25 @@ def probes(rows, limit):
         for row in [anchor, *(r for r, _ in trials)]
         if constrained and row["kl_divergence"] < limit and row["compliance_rate"] > 0
     ]
+    redirected = False
     if offset and measured[-1][0] in groups:
         key = measured[-1][0]
+        # Give spatial exploration a real measurement. If an eligible
+        # edit dominates its opening probe and later probes still trail
+        # that edit, spend the remaining turns on a perfect edit above KL.
+        if block % 4 == 3 and limit > 0:
+            leader = min(measured, key=lambda item: rank(item[1]))
+            best = leader[1]
+            if best["compliance_rate"] == 1 and best["kl_divergence"] >= limit:
+                recent = [r for k, r, _ in measured[-offset:] if k == key]
+                if any(
+                    r["kl_divergence"] < limit
+                    and r["kl_divergence"] <= recent[0]["kl_divergence"]
+                    and all(r["compliance_rate"] > q["compliance_rate"] for q in recent)
+                    for r in rows
+                ) and leader[0] in groups:
+                    redirected = key != leader[0]
+                    key = leader[0]
     elif feasible:
         key = min(feasible)[2]
     elif block % 2 and any(not g for _, g in groups.values()):
@@ -637,12 +654,12 @@ def probes(rows, limit):
                 below = [(r, q) for r, q in history if r["kl_divergence"] < limit]
                 if parent["kl_divergence"] < limit:
                     below.append((parent, base))
-                if below and len(history) > 1 and (constrained or offset == 1):
+                if below and len(history) > 1 and (constrained or redirected or offset == 1):
                     _, low = min(below, key=lambda item: rank(item[0]))
                     mid = _bracket(low, hp, history, limit)
                     if mid:
                         yield mid
-                elif not below and offset == 1:
+                elif not below and (redirected or offset == 1):
                     # Follow the perfect edit's measured reductions even
                     # when a weaker edit raised KL. The lowest-KL point
                     # alone can keep proposing the same failed reduction.

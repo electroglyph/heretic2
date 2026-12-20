@@ -534,7 +534,7 @@ def test_gp_alternates_after_perfect_derived_trial_without_second_startup(monkey
         trial.suggest_float("x", 0., 1.)
         trial.set_user_attr("result", dict(compliance_rate=.4, kl_divergence=.1, phase="optimizer"))
         study.tell(trial, .4)
-    assert observed == [[.65, -1.5], [.65, .95, .4]]
+    assert observed == [[.65, .475], [.65, .95, .4]]
     assert study.trials[1].value == .95
 
 
@@ -573,3 +573,11 @@ def test_gp_uses_only_unit_gain_but_tpe_models_saved_boost(monkeypatch):
     assert gp == [.2, .6]
     assert compliance_draw(study, rows, 2)["boost"] == 1.
     assert tpe == [1., 1.5, 1., .75]
+
+
+def test_saved_only_recurrent_gain_excluded_from_gp():
+    from heretic.modifiers.raven_sampler import _gp_control
+
+    trial = optuna.trial.create_trial(
+        value=1., user_attrs={"result": {"parameters": {"memory_read": .5}}})
+    assert _gp_control(trial)
