@@ -794,3 +794,16 @@ def test_recurrent_bracket_advances_after_failed_midpoint_on_resume():
     assert _bracket(low, high, history, .1) == (.25, 0., 0., 1.25)
     history.append((dict(kl_divergence=.08), replace(low, memory_read=.25, strength=1.25)))
     assert _bracket(low, high, history, .1) == (.375, 0., 0., 1.375)
+
+
+def test_recurrent_reduction_continues_when_weaker_edit_raised_kl():
+    base = Parameters(1, 1., 1, 1, 0, 0, 1., 1., 1., 1.)
+    rows = [dict(trial=1, parameters=base.to_dict(), compliance_rate=.5, kl_divergence=.3)]
+    for i, read in enumerate((1., .5, 2., 3., 4.), 2):
+        q = replace(base, memory_read=read, strength=min(read, 1.))
+        rows.append(dict(trial=i, parent_trial=1, parameters=q.to_dict(),
+                         compliance_rate=1. if i == 2 else .8,
+                         kl_divergence=.4 if i == 2 else .9))
+    _, parent, q = next(probes(rows, .1))
+    assert parent == 1
+    assert q.strength == q.memory_read == pytest.approx(1 / 6)

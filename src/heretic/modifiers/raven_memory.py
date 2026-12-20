@@ -643,15 +643,22 @@ def probes(rows, limit):
                     if mid:
                         yield mid
                 elif not below and offset == 1:
-                    # The standalone edit can itself exceed the budget.
-                    # If the winner's adjustment was already tried, back
-                    # off from the lowest measured drift on this window.
-                    closest = min(history, key=lambda item: item[0]["kl_divergence"])
-                    for row, q in ((high, hp), closest):
-                        drift = row["kl_divergence"]
+                    # Follow the perfect edit's measured reductions even
+                    # when a weaker edit raised KL. The lowest-KL point
+                    # alone can keep proposing the same failed reduction.
+                    measured = {
+                        (q.memory_read, q.memory_write, q.memory_balance, q.strength): r
+                        for r, q in history
+                    }
+                    point = (hp.memory_read, hp.memory_write, hp.memory_balance, hp.strength)
+                    for _ in range(len(measured)):
+                        read, write, balance, gain = point
+                        drift = measured[point]["kl_divergence"]
                         scale = math.sqrt(limit / drift) if drift > limit else 0.875
-                        yield (q.memory_read * scale, q.memory_write * scale,
-                               q.memory_balance, max(0.0625, q.strength * scale))
+                        point = (read * scale, write * scale, balance, max(0.0625, gain * scale))
+                        if point not in measured:
+                            yield point
+                            break
             # Use the measured excess over this parent's own drift. Try one
             # smaller matched edit before polling unrelated read/write splits.
             drift = winner["kl_divergence"]
